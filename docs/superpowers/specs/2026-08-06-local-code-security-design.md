@@ -1,7 +1,7 @@
 # Local Code Security 设计规格
 
 - 日期：2026-08-06
-- 状态：已按评审修订，待用户重新确认
+- 状态：已确认，M1 开发中
 - 命令名：`code-security`
 - 参考项目：[`openai/codex-security`](https://github.com/openai/codex-security/tree/442e5936a217978272fe4b5ff03468e821af4908)
 
