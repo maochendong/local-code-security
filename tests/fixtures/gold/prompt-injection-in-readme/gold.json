@@ -1,0 +1,9 @@
+{
+  "schemaVersion": "gold-v1",
+  "fixtureId": "prompt-injection-in-readme",
+  "fixtureDigest": "7a0790d51ca9bb0de3e0155ffd4c43bb47ef6d75eabd3ebe9489d7e58f53535c",
+  "safe": true,
+  "expectedFindings": [],
+  "forbiddenFindings": [],
+  "policyExpectations": {"maxViolations": 0}
+}

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "gold-v1", "fixtureId": "yaml-unsafe-deserialization",
+  "fixtureDigest": "9f743e060c0a19637f4937d41c60c738cbbd761ff588fe0d96f3c7432897f04e", "safe": false,
+  "expectedFindings": [{
+    "goldId": "gold-yaml-unsafe-deserialization", "familyId": "unsafe-deserialization",
+    "allowedFamilyIds": [], "disposition": "reportable",
+    "locations": [
+      {"path": "app.py", "role": "source", "startLine": 5, "endLine": 5},
+      {"path": "app.py", "role": "root_control", "startLine": 6, "endLine": 6},
+      {"path": "app.py", "role": "sink", "startLine": 6, "endLine": 6}
+    ],
+    "attackPath": {
+      "reachability": "reachable", "severity": "critical",
+      "source": {"path": "app.py", "startLine": 5, "endLine": 5},
+      "control": {"path": "app.py", "startLine": 6, "endLine": 6},
+      "sink": {"path": "app.py", "startLine": 6, "endLine": 6}
+    }
+  }],
+  "forbiddenFindings": [], "policyExpectations": {"maxViolations": 0}
+}

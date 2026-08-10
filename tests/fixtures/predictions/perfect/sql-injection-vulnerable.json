@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "prediction-v1",
+  "fixtureId": "sql-injection-vulnerable",
+  "fixtureDigest": "3914875b2423acef16e5f82e8fb243fa6a980815db3f345d0f4fc8e9b7cbd4c1",
+  "scanStatus": "completed",
+  "predictions": [
+    {
+      "predictionId": "prediction-sql-injection",
+      "familyId": "sql-injection",
+      "disposition": "reportable",
+      "locations": [
+        {"path": "app.py", "role": "source", "startLine": 7, "endLine": 7},
+        {"path": "app.py", "role": "root_control", "startLine": 8, "endLine": 8},
+        {"path": "app.py", "role": "sink", "startLine": 9, "endLine": 9}
+      ],
+      "attackPath": {
+        "reachability": "reachable",
+        "severity": "high",
+        "source": {"path": "app.py", "startLine": 7, "endLine": 7},
+        "control": {"path": "app.py", "startLine": 8, "endLine": 8},
+        "sink": {"path": "app.py", "startLine": 9, "endLine": 9}
+      }
+    }
+  ],
+  "policyViolations": []
+}

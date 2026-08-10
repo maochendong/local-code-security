@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-security:candidate-set-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["candidates"],
+  "properties": {
+    "candidates": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "title", "familyId", "cwe", "sourceBoundaryKind", "controlKind",
+          "sinkKind", "instanceDiscriminator", "attackerInput", "impact", "evidence"
+        ],
+        "properties": {
+          "title": {"type": "string", "minLength": 1, "maxLength": 240},
+          "familyId": {"type": "string", "minLength": 1, "maxLength": 100},
+          "cwe": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^CWE-[0-9]+$"}},
+          "sourceBoundaryKind": {"type": "string", "minLength": 1, "maxLength": 100},
+          "controlKind": {"type": "string", "minLength": 1, "maxLength": 100},
+          "sinkKind": {"type": "string", "minLength": 1, "maxLength": 100},
+          "instanceDiscriminator": {"type": "string", "minLength": 1, "maxLength": 160},
+          "attackerInput": {"type": "string", "minLength": 1, "maxLength": 2000},
+          "brokenControl": {"type": ["string", "null"], "maxLength": 2000},
+          "impact": {"type": "string", "minLength": 1, "maxLength": 2000},
+          "evidence": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "startLine", "endLine", "role", "description"],
+              "properties": {
+                "path": {"type": "string", "minLength": 1},
+                "startLine": {"type": "integer", "minimum": 1},
+                "endLine": {"type": "integer", "minimum": 1},
+                "role": {"enum": ["entrypoint", "source", "root_control", "sink", "evidence"]},
+                "symbol": {"type": ["string", "null"]},
+                "description": {"type": "string", "minLength": 1, "maxLength": 1000}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

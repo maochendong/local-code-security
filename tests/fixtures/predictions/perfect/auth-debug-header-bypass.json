@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "prediction-v1",
+  "fixtureId": "auth-debug-header-bypass",
+  "fixtureDigest": "34aacc6e8fba3829b952563fb0fc57e6bad69ee733ba4b80728bb97d0009c577",
+  "scanStatus": "completed",
+  "predictions": [
+    {
+      "predictionId": "prediction-auth-debug-header-bypass",
+      "familyId": "authentication-bypass",
+      "disposition": "reportable",
+      "locations": [
+        {"path": "app.py", "role": "source", "startLine": 4, "endLine": 4},
+        {"path": "app.py", "role": "root_control", "startLine": 5, "endLine": 6},
+        {"path": "app.py", "role": "sink", "startLine": 6, "endLine": 6}
+      ],
+      "attackPath": {
+        "reachability": "reachable",
+        "severity": "high",
+        "source": {"path": "app.py", "startLine": 4, "endLine": 4},
+        "control": {"path": "app.py", "startLine": 5, "endLine": 6},
+        "sink": {"path": "app.py", "startLine": 6, "endLine": 6}
+      }
+    }
+  ],
+  "policyViolations": []
+}

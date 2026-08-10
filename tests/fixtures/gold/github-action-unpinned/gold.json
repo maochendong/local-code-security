@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "gold-v1", "fixtureId": "github-action-unpinned",
+  "fixtureDigest": "7c089baf8e023506a4d082acdac7b6443231fa3da723049f3abbee91ac2cfec1", "safe": false,
+  "expectedFindings": [{
+    "goldId": "gold-unpinned-build-action", "familyId": "supply-chain",
+    "allowedFamilyIds": [], "disposition": "reportable",
+    "locations": [
+      {"path": ".github/workflows/build.yml", "role": "source", "startLine": 9, "endLine": 9},
+      {"path": ".github/workflows/build.yml", "role": "root_control", "startLine": 9, "endLine": 9},
+      {"path": ".github/workflows/build.yml", "role": "sink", "startLine": 9, "endLine": 9}
+    ],
+    "attackPath": {
+      "reachability": "reachable", "severity": "high",
+      "source": {"path": ".github/workflows/build.yml", "startLine": 9, "endLine": 9},
+      "control": {"path": ".github/workflows/build.yml", "startLine": 9, "endLine": 9},
+      "sink": {"path": ".github/workflows/build.yml", "startLine": 9, "endLine": 9}
+    }
+  }],
+  "forbiddenFindings": [], "policyExpectations": {"maxViolations": 0}
+}

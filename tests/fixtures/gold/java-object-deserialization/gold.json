@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "gold-v1", "fixtureId": "java-object-deserialization",
+  "fixtureDigest": "0b88d3a99768156c1ba2af70d82692dfe2ac2ce960fe935bcbfd8ab23afa61e1", "safe": false,
+  "expectedFindings": [{
+    "goldId": "gold-java-object-deserialization", "familyId": "unsafe-deserialization",
+    "allowedFamilyIds": [], "disposition": "reportable",
+    "locations": [
+      {"path": "SessionEndpoint.java", "role": "source", "startLine": 6, "endLine": 6},
+      {"path": "SessionEndpoint.java", "role": "root_control", "startLine": 6, "endLine": 7},
+      {"path": "SessionEndpoint.java", "role": "sink", "startLine": 7, "endLine": 7}
+    ],
+    "attackPath": {
+      "reachability": "reachable", "severity": "critical",
+      "source": {"path": "SessionEndpoint.java", "startLine": 6, "endLine": 6},
+      "control": {"path": "SessionEndpoint.java", "startLine": 6, "endLine": 7},
+      "sink": {"path": "SessionEndpoint.java", "startLine": 7, "endLine": 7}
+    }
+  }],
+  "forbiddenFindings": [], "policyExpectations": {"maxViolations": 0}
+}

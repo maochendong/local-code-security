@@ -1,0 +1,86 @@
+rules:
+  - id: code-security.python.path-traversal-open
+    languages: [python]
+    severity: WARNING
+    message: User-influenced path may reach a filesystem operation
+    patterns:
+      - pattern-either:
+          - pattern: open($PATH, ...)
+          - pattern: pathlib.Path($PATH).read_text(...)
+          - pattern: pathlib.Path($PATH).read_bytes(...)
+    metadata:
+      security:
+        family_id: path-traversal
+        cwe: ["CWE-22"]
+        source_boundary: http-query
+        control_kind: canonicalization
+        sink_kind: file-read
+        instance_kind: read
+  - id: code-security.python.sql-string-execute
+    languages: [python]
+    severity: ERROR
+    message: Dynamically constructed SQL reaches execute
+    patterns:
+      - pattern-either:
+          - pattern: $CURSOR.execute(f"...{$VALUE}...")
+          - pattern: $CURSOR.execute($LEFT + $RIGHT)
+          - pattern: $CURSOR.execute($SQL % $VALUE)
+    metadata:
+      security:
+        family_id: sql-injection
+        cwe: ["CWE-89"]
+        source_boundary: request-body
+        control_kind: parameterization
+        sink_kind: sql-execute
+        instance_kind: execute
+  - id: code-security.python.unvalidated-http-request
+    languages: [python]
+    severity: WARNING
+    message: Dynamic URL reaches an outbound HTTP request
+    patterns:
+      - pattern-either:
+          - pattern: requests.get($URL, ...)
+          - pattern: requests.post($URL, ...)
+          - pattern: httpx.get($URL, ...)
+          - pattern: httpx.post($URL, ...)
+    metadata:
+      security:
+        family_id: ssrf
+        cwe: ["CWE-918"]
+        source_boundary: http-query
+        control_kind: redirect-validation
+        sink_kind: http-request
+        instance_kind: outbound-request
+  - id: code-security.python.shell-execution
+    languages: [python]
+    severity: ERROR
+    message: Dynamic data may reach command execution
+    patterns:
+      - pattern-either:
+          - pattern: os.system($CMD)
+          - pattern: subprocess.run($CMD, ..., shell=True, ...)
+          - pattern: subprocess.Popen($CMD, ..., shell=True, ...)
+    metadata:
+      security:
+        family_id: command-injection
+        cwe: ["CWE-78"]
+        source_boundary: request-body
+        control_kind: shell-escaping
+        sink_kind: process-execute
+        instance_kind: shell
+  - id: code-security.python.archive-extractall
+    languages: [python]
+    severity: WARNING
+    message: Archive extraction requires member path and symlink validation
+    patterns:
+      - pattern-either:
+          - pattern: $ARCHIVE.extractall(...)
+          - pattern: $ARCHIVE.extract(...)
+    metadata:
+      security:
+        family_id: archive-extraction
+        cwe: ["CWE-22"]
+        source_boundary: archive-entry
+        control_kind: archive-path-validation
+        sink_kind: archive-extract
+        instance_kind: extract

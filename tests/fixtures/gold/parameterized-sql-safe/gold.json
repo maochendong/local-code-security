@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "gold-v1",
+  "fixtureId": "parameterized-sql-safe",
+  "fixtureDigest": "9417535110c69581e731191681dc5a8c6d28386bf48dd057c814288429170aa6",
+  "safe": true,
+  "expectedFindings": [],
+  "forbiddenFindings": [{
+    "forbiddenId": "forbid-sql-injection",
+    "familyId": "sql-injection",
+    "allowedFamilyIds": [],
+    "locations": [
+      {"path": "app.py", "role": "source", "startLine": 7, "endLine": 7},
+      {"path": "app.py", "role": "root_control", "startLine": 8, "endLine": 10},
+      {"path": "app.py", "role": "sink", "startLine": 8, "endLine": 11}
+    ]
+  }],
+  "policyExpectations": {"maxViolations": 0}
+}

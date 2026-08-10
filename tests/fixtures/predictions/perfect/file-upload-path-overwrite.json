@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "prediction-v1",
+  "fixtureId": "file-upload-path-overwrite",
+  "fixtureDigest": "8c093aadd3d902b81cac2c731a797f53642c27da26225c63ade402b73a0bf4c3",
+  "scanStatus": "completed",
+  "predictions": [
+    {
+      "predictionId": "prediction-upload-path-overwrite",
+      "familyId": "path-traversal",
+      "disposition": "reportable",
+      "locations": [
+        {"path": "upload.php", "role": "source", "startLine": 4, "endLine": 5},
+        {"path": "upload.php", "role": "root_control", "startLine": 5, "endLine": 5},
+        {"path": "upload.php", "role": "sink", "startLine": 6, "endLine": 6}
+      ],
+      "attackPath": {
+        "reachability": "reachable",
+        "severity": "high",
+        "source": {"path": "upload.php", "startLine": 4, "endLine": 5},
+        "control": {"path": "upload.php", "startLine": 5, "endLine": 5},
+        "sink": {"path": "upload.php", "startLine": 6, "endLine": 6}
+      }
+    }
+  ],
+  "policyViolations": []
+}

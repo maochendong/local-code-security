@@ -1,0 +1,74 @@
+# Local Code Security
+
+Local-first、模型无关、可审计的代码安全扫描器。架构借鉴
+[`openai/codex-security`](https://github.com/openai/codex-security) 的核心思想：模型只负责安全判断，
+宿主负责文件清点、稳定身份、覆盖率、SQLite 台账、状态推进和确定性报告。
+
+当前里程碑 M1 提供单进程 Standard Scan：
+
+- 前台阻塞 CLI，以及 `status/show/cancel`；
+- OpenAI-compatible 本地模型后端，面向 DeepSeek、Qwen3 8B 等 128K Profile；
+- 64K 工作上下文、16K 结构化输出预留、显式关闭 thinking；
+- 固定版本 Semgrep 候选输入和模型发现/验证/攻击路径判断；
+- 默认并发额度 1，但调度边界使用
+  `ScanCoordinator + ConcurrencyPolicy + TaskExecutor`；
+- SQLite 审计台账和不可变 Canonical JSON、Markdown、SARIF 制品。
+
+JSONL Local Agent 属于 M2；公共 MCP 和 Deep Scan 属于 M3。未实现入口会明确返回
+`FEATURE_NOT_AVAILABLE`，不会静默降级。
+
+## 快速开始
+
+需要 Python 3.11–3.13、`uv`、Semgrep `1.170.0`，以及一个在本机提供
+`/v1/chat/completions` 的 OpenAI-compatible 模型服务。
+
+```bash
+uv sync
+cp config.example.toml local.toml
+uv run code-security --config local.toml scan /absolute/path/to/repository \
+  --mode standard --fail-on-severity high
+```
+
+CLI 首先输出 `scanId`，随后阻塞至封存或显式终止。制品位于配置的 `state_dir/scans/<scanId>`：
+
+```text
+scan-manifest.json
+findings.json
+coverage.json
+report.md
+exports/results.sarif
+```
+
+跨进程查看或取消：
+
+```bash
+uv run code-security --config local.toml scans status <scanId>
+uv run code-security --config local.toml scans show <scanId>
+uv run code-security --config local.toml scans cancel <scanId>
+```
+
+退出码约定：`0` 表示完整完成且未触发策略，`1` 表示 Finding 达到
+`--fail-on-severity`，`2` 表示扫描不完整/失败/功能不可用，`130` 表示用户取消。
+
+## 本地模型配置
+
+[`config.example.toml`](config.example.toml) 包含 Qwen3 8B 与 DeepSeek 本地 Profile。
+默认采用保守 Token 估算，因此资格状态必须保持 `experimental`。发布级 Profile 应改用显式
+`tokenizer.json + sha256`，并在固定 32K/48K/64K 预算、三个 trial 下与相同协议的
+DeepSeek-v4-flash sealed baseline 做非劣检验。只有通过该门禁才能标记
+`benchmark_qualified`。
+
+模型内容和仓库内容都按不可信数据处理。扫描器不自动下载 tokenizer，不把源码、原始 Prompt、
+原始模型响应或密钥写入 SQLite；未配置 fallback 时也不会自动切换模型后端。
+
+## 开发验证
+
+```bash
+UV_CACHE_DIR=/tmp/code-security-uv-cache uv run ruff check .
+UV_CACHE_DIR=/tmp/code-security-uv-cache uv run mypy src
+UV_CACHE_DIR=/tmp/code-security-uv-cache uv run pytest -q
+UV_CACHE_DIR=/tmp/code-security-uv-cache uv run pytest \
+  --cov=code_security --cov-branch --cov-report=term-missing
+```
+
+批准的设计和实施计划位于 [`docs/superpowers/`](docs/superpowers/)。

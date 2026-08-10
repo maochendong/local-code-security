@@ -1,0 +1,56 @@
+state_dir = "~/.local/state/code-security"
+selected_model = "qwen3_8b"
+
+[models.qwen3_8b]
+base_url = "http://127.0.0.1:8000/v1"
+model = "qwen3-8b"
+api_key_env = "LOCAL_MODEL_API_KEY"
+context_window = 131072
+working_context = 65536
+max_output_tokens = 16384
+structured_output = "json_schema"
+reasoning_mode = "disabled"
+reasoning_request = { chat_template_kwargs = { enable_thinking = false } }
+max_schema_retries = 2
+qualification = "experimental"
+tokenizer = { type = "conservative", chars_per_token = 3.0, safety_margin = 0.25 }
+
+[models.deepseek_local]
+base_url = "http://127.0.0.1:8000/v1"
+model = "deepseek-local"
+api_key_env = "LOCAL_MODEL_API_KEY"
+context_window = 131072
+working_context = 65536
+max_output_tokens = 16384
+structured_output = "json_schema"
+reasoning_mode = "disabled"
+reasoning_request = { chat_template_kwargs = { enable_thinking = false } }
+max_schema_retries = 2
+qualification = "experimental"
+tokenizer = { type = "conservative", chars_per_token = 3.0, safety_margin = 0.25 }
+
+[scheduler]
+max_active_scans = 1
+max_model_requests = 1
+per_target_limit = 1
+lease_seconds = 30
+heartbeat_seconds = 5
+poll_seconds = 0.1
+
+[limits.standard]
+max_wall_clock_seconds = 14400
+max_model_calls = 128
+max_agent_tasks = 64
+max_total_input_tokens = 4000000
+
+[semgrep]
+command = ["semgrep"]
+expected_version = "1.170.0"
+required = true
+timeout_seconds = 600
+max_output_bytes = 33554432
+
+[security]
+max_file_bytes = 2097152
+max_response_bytes = 16777216
+allowed_tokenizer_hosts = ["127.0.0.1", "localhost", "::1"]

@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "local-code-security"
+version = "0.1.0"
+description = "Local-first, model-agnostic, auditable code security scanning"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Local Code Security contributors" }]
+dependencies = [
+  "httpx>=0.28,<1",
+  "jsonschema>=4.23,<5",
+  "rfc8785>=0.1.4,<1",
+  "tokenizers>=0.21,<1",
+]
+
+[project.scripts]
+code-security = "code_security.cli:main"
+
+[dependency-groups]
+dev = [
+  "hypothesis>=6.120,<7",
+  "mypy>=1.15,<2",
+  "pytest>=8.3,<9",
+  "pytest-asyncio>=0.25,<1",
+  "pytest-cov>=6,<7",
+  "ruff>=0.9,<1",
+  "types-jsonschema>=4.23,<5",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/code_security"]
+
+[tool.hatch.build]
+include = [
+  "src/code_security/**/*.py",
+  "src/code_security/resources/**/*",
+]
+
+[tool.pytest.ini_options]
+addopts = "--strict-config --strict-markers"
+asyncio_mode = "auto"
+testpaths = ["tests"]
+markers = [
+  "integration: tests using filesystem, subprocesses, SQLite, or loopback sockets",
+  "e2e: black-box command-line tests",
+  "external: tests requiring a real model or separately installed tool",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["code_security"]
+
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+packages = ["code_security"]

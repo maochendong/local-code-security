@@ -1,0 +1,1 @@
+For each reportable candidate, trace the attack path from attacker capability through source, transformations and controls to the sink and impact. Decide reachability and severity conservatively. Use low, medium, high, or critical and explain conditions that would change the decision.

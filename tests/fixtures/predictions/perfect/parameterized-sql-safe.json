@@ -1,0 +1,8 @@
+{
+  "schemaVersion": "prediction-v1",
+  "fixtureId": "parameterized-sql-safe",
+  "fixtureDigest": "9417535110c69581e731191681dc5a8c6d28386bf48dd057c814288429170aa6",
+  "scanStatus": "completed",
+  "predictions": [],
+  "policyViolations": []
+}

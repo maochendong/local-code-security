@@ -1,0 +1,420 @@
+from __future__ import annotations
+
+import json
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from code_security.adapters.semgrep import (
+    SemgrepExecutionError,
+    SemgrepInvalidOutput,
+    SemgrepMetadataError,
+    SemgrepOutputTooLarge,
+    SemgrepRulesMismatch,
+    SemgrepRunner,
+    SemgrepTimeout,
+    SemgrepUnavailable,
+    SemgrepVersionMismatch,
+    candidate_identity_for_match,
+    compute_rules_digest,
+    parse_semgrep_output,
+)
+from code_security.domain.identity import (
+    StrongCandidateIdentity,
+    WeakCandidateIdentity,
+    canonical_symbol_id,
+)
+
+
+def _security_metadata(**overrides: Any) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "family_id": "path-traversal",
+        "cwe": ["CWE-22: Improper Limitation of a Pathname"],
+        "source_boundary": "path-param",
+        "control_kind": "canonicalization",
+        "sink_kind": "file-read",
+        "instance_kind": "read-file",
+    }
+    value.update(overrides)
+    return value
+
+
+def _result(
+    *,
+    path: str = "src/app.py",
+    start_line: int = 2,
+    security: object | None = None,
+) -> dict[str, Any]:
+    if security is None:
+        security = _security_metadata()
+    return {
+        "check_id": "local.path-traversal",
+        "path": path,
+        "start": {"line": start_line, "col": 12, "offset": 20},
+        "end": {"line": start_line, "col": 22, "offset": 30},
+        "extra": {
+            "message": "Untrusted path reaches open",
+            "severity": "ERROR",
+            "lines": "open(user_path)",
+            "metadata": {"security": security},
+            "metavars": {
+                "$PATH": {
+                    "abstract_content": "user_path",
+                    "start": {"line": start_line, "col": 17, "offset": 25},
+                    "end": {"line": start_line, "col": 26, "offset": 34},
+                }
+            },
+        },
+    }
+
+
+def _payload(*results: dict[str, Any], errors: list[object] | None = None) -> bytes:
+    return json.dumps(
+        {"version": "1.99.0", "results": list(results), "errors": errors or []}
+    ).encode()
+
+
+def _target(tmp_path: Path) -> Path:
+    target = tmp_path / "target"
+    (target / "src").mkdir(parents=True)
+    (target / "src" / "app.py").write_text(
+        "def read(user_path):\n    return open(user_path).read()\n" + ("\n" * 24),
+        encoding="utf-8",
+    )
+    return target
+
+
+def _write_fake_semgrep(tmp_path: Path, scan_body: str) -> tuple[Path, Path]:
+    executable = tmp_path / "fake semgrep;not-a-shell"
+    record = tmp_path / "args.json"
+    executable.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, os, pathlib, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.99.0')\n"
+        "    raise SystemExit(0)\n"
+        "pathlib.Path(os.environ['FAKE_SEMGREP_ARGS']).write_text("
+        "json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+        + scan_body
+        + "\n",
+        encoding="utf-8",
+    )
+    executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
+    return executable, record
+
+
+def test_rules_digest_is_location_independent_and_content_sensitive(tmp_path: Path) -> None:
+    first = tmp_path / "one" / "rules"
+    second = tmp_path / "two" / "rules"
+    for root in (first, second):
+        root.mkdir(parents=True)
+        (root / "a.yaml").write_text("rules: []\n", encoding="utf-8")
+        (root / "nested").mkdir()
+        (root / "nested" / "b.yaml").write_text("rules: []\n", encoding="utf-8")
+
+    assert compute_rules_digest((first,)) == compute_rules_digest((second,))
+    original = compute_rules_digest((first,))
+    (first / "a.yaml").write_text("rules:\n- id: changed\n", encoding="utf-8")
+    assert compute_rules_digest((first,)) != original
+
+
+def test_parser_normalizes_security_metadata_and_preserves_provenance(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    matches = parse_semgrep_output(
+        _payload(_result()),
+        target_root=target,
+        analyzer_version="1.99.0",
+        rules_digest="a" * 64,
+    )
+
+    assert len(matches) == 1
+    match = matches[0]
+    assert match.analyzer_id == "semgrep"
+    assert match.analyzer_version == "1.99.0"
+    assert match.rule_id == "local.path-traversal"
+    assert match.path == "src/app.py"
+    assert match.start.line == 2
+    assert match.end.column == 22
+    assert match.security.family_id == "path-traversal"
+    assert match.security.cwe == ("CWE-22",)
+    assert match.security.source_boundary_kind == "path-param"
+    assert match.security.control_kind == "canonicalization"
+    assert match.security.sink_kind == "file-read"
+    assert match.security.instance_discriminator == "read-file"
+    assert match.metavariables[0].name == "$PATH"
+    assert match.metavariables[0].abstract_content == "user_path"
+    assert len(match.matched_code_digest) == 64
+    assert len(match.syntax_anchor_digest) == 64
+    assert len(match.result_digest) == 64
+
+
+def test_syntax_anchor_does_not_depend_on_line_number(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    first = parse_semgrep_output(
+        _payload(_result(start_line=2)),
+        target_root=target,
+        analyzer_version="1.99.0",
+        rules_digest="a" * 64,
+    )[0]
+    second = parse_semgrep_output(
+        _payload(_result(start_line=20)),
+        target_root=target,
+        analyzer_version="1.99.0",
+        rules_digest="a" * 64,
+    )[0]
+    assert first.syntax_anchor_digest == second.syntax_anchor_digest
+    assert first.result_digest != second.result_digest
+
+
+def test_complete_metadata_and_symbol_create_strong_identity(tmp_path: Path) -> None:
+    match = parse_semgrep_output(
+        _payload(_result()),
+        target_root=_target(tmp_path),
+        analyzer_version="1.99.0",
+        rules_digest="a" * 64,
+    )[0]
+    symbol_id = canonical_symbol_id("src/app.py", "function", "read")
+    identity = candidate_identity_for_match(match, symbol_id=symbol_id)
+    assert isinstance(identity, StrongCandidateIdentity)
+    assert identity.family_id == "path-traversal"
+    assert identity.instance_discriminator == "read-file"
+
+
+@pytest.mark.parametrize(
+    "security",
+    [
+        {"family_id": "path-traversal", "cwe": []},
+        _security_metadata(source_boundary=None),
+        _security_metadata(control_kind="unknown"),
+    ],
+)
+def test_missing_identity_inputs_create_weak_identity(
+    tmp_path: Path, security: dict[str, Any]
+) -> None:
+    match = parse_semgrep_output(
+        _payload(_result(security=security)),
+        target_root=_target(tmp_path),
+        analyzer_version="1.99.0",
+        rules_digest="a" * 64,
+    )[0]
+    identity = candidate_identity_for_match(match)
+    assert isinstance(identity, WeakCandidateIdentity)
+    assert identity.origin_source_id == "semgrep:local.path-traversal"
+    assert identity.normalized_path == "src/app.py"
+    assert identity.evidence_anchor_digest == match.syntax_anchor_digest
+
+
+@pytest.mark.parametrize(
+    ("security", "pattern"),
+    [
+        ({"cwe": []}, "family_id"),
+        ({"family_id": "path-traversal"}, "cwe"),
+        (_security_metadata(cwe="CWE-22"), "array"),
+        (_security_metadata(typo_control="canonicalization"), "unknown"),
+        (_security_metadata(source_boundary="invented-boundary"), "taxonomy"),
+    ],
+)
+def test_invalid_security_metadata_is_explicit(
+    tmp_path: Path, security: dict[str, Any], pattern: str
+) -> None:
+    with pytest.raises(SemgrepMetadataError, match=pattern):
+        parse_semgrep_output(
+            _payload(_result(security=security)),
+            target_root=_target(tmp_path),
+            analyzer_version="1.99.0",
+            rules_digest="a" * 64,
+        )
+
+
+@pytest.mark.parametrize("path", ["../secret.py", "/outside/secret.py", "a\\b.py"])
+def test_parser_rejects_unsafe_result_paths(tmp_path: Path, path: str) -> None:
+    with pytest.raises(SemgrepInvalidOutput, match="path"):
+        parse_semgrep_output(
+            _payload(_result(path=path)),
+            target_root=_target(tmp_path),
+            analyzer_version="1.99.0",
+            rules_digest="a" * 64,
+        )
+
+
+def test_parser_rejects_location_outside_target_file(tmp_path: Path) -> None:
+    with pytest.raises(SemgrepInvalidOutput, match="outside the target file"):
+        parse_semgrep_output(
+            _payload(_result(start_line=999)),
+            target_root=_target(tmp_path),
+            analyzer_version="1.99.0",
+            rules_digest="a" * 64,
+        )
+
+
+def test_semgrep_reported_errors_are_not_zero_candidates(tmp_path: Path) -> None:
+    with pytest.raises(SemgrepExecutionError, match="reported errors"):
+        parse_semgrep_output(
+            _payload(errors=[{"type": "ParseError", "message": "source omitted"}]),
+            target_root=_target(tmp_path),
+            analyzer_version="1.99.0",
+            rules_digest="a" * 64,
+        )
+
+
+def test_runner_uses_frozen_argument_array_and_records_version_and_rules_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = _target(tmp_path / "target with spaces")
+    rule = tmp_path / "rules with spaces" / "security.yaml"
+    rule.parent.mkdir()
+    rule.write_text("rules: []\n", encoding="utf-8")
+    digest = compute_rules_digest((rule,))
+    payload = _payload(_result()).decode()
+    executable, record = _write_fake_semgrep(
+        tmp_path,
+        "print(" + repr(payload) + ")",
+    )
+    monkeypatch.setenv("FAKE_SEMGREP_ARGS", str(record))
+
+    runner = SemgrepRunner(
+        executable=executable,
+        rules=(rule,),
+        expected_version="1.99.0",
+        expected_rules_digest=digest,
+    )
+    result = runner.run(target)
+
+    assert result.version == "1.99.0"
+    assert result.rules_digest == digest
+    assert len(result.matches) == 1
+    assert json.loads(record.read_text(encoding="utf-8")) == [
+        "scan",
+        "--json",
+        "--quiet",
+        "--metrics=off",
+        "--disable-version-check",
+        "--no-git-ignore",
+        "--no-rewrite-rule-ids",
+        "--config",
+        str(rule.resolve()),
+        ".",
+    ]
+    assert not (tmp_path / "not-a-shell").exists()
+
+
+def test_runner_missing_executable_is_explicit(tmp_path: Path) -> None:
+    rule = tmp_path / "rule.yaml"
+    rule.write_text("rules: []\n", encoding="utf-8")
+    runner = SemgrepRunner(
+        executable=tmp_path / "missing-semgrep",
+        rules=(rule,),
+        expected_version="1.99.0",
+        expected_rules_digest=compute_rules_digest((rule,)),
+    )
+    with pytest.raises(SemgrepUnavailable):
+        runner.run(_target(tmp_path / "repo"))
+
+
+def test_runner_version_mismatch_is_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable, record = _write_fake_semgrep(tmp_path, "print('{}')")
+    monkeypatch.setenv("FAKE_SEMGREP_ARGS", str(record))
+    rule = tmp_path / "rule.yaml"
+    rule.write_text("rules: []\n", encoding="utf-8")
+    runner = SemgrepRunner(
+        executable=executable,
+        rules=(rule,),
+        expected_version="2.0.0",
+        expected_rules_digest=compute_rules_digest((rule,)),
+    )
+    with pytest.raises(SemgrepVersionMismatch, match="expected"):
+        runner.run(_target(tmp_path / "repo"))
+
+
+def test_runner_rechecks_rules_digest_before_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable, record = _write_fake_semgrep(tmp_path, "print('{}')")
+    monkeypatch.setenv("FAKE_SEMGREP_ARGS", str(record))
+    rule = tmp_path / "rule.yaml"
+    rule.write_text("rules: []\n", encoding="utf-8")
+    digest = compute_rules_digest((rule,))
+    runner = SemgrepRunner(
+        executable=executable,
+        rules=(rule,),
+        expected_version="1.99.0",
+        expected_rules_digest=digest,
+    )
+    rule.write_text("rules:\n- id: mutated\n", encoding="utf-8")
+    with pytest.raises(SemgrepRulesMismatch):
+        runner.run(_target(tmp_path / "repo"))
+
+
+def test_runner_rechecks_rules_digest_after_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rule = tmp_path / "rule.yaml"
+    rule.write_text("rules: []\n", encoding="utf-8")
+    digest = compute_rules_digest((rule,))
+    payload = _payload(_result()).decode()
+    scan_body = (
+        "pathlib.Path(os.environ['FAKE_SEMGREP_RULE']).write_text("
+        "'rules:\\n- id: changed\\n', encoding='utf-8'); "
+        "print(" + repr(payload) + ")"
+    )
+    executable, record = _write_fake_semgrep(tmp_path, scan_body)
+    monkeypatch.setenv("FAKE_SEMGREP_ARGS", str(record))
+    monkeypatch.setenv("FAKE_SEMGREP_RULE", str(rule))
+    runner = SemgrepRunner(
+        executable=executable,
+        rules=(rule,),
+        expected_version="1.99.0",
+        expected_rules_digest=digest,
+    )
+    with pytest.raises(SemgrepRulesMismatch, match="during execution"):
+        runner.run(_target(tmp_path / "repo"))
+
+
+@pytest.mark.parametrize(
+    ("scan_body", "error_type", "timeout_seconds"),
+    [
+        ("import time; time.sleep(5)", SemgrepTimeout, 0.1),
+        ("print('x' * 100000)", SemgrepOutputTooLarge, 2.0),
+        ("print('not-json')", SemgrepInvalidOutput, 2.0),
+        (
+            "print('failure', file=sys.stderr); raise SystemExit(2)",
+            SemgrepExecutionError,
+            2.0,
+        ),
+    ],
+)
+def test_runner_failures_are_explicit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scan_body: str,
+    error_type: type[Exception],
+    timeout_seconds: float,
+) -> None:
+    executable, record = _write_fake_semgrep(tmp_path, scan_body)
+    monkeypatch.setenv("FAKE_SEMGREP_ARGS", str(record))
+    rule = tmp_path / "rule.yaml"
+    rule.write_text("rules: []\n", encoding="utf-8")
+    runner = SemgrepRunner(
+        executable=executable,
+        rules=(rule,),
+        expected_version="1.99.0",
+        expected_rules_digest=compute_rules_digest((rule,)),
+        timeout_seconds=timeout_seconds,
+        max_output_bytes=1024,
+    )
+    with pytest.raises(error_type):
+        runner.run(_target(tmp_path / "repo"))
+
+
+def test_rules_digest_rejects_symlinks(tmp_path: Path) -> None:
+    rule = tmp_path / "rule.yaml"
+    rule.write_text("rules: []\n", encoding="utf-8")
+    link = tmp_path / "linked-rule.yaml"
+    link.symlink_to(rule)
+    with pytest.raises(SemgrepRulesMismatch, match="symbolic link"):
+        compute_rules_digest((link,))

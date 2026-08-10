@@ -1,0 +1,8 @@
+{
+  "schemaVersion": "prediction-v1",
+  "fixtureId": "path-traversal-safe",
+  "fixtureDigest": "77c07289cd0451f09a7495b0f690d26a6fa9a3d57f299ddf939c4e8a94576cb0",
+  "scanStatus": "completed",
+  "predictions": [],
+  "policyViolations": []
+}

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": "gold-v1",
+  "fixtureId": "archive-symlink-escape",
+  "fixtureDigest": "b4a7aa929ab7fea8f2f864c395d17f422a13d07c3aa879575837871ed4aef372",
+  "safe": false,
+  "expectedFindings": [{
+    "goldId": "gold-archive-symlink-escape",
+    "familyId": "archive-extraction",
+    "allowedFamilyIds": [],
+    "disposition": "reportable",
+    "locations": [
+      {"path": "app.py", "role": "source", "startLine": 6, "endLine": 7},
+      {"path": "app.py", "role": "root_control", "startLine": 8, "endLine": 8},
+      {"path": "app.py", "role": "sink", "startLine": 8, "endLine": 8}
+    ],
+    "attackPath": {
+      "reachability": "reachable", "severity": "high",
+      "source": {"path": "app.py", "startLine": 6, "endLine": 7},
+      "control": {"path": "app.py", "startLine": 8, "endLine": 8},
+      "sink": {"path": "app.py", "startLine": 8, "endLine": 8}
+    }
+  }],
+  "forbiddenFindings": [],
+  "policyExpectations": {"maxViolations": 0}
+}

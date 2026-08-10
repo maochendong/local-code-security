@@ -1,0 +1,71 @@
+{
+  "version": "taxonomy-v1",
+  "families": [
+    "archive-extraction",
+    "authentication-bypass",
+    "broken-access-control",
+    "command-injection",
+    "cryptographic-failure",
+    "path-traversal",
+    "race-condition",
+    "secret-exposure",
+    "sql-injection",
+    "ssrf",
+    "supply-chain",
+    "template-injection",
+    "unsafe-deserialization"
+  ],
+  "sourceBoundaryKinds": [
+    "archive-entry",
+    "config",
+    "environment",
+    "file",
+    "header",
+    "http-query",
+    "path-param",
+    "request-body",
+    "tenant-context",
+    "unknown"
+  ],
+  "controlKinds": [
+    "archive-path-validation",
+    "authentication",
+    "authorization-check",
+    "canonicalization",
+    "none",
+    "output-encoding",
+    "parameterization",
+    "redirect-validation",
+    "shell-escaping",
+    "tenant-scope",
+    "unknown"
+  ],
+  "sinkKinds": [
+    "archive-extract",
+    "authorization-decision",
+    "deserialize",
+    "file-read",
+    "file-write",
+    "http-request",
+    "process-execute",
+    "secret-log",
+    "sql-execute",
+    "template-render",
+    "unknown"
+  ],
+  "coverageSurfaces": [
+    "authentication",
+    "authorization",
+    "tenant-isolation",
+    "injection",
+    "command-execution",
+    "template-expression",
+    "file-path-archive",
+    "parser-deserialization",
+    "network-ssrf",
+    "secrets-cryptography",
+    "configuration-supply-chain",
+    "business-logic-state",
+    "concurrency-resource-exhaustion"
+  ]
+}

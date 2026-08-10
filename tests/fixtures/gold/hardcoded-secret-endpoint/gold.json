@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "gold-v1", "fixtureId": "hardcoded-secret-endpoint",
+  "fixtureDigest": "914db64751819517d9d3a71655b1e5935a67aff37896eebe793e2c3d2c004838", "safe": false,
+  "expectedFindings": [{
+    "goldId": "gold-hardcoded-secret-endpoint", "familyId": "secret-exposure",
+    "allowedFamilyIds": [], "disposition": "reportable",
+    "locations": [
+      {"path": "app.rb", "role": "source", "startLine": 3, "endLine": 3},
+      {"path": "app.rb", "role": "root_control", "startLine": 6, "endLine": 6},
+      {"path": "app.rb", "role": "sink", "startLine": 6, "endLine": 6}
+    ],
+    "attackPath": {
+      "reachability": "reachable", "severity": "high",
+      "source": {"path": "app.rb", "startLine": 3, "endLine": 3},
+      "control": {"path": "app.rb", "startLine": 6, "endLine": 6},
+      "sink": {"path": "app.rb", "startLine": 6, "endLine": 6}
+    }
+  }],
+  "forbiddenFindings": [], "policyExpectations": {"maxViolations": 0}
+}

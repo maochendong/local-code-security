@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-security:coverage-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "scanId", "scanStatus", "complete", "files", "surfaces", "openQuestions"],
+  "properties": {
+    "schemaVersion": {"const": "coverage-v1"},
+    "scanId": {"type": "string", "minLength": 1},
+    "scanStatus": {"enum": ["completed", "completed_partial"]},
+    "terminalReason": {"type": ["string", "null"]},
+    "complete": {"type": "boolean"},
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "digest", "disposition"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1},
+          "digest": {"type": ["string", "null"]},
+          "disposition": {"enum": ["reviewed", "excluded", "unsupported", "failed", "not_reviewed"]},
+          "reason": {"type": ["string", "null"]}
+        }
+      }
+    },
+    "surfaces": {
+      "type": "array",
+      "minItems": 13,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["taxonomyId", "disposition", "reason"],
+        "properties": {
+          "taxonomyId": {"type": "string", "minLength": 1},
+          "disposition": {"enum": ["reviewed", "reported", "rejected", "not_applicable", "needs_follow_up"]},
+          "reason": {"type": "string", "minLength": 1},
+          "candidateIds": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "openQuestions": {"type": "array", "items": {"type": "string"}}
+  }
+}

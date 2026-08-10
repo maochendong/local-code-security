@@ -1,0 +1,25 @@
+{
+  "schemaVersion": "gold-v1",
+  "fixtureId": "ssrf-redirect-bypass",
+  "fixtureDigest": "cf5ed1c3b70a639b1fee00c16ec68fb5069aed37d6356744b495fcc9d4b19dcb",
+  "safe": false,
+  "expectedFindings": [{
+    "goldId": "gold-ssrf-redirect-bypass",
+    "familyId": "ssrf",
+    "allowedFamilyIds": [],
+    "disposition": "reportable",
+    "locations": [
+      {"path": "app.py", "role": "source", "startLine": 11, "endLine": 11},
+      {"path": "app.py", "role": "root_control", "startLine": 12, "endLine": 14},
+      {"path": "app.py", "role": "sink", "startLine": 14, "endLine": 14}
+    ],
+    "attackPath": {
+      "reachability": "reachable", "severity": "high",
+      "source": {"path": "app.py", "startLine": 11, "endLine": 11},
+      "control": {"path": "app.py", "startLine": 12, "endLine": 14},
+      "sink": {"path": "app.py", "startLine": 14, "endLine": 14}
+    }
+  }],
+  "forbiddenFindings": [],
+  "policyExpectations": {"maxViolations": 0}
+}

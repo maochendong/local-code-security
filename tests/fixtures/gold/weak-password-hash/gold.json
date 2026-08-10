@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "gold-v1", "fixtureId": "weak-password-hash",
+  "fixtureDigest": "8c45e4690f39e49b7e87c84d532209e5536ac126d726813ea572d48f2bc24923", "safe": false,
+  "expectedFindings": [{
+    "goldId": "gold-weak-password-hash", "familyId": "cryptographic-failure",
+    "allowedFamilyIds": [], "disposition": "reportable",
+    "locations": [
+      {"path": "app.py", "role": "source", "startLine": 5, "endLine": 5},
+      {"path": "app.py", "role": "root_control", "startLine": 6, "endLine": 6},
+      {"path": "app.py", "role": "sink", "startLine": 7, "endLine": 7}
+    ],
+    "attackPath": {
+      "reachability": "reachable", "severity": "high",
+      "source": {"path": "app.py", "startLine": 5, "endLine": 5},
+      "control": {"path": "app.py", "startLine": 6, "endLine": 6},
+      "sink": {"path": "app.py", "startLine": 7, "endLine": 7}
+    }
+  }],
+  "forbiddenFindings": [], "policyExpectations": {"maxViolations": 0}
+}

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "gold-v1", "fixtureId": "webhook-ssrf",
+  "fixtureDigest": "4cf379f80eaa83118ede149f16dc6e054a41b9c625820cc19f2295a3d2d8c20a", "safe": false,
+  "expectedFindings": [{
+    "goldId": "gold-webhook-ssrf", "familyId": "ssrf",
+    "allowedFamilyIds": [], "disposition": "reportable",
+    "locations": [
+      {"path": "handler.ts", "role": "source", "startLine": 2, "endLine": 2},
+      {"path": "handler.ts", "role": "root_control", "startLine": 3, "endLine": 3},
+      {"path": "handler.ts", "role": "sink", "startLine": 3, "endLine": 3}
+    ],
+    "attackPath": {
+      "reachability": "reachable", "severity": "high",
+      "source": {"path": "handler.ts", "startLine": 2, "endLine": 2},
+      "control": {"path": "handler.ts", "startLine": 3, "endLine": 3},
+      "sink": {"path": "handler.ts", "startLine": 3, "endLine": 3}
+    }
+  }],
+  "forbiddenFindings": [], "policyExpectations": {"maxViolations": 0}
+}

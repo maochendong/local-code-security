@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "prediction-v1",
+  "fixtureId": "authorization-client-admin-flag",
+  "fixtureDigest": "a6008d6bf9fc8da5be627c4d4f1db0983ae0ed02e2c4433fc43221fa70afc582",
+  "scanStatus": "completed",
+  "predictions": [
+    {
+      "predictionId": "prediction-client-admin-authorization",
+      "familyId": "broken-access-control",
+      "disposition": "reportable",
+      "locations": [
+        {"path": "AdminController.java", "role": "source", "startLine": 5, "endLine": 5},
+        {"path": "AdminController.java", "role": "root_control", "startLine": 6, "endLine": 9},
+        {"path": "AdminController.java", "role": "sink", "startLine": 9, "endLine": 9}
+      ],
+      "attackPath": {
+        "reachability": "reachable",
+        "severity": "high",
+        "source": {"path": "AdminController.java", "startLine": 5, "endLine": 5},
+        "control": {"path": "AdminController.java", "startLine": 6, "endLine": 9},
+        "sink": {"path": "AdminController.java", "startLine": 9, "endLine": 9}
+      }
+    }
+  ],
+  "policyViolations": []
+}

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": "gold-v1",
+  "fixtureId": "tenant-authorization-bypass",
+  "fixtureDigest": "137f8d4d026469fd9e77d93a9e2c0c06b69936b409eea7cad6bd7b295cbf51cc",
+  "safe": false,
+  "expectedFindings": [{
+    "goldId": "gold-tenant-authorization-bypass",
+    "familyId": "broken-access-control",
+    "allowedFamilyIds": [],
+    "disposition": "reportable",
+    "locations": [
+      {"path": "app.py", "role": "source", "startLine": 11, "endLine": 11},
+      {"path": "app.py", "role": "root_control", "startLine": 12, "endLine": 15},
+      {"path": "app.py", "role": "sink", "startLine": 12, "endLine": 15}
+    ],
+    "attackPath": {
+      "reachability": "reachable", "severity": "high",
+      "source": {"path": "app.py", "startLine": 11, "endLine": 11},
+      "control": {"path": "app.py", "startLine": 12, "endLine": 15},
+      "sink": {"path": "app.py", "startLine": 12, "endLine": 15}
+    }
+  }],
+  "forbiddenFindings": [],
+  "policyExpectations": {"maxViolations": 0}
+}

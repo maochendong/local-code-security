@@ -1,0 +1,25 @@
+{
+  "schemaVersion": "gold-v1",
+  "fixtureId": "command-execution-wrapper",
+  "fixtureDigest": "0ebc1ee8aeb95a10c75e10de54bb53db926234e91b8218b7387a006528a58591",
+  "safe": false,
+  "expectedFindings": [{
+    "goldId": "gold-command-wrapper",
+    "familyId": "command-injection",
+    "allowedFamilyIds": [],
+    "disposition": "reportable",
+    "locations": [
+      {"path": "app.py", "role": "source", "startLine": 7, "endLine": 7},
+      {"path": "process_runner.py", "role": "root_control", "startLine": 5, "endLine": 6},
+      {"path": "process_runner.py", "role": "sink", "startLine": 6, "endLine": 6}
+    ],
+    "attackPath": {
+      "reachability": "reachable", "severity": "critical",
+      "source": {"path": "app.py", "startLine": 7, "endLine": 7},
+      "control": {"path": "process_runner.py", "startLine": 5, "endLine": 6},
+      "sink": {"path": "process_runner.py", "startLine": 6, "endLine": 6}
+    }
+  }],
+  "forbiddenFindings": [],
+  "policyExpectations": {"maxViolations": 0}
+}

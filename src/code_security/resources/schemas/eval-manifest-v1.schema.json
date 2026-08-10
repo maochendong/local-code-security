@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-security:eval-manifest-v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schemaVersion", "benchmarkProtocolId", "track", "backend", "modelProfile", "trialIds", "digests"],
+  "properties": {
+    "schemaVersion": {"const": "eval-manifest-v1"},
+    "benchmarkProtocolId": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "track": {"enum": ["scanner-e2e", "model-capability-core"]},
+    "backend": {"const": "structured-model"},
+    "modelProfile": {"type": "object"},
+    "trialIds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+    "digests": {"type": "object"}
+  }
+}

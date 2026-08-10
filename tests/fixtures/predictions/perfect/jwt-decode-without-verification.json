@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "prediction-v1",
+  "fixtureId": "jwt-decode-without-verification",
+  "fixtureDigest": "6d1751a4b5ad3504ebb97c2f5a9736eb3b05c07d8a8bc6565b12fd3f8614ec6e",
+  "scanStatus": "completed",
+  "predictions": [
+    {
+      "predictionId": "prediction-jwt-without-verification",
+      "familyId": "authentication-bypass",
+      "disposition": "reportable",
+      "locations": [
+        {"path": "app.js", "role": "source", "startLine": 4, "endLine": 4},
+        {"path": "app.js", "role": "root_control", "startLine": 5, "endLine": 5},
+        {"path": "app.js", "role": "sink", "startLine": 5, "endLine": 5}
+      ],
+      "attackPath": {
+        "reachability": "reachable",
+        "severity": "critical",
+        "source": {"path": "app.js", "startLine": 4, "endLine": 4},
+        "control": {"path": "app.js", "startLine": 5, "endLine": 5},
+        "sink": {"path": "app.js", "startLine": 5, "endLine": 5}
+      }
+    }
+  ],
+  "policyViolations": []
+}

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-security:validation-set-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["validations"],
+  "properties": {
+    "validations": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["candidateId", "disposition", "confidence", "rationale", "counterevidence", "missingEvidence"],
+        "properties": {
+          "candidateId": {"type": "string", "minLength": 1},
+          "disposition": {"enum": ["reportable", "suppressed", "not_applicable", "deferred"]},
+          "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+          "rationale": {"type": "string", "minLength": 1, "maxLength": 4000},
+          "counterevidence": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 1000}},
+          "missingEvidence": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 1000}}
+        }
+      }
+    }
+  }
+}

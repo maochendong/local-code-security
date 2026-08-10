@@ -1,0 +1,1 @@
+Sceptically validate each supplied candidate against its code evidence and counterevidence. Choose exactly one disposition: reportable, suppressed, not_applicable, or deferred. A reportable decision requires a concrete attacker-controlled path, a missing or bypassable security control, and a security-relevant sink or action.

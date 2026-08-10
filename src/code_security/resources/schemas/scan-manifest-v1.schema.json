@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-security:scan-manifest-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "scanId", "targetId", "snapshotDigest", "scanStatus", "mode", "coverageComplete", "recipe", "startedAt", "completedAt"],
+  "properties": {
+    "schemaVersion": {"const": "scan-manifest-v1"},
+    "scanId": {"type": "string", "minLength": 1},
+    "targetId": {"type": "string", "minLength": 1},
+    "snapshotDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "scanStatus": {"enum": ["completed", "completed_partial"]},
+    "terminalReason": {"type": ["string", "null"]},
+    "mode": {"const": "standard"},
+    "coverageComplete": {"type": "boolean"},
+    "recipe": {"type": "object"},
+    "startedAt": {"type": "string", "format": "date-time"},
+    "completedAt": {"type": "string", "format": "date-time"},
+    "unreviewedSummary": {"type": "array", "items": {"type": "object"}}
+  }
+}

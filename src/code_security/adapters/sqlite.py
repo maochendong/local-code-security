@@ -1,0 +1,3304 @@
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import uuid
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Final
+
+from code_security.domain.coverage import BASELINE_RISK_SURFACES
+from code_security.domain.models import (
+    canonical_relative_path,
+    digest_components,
+    require_sha256,
+    sha256_text,
+)
+from code_security.domain.states import (
+    ScanPhase,
+    ScanStatus,
+    require_phase_transition,
+)
+
+MIGRATION_VERSION: Final = 1
+REQUIRED_ARTIFACT_KINDS: Final = frozenset({"manifest", "findings", "coverage", "report", "sarif"})
+
+
+class RepositoryError(RuntimeError):
+    pass
+
+
+class CancelOutcome(StrEnum):
+    CANCELLED_QUEUED = "cancelled_queued"
+    ACCEPTED_RUNNING = "accepted_running"
+    ALREADY_REQUESTED = "already_requested"
+    ALREADY_TERMINAL = "already_terminal"
+
+
+@dataclass(frozen=True, slots=True)
+class ScanRecord:
+    scan_id: str
+    target_id: str
+    status: ScanStatus
+    phase: ScanPhase
+    lease_id: str | None
+    lease_generation: int
+    executor_id: str | None
+    lease_expires_at: float | None
+    terminal_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ScanContext:
+    scan_id: str
+    target_id: str
+    target_path: str
+    output_dir: str
+    mode: str
+    scope: str
+    recipe: Mapping[str, Any]
+    resource_budget: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class Lease:
+    scan_id: str
+    target_id: str
+    executor_id: str
+    lease_id: str
+    generation: int
+    expires_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class ScanEvent:
+    scan_id: str
+    seq: int
+    event_type: str
+    phase: ScanPhase
+    payload: Mapping[str, Any]
+    created_at: float
+    is_terminal: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactToSeal:
+    kind: str
+    relative_path: str
+    media_type: str
+    sha256: str
+
+    def __post_init__(self) -> None:
+        if self.kind not in REQUIRED_ARTIFACT_KINDS:
+            raise ValueError(f"unknown artifact kind: {self.kind}")
+        object.__setattr__(self, "relative_path", canonical_relative_path(self.relative_path))
+        if not self.media_type.strip():
+            raise ValueError("artifact media_type must not be empty")
+        object.__setattr__(self, "sha256", require_sha256(self.sha256))
+
+
+@dataclass(frozen=True, slots=True)
+class ReapedScan:
+    scan_id: str
+    status: ScanStatus
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryFileEntry:
+    path: str
+    digest: str | None
+    language: str
+    size_bytes: int
+    token_estimate: int
+    disposition: str = "pending"
+    machine_reason: str | None = None
+    last_attempt_phase: ScanPhase | None = None
+    review_batch: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FileDispositionEntry:
+    path: str
+    disposition: str
+    machine_reason: str | None = None
+    last_attempt_phase: ScanPhase | None = None
+    review_batch: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkEntry:
+    chunk_id: str
+    path: str
+    symbol_id: str | None
+    symbol_name: str | None
+    symbol_kind: str
+    start_line: int
+    end_line: int
+    content_digest: str
+    token_count: int
+    summary: str
+    risk_tags: tuple[str, ...]
+    cache_key_digest: str
+    chunker_version: str = "chunker-v1"
+    summary_schema_version: str = "summary-v1"
+    summary_prompt_digest: str = "deterministic"
+    model_artifact_digest: str = "none"
+    model_profile_digest: str = "none"
+    tokenizer_digest: str = "conservative-v1"
+    chat_template_digest: str = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateObservationEntry:
+    origin_kind: str
+    origin_source_id: str
+    evidence_anchor_digest: str
+    task_id: str | None = None
+    pass_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateLocationEntry:
+    path: str
+    start_line: int
+    end_line: int
+    evidence_role: str
+    description: str
+    content_digest: str
+    symbol_id: str | None = None
+    symbol_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateEntry:
+    candidate_id: str
+    stable_key: str
+    identity_strength: str
+    family_id: str
+    title: str
+    cwe: tuple[str, ...]
+    source_boundary_kind: str | None
+    control_kind: str | None
+    sink_kind: str | None
+    instance_discriminator: str
+    attacker_input: str
+    broken_control: str | None
+    impact: str
+    evidence_summary: str
+    first_pass: int | None = None
+    status: str = "accepted"
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateWriteResult:
+    candidate_id: str
+    is_new_candidate: bool
+    is_new_observation: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationEntry:
+    disposition: str
+    confidence: float
+    rationale: str
+    counterevidence: tuple[str, ...] = ()
+    missing_evidence: tuple[str, ...] = ()
+    model_call_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AttackPathEntry:
+    decision: str
+    reachability: str
+    dataflow: tuple[str, ...]
+    severity: str
+    rationale: str
+    change_conditions: tuple[str, ...] = ()
+    model_call_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StoredCandidate:
+    candidate: CandidateEntry
+    observations: tuple[CandidateObservationEntry, ...]
+    locations: tuple[CandidateLocationEntry, ...]
+    validation: ValidationEntry | None
+    attack_path: AttackPathEntry | None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCallEntry:
+    call_id: str
+    phase: ScanPhase
+    schema_name: str
+    provider: str
+    model: str
+    context_window: int
+    working_context: int
+    estimated_input_tokens: int
+    usage_available: bool
+    input_tokens: int | None
+    output_tokens: int | None
+    request_digest: str
+    status: str
+    pass_index: int | None = None
+    candidate_id: str | None = None
+    duration_seconds: float | None = None
+    finish_reason: str | None = None
+    schema_attempts: int = 1
+    response_digest: str | None = None
+    error_code: str | None = None
+
+
+_MIGRATION_1_BASE: tuple[str, ...] = (
+    """
+    CREATE TABLE security_targets (
+        target_id TEXT PRIMARY KEY,
+        canonical_path TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        git_remote TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE scans (
+        scan_id TEXT PRIMARY KEY,
+        target_id TEXT NOT NULL REFERENCES security_targets(target_id),
+        mode TEXT NOT NULL CHECK (mode IN ('standard', 'deep')),
+        status TEXT NOT NULL CHECK (status IN
+          ('queued','running','completed','completed_partial','failed','cancelled','interrupted')),
+        phase TEXT NOT NULL CHECK (phase IN
+          ('queued','preflight','inventory','semantic_chunks','semgrep','threat_model',
+           'discovery','canonicalization','validation','attack_path','coverage','contracts',
+           'reports','finalization')),
+        scope TEXT NOT NULL DEFAULT '.',
+        revision TEXT,
+        snapshot_digest TEXT,
+        output_dir TEXT NOT NULL,
+        recipe_json TEXT NOT NULL,
+        model_profile TEXT,
+        context_window INTEGER,
+        working_context INTEGER,
+        resource_budget_json TEXT NOT NULL,
+        terminal_reason TEXT,
+        error_code TEXT,
+        priority INTEGER NOT NULL DEFAULT 0,
+        requested_by TEXT,
+        submission_session_id TEXT,
+        executor_id TEXT,
+        lease_id TEXT,
+        lease_generation INTEGER NOT NULL DEFAULT 0 CHECK (lease_generation >= 0),
+        lease_expires_at REAL,
+        heartbeat_at REAL,
+        queued_at REAL NOT NULL,
+        started_at REAL,
+        completed_at REAL,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX scans_queue_idx ON scans(status, queued_at, scan_id)",
+    "CREATE INDEX scans_target_status_idx ON scans(target_id, status)",
+    "CREATE UNIQUE INDEX scans_active_lease_idx ON scans(lease_id) WHERE status='running'",
+    """
+    CREATE TABLE scan_progress (
+        scan_id TEXT PRIMARY KEY REFERENCES scans(scan_id) ON DELETE CASCADE,
+        files_total INTEGER NOT NULL DEFAULT 0,
+        files_reviewed INTEGER NOT NULL DEFAULT 0,
+        chunks_total INTEGER NOT NULL DEFAULT 0,
+        candidates_total INTEGER NOT NULL DEFAULT 0,
+        validations_total INTEGER NOT NULL DEFAULT 0,
+        findings_total INTEGER NOT NULL DEFAULT 0,
+        current_pass INTEGER NOT NULL DEFAULT 0,
+        no_new_streak INTEGER NOT NULL DEFAULT 0,
+        model_calls INTEGER NOT NULL DEFAULT 0,
+        agent_tasks INTEGER NOT NULL DEFAULT 0,
+        measured_input_tokens INTEGER NOT NULL DEFAULT 0,
+        input_usage_unavailable_calls INTEGER NOT NULL DEFAULT 0,
+        wall_clock_seconds REAL NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE scan_events (
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL CHECK (seq > 0),
+        event_type TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        is_terminal INTEGER NOT NULL DEFAULT 0 CHECK (is_terminal IN (0,1)),
+        PRIMARY KEY (scan_id, seq)
+    )
+    """,
+    "CREATE UNIQUE INDEX scan_one_terminal_event ON scan_events(scan_id) WHERE is_terminal=1",
+    """
+    CREATE TABLE scan_control_requests (
+        request_id TEXT PRIMARY KEY,
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind='cancel'),
+        reason TEXT NOT NULL,
+        requested_by TEXT,
+        idempotency_key TEXT NOT NULL,
+        requested_at REAL NOT NULL,
+        acknowledged_at REAL,
+        outcome TEXT,
+        UNIQUE(scan_id, kind, idempotency_key)
+    )
+    """,
+    """
+    CREATE TABLE scan_files (
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        digest TEXT,
+        language TEXT,
+        size_bytes INTEGER NOT NULL,
+        token_estimate INTEGER NOT NULL,
+        disposition TEXT NOT NULL,
+        machine_reason TEXT,
+        last_attempt_phase TEXT,
+        review_batch TEXT,
+        PRIMARY KEY(scan_id, path)
+    )
+    """,
+    """
+    CREATE TABLE file_chunks (
+        chunk_id TEXT NOT NULL,
+        scan_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        symbol_id TEXT,
+        symbol_name TEXT,
+        symbol_kind TEXT,
+        start_line INTEGER,
+        end_line INTEGER,
+        content_digest TEXT NOT NULL,
+        token_count INTEGER NOT NULL,
+        summary TEXT,
+        risk_tags_json TEXT NOT NULL DEFAULT '[]',
+        cache_key_digest TEXT,
+        chunker_version TEXT NOT NULL,
+        summary_schema_version TEXT NOT NULL,
+        summary_prompt_digest TEXT NOT NULL,
+        model_artifact_digest TEXT NOT NULL,
+        model_profile_digest TEXT NOT NULL,
+        tokenizer_digest TEXT NOT NULL,
+        chat_template_digest TEXT NOT NULL,
+        PRIMARY KEY(scan_id,chunk_id),
+        FOREIGN KEY(scan_id,path) REFERENCES scan_files(scan_id,path) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE scan_passes (
+        pass_id TEXT PRIMARY KEY,
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        pass_index INTEGER NOT NULL,
+        focus TEXT NOT NULL,
+        input_size INTEGER NOT NULL DEFAULT 0,
+        candidates_before INTEGER NOT NULL DEFAULT 0,
+        candidates_after INTEGER NOT NULL DEFAULT 0,
+        new_candidates INTEGER NOT NULL DEFAULT 0,
+        prompt_digest TEXT,
+        status TEXT NOT NULL,
+        error_code TEXT,
+        started_at REAL,
+        completed_at REAL,
+        UNIQUE(scan_id, pass_index)
+    )
+    """,
+    """
+    CREATE TABLE candidates (
+        candidate_id TEXT NOT NULL,
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        stable_key TEXT NOT NULL,
+        identity_strength TEXT NOT NULL CHECK(identity_strength IN ('strong','weak')),
+        family_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        cwe_json TEXT NOT NULL DEFAULT '[]',
+        source_boundary_kind TEXT,
+        control_kind TEXT,
+        sink_kind TEXT,
+        instance_discriminator TEXT NOT NULL,
+        attacker_input TEXT NOT NULL,
+        broken_control TEXT,
+        impact TEXT,
+        evidence_summary TEXT,
+        first_pass INTEGER,
+        status TEXT NOT NULL,
+        PRIMARY KEY(scan_id,candidate_id),
+        UNIQUE(scan_id, stable_key)
+    )
+    """,
+    """
+    CREATE TABLE candidate_observations (
+        observation_id TEXT NOT NULL,
+        scan_id TEXT NOT NULL,
+        candidate_id TEXT NOT NULL,
+        origin_kind TEXT NOT NULL,
+        origin_source_id TEXT NOT NULL,
+        task_id TEXT,
+        pass_id TEXT,
+        evidence_anchor_digest TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        PRIMARY KEY(scan_id,observation_id),
+        FOREIGN KEY(scan_id,candidate_id)
+          REFERENCES candidates(scan_id,candidate_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE candidate_locations (
+        location_id TEXT NOT NULL,
+        scan_id TEXT NOT NULL,
+        candidate_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        start_line INTEGER,
+        end_line INTEGER,
+        evidence_role TEXT NOT NULL,
+        description TEXT NOT NULL,
+        content_digest TEXT NOT NULL,
+        symbol_id TEXT,
+        symbol_name TEXT,
+        PRIMARY KEY(scan_id,location_id),
+        FOREIGN KEY(scan_id,candidate_id)
+          REFERENCES candidates(scan_id,candidate_id) ON DELETE CASCADE,
+        FOREIGN KEY(scan_id,path)
+          REFERENCES scan_files(scan_id,path) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE candidate_validations (
+        validation_id TEXT NOT NULL,
+        scan_id TEXT NOT NULL,
+        candidate_id TEXT NOT NULL,
+        disposition TEXT NOT NULL,
+        confidence REAL,
+        rationale TEXT,
+        counterevidence_json TEXT NOT NULL DEFAULT '[]',
+        missing_evidence_json TEXT NOT NULL DEFAULT '[]',
+        model_call_id TEXT,
+        created_at REAL NOT NULL,
+        PRIMARY KEY(scan_id,validation_id),
+        UNIQUE(scan_id,candidate_id),
+        FOREIGN KEY(scan_id,candidate_id)
+          REFERENCES candidates(scan_id,candidate_id) ON DELETE CASCADE,
+        FOREIGN KEY(scan_id,model_call_id)
+          REFERENCES model_calls(scan_id,call_id)
+    )
+    """,
+    """
+    CREATE TABLE candidate_attack_paths (
+        attack_path_id TEXT NOT NULL,
+        scan_id TEXT NOT NULL,
+        candidate_id TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        reachability TEXT,
+        dataflow_json TEXT NOT NULL DEFAULT '[]',
+        severity TEXT,
+        rationale TEXT,
+        change_conditions_json TEXT NOT NULL DEFAULT '[]',
+        model_call_id TEXT,
+        created_at REAL NOT NULL,
+        PRIMARY KEY(scan_id,attack_path_id),
+        UNIQUE(scan_id,candidate_id),
+        FOREIGN KEY(scan_id,candidate_id)
+          REFERENCES candidates(scan_id,candidate_id) ON DELETE CASCADE,
+        FOREIGN KEY(scan_id,model_call_id)
+          REFERENCES model_calls(scan_id,call_id)
+    )
+    """,
+    """
+    CREATE TABLE findings (
+        finding_id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL UNIQUE,
+        rule_id TEXT NOT NULL,
+        identity_anchor TEXT NOT NULL,
+        instance_discriminator TEXT NOT NULL,
+        first_seen_at REAL NOT NULL,
+        last_seen_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE finding_occurrences (
+        occurrence_id TEXT PRIMARY KEY,
+        finding_id TEXT REFERENCES findings(finding_id),
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        candidate_id TEXT NOT NULL,
+        provisional INTEGER NOT NULL DEFAULT 0 CHECK(provisional IN (0,1)),
+        title TEXT NOT NULL,
+        summary TEXT,
+        severity TEXT,
+        confidence REAL,
+        UNIQUE(scan_id,candidate_id),
+        FOREIGN KEY(scan_id,candidate_id) REFERENCES candidates(scan_id,candidate_id)
+    )
+    """,
+    """
+    CREATE TABLE coverage_surfaces (
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        taxonomy_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        is_baseline INTEGER NOT NULL DEFAULT 1 CHECK(is_baseline IN (0,1)),
+        disposition TEXT,
+        candidate_refs_json TEXT NOT NULL DEFAULT '[]',
+        reason TEXT,
+        evidence_json TEXT NOT NULL DEFAULT '[]',
+        PRIMARY KEY(scan_id,taxonomy_id)
+    )
+    """,
+    """
+    CREATE TABLE scan_artifacts (
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        artifact_kind TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        relative_path TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        sealed INTEGER NOT NULL CHECK(sealed IN (0,1)),
+        created_at REAL NOT NULL,
+        PRIMARY KEY(scan_id,artifact_kind)
+    )
+    """,
+    """
+    CREATE TRIGGER scan_artifact_insert_guard
+    BEFORE INSERT ON scan_artifacts
+    WHEN NOT EXISTS(
+      SELECT 1 FROM scans
+      WHERE scan_id=NEW.scan_id AND status='running'
+        AND phase='finalization'
+        AND lease_generation=NEW.generation
+        AND NOT EXISTS(
+          SELECT 1 FROM scan_control_requests
+          WHERE scan_id=NEW.scan_id AND kind='cancel'
+        )
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'sealed artifact requires an active uncancelled fence');
+    END
+    """,
+    """
+    CREATE TRIGGER sealed_artifact_no_update
+    BEFORE UPDATE ON scan_artifacts WHEN OLD.sealed=1
+    BEGIN
+      SELECT RAISE(ABORT, 'sealed artifacts are immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER sealed_artifact_no_delete
+    BEFORE DELETE ON scan_artifacts WHEN OLD.sealed=1
+    BEGIN
+      SELECT RAISE(ABORT, 'sealed artifacts are immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER scan_contract_terminal_guard
+    BEFORE UPDATE OF status ON scans
+    WHEN NEW.status IN ('completed','completed_partial') AND (
+      (SELECT COUNT(*) FROM scan_artifacts
+       WHERE scan_id=NEW.scan_id AND sealed=1) <> 5
+      OR (SELECT COUNT(*) FROM coverage_surfaces
+          WHERE scan_id=NEW.scan_id AND is_baseline=1) <> 13
+      OR EXISTS(SELECT 1 FROM coverage_surfaces
+                WHERE scan_id=NEW.scan_id AND is_baseline=1 AND disposition IS NULL)
+      OR (NEW.status='completed' AND EXISTS(
+           SELECT 1 FROM coverage_surfaces
+           WHERE scan_id=NEW.scan_id AND is_baseline=1 AND disposition='needs_follow_up'
+         ))
+      OR EXISTS(
+           SELECT 1 FROM scan_files
+           WHERE scan_id=NEW.scan_id AND disposition='pending'
+         )
+      OR EXISTS(
+           SELECT 1 FROM scan_files
+           WHERE scan_id=NEW.scan_id AND disposition IN ('failed','not_reviewed')
+             AND (machine_reason IS NULL OR last_attempt_phase IS NULL)
+         )
+      OR (NEW.status='completed' AND EXISTS(
+           SELECT 1 FROM scan_files
+           WHERE scan_id=NEW.scan_id AND disposition IN ('failed','not_reviewed')
+         ))
+      OR EXISTS(
+           SELECT 1 FROM candidates AS candidate
+           LEFT JOIN candidate_validations AS validation
+             ON validation.scan_id=candidate.scan_id
+            AND validation.candidate_id=candidate.candidate_id
+           WHERE candidate.scan_id=NEW.scan_id AND validation.candidate_id IS NULL
+         )
+      OR EXISTS(
+           SELECT 1 FROM candidate_validations AS validation
+           LEFT JOIN candidate_attack_paths AS attack_path
+             ON attack_path.scan_id=validation.scan_id
+            AND attack_path.candidate_id=validation.candidate_id
+           WHERE validation.scan_id=NEW.scan_id
+             AND validation.disposition='reportable'
+             AND attack_path.candidate_id IS NULL
+         )
+      OR (NEW.status='completed_partial'
+          AND TRIM(COALESCE(NEW.terminal_reason,''))='')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'contract terminal state invariants are not satisfied');
+    END
+    """,
+    """
+    CREATE TRIGGER scan_no_contract_terminal_guard
+    BEFORE UPDATE OF status ON scans
+    WHEN NEW.status IN ('failed','cancelled','interrupted') AND EXISTS(
+      SELECT 1 FROM scan_artifacts WHERE scan_id=NEW.scan_id AND sealed=1
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'contract-free terminal state cannot retain sealed artifacts');
+    END
+    """,
+    """
+    CREATE TRIGGER terminal_scan_status_immutable
+    BEFORE UPDATE OF status ON scans
+    WHEN OLD.status IN ('completed','completed_partial','failed','cancelled','interrupted')
+      AND NEW.status<>OLD.status
+    BEGIN
+      SELECT RAISE(ABORT, 'terminal scan status is immutable');
+    END
+    """,
+    """
+    CREATE TABLE model_calls (
+        call_id TEXT NOT NULL,
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        phase TEXT NOT NULL,
+        schema_name TEXT NOT NULL,
+        pass_index INTEGER,
+        candidate_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        context_window INTEGER NOT NULL,
+        working_context INTEGER NOT NULL,
+        estimated_input_tokens INTEGER NOT NULL,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        usage_available INTEGER NOT NULL CHECK(usage_available IN (0,1)),
+        duration_seconds REAL,
+        finish_reason TEXT,
+        schema_attempts INTEGER NOT NULL DEFAULT 1,
+        request_digest TEXT NOT NULL,
+        response_digest TEXT,
+        status TEXT NOT NULL,
+        error_code TEXT,
+        created_at REAL NOT NULL,
+        PRIMARY KEY(scan_id,call_id),
+        CHECK((usage_available=0 AND input_tokens IS NULL AND output_tokens IS NULL)
+              OR usage_available=1)
+    )
+    """,
+)
+
+_TERMINAL_IMMUTABLE_LEDGER_TABLES: Final = (
+    "scan_progress",
+    "scan_files",
+    "file_chunks",
+    "scan_passes",
+    "candidates",
+    "candidate_observations",
+    "candidate_locations",
+    "candidate_validations",
+    "candidate_attack_paths",
+    "finding_occurrences",
+    "coverage_surfaces",
+    "model_calls",
+)
+
+_MIGRATION_1: tuple[str, ...] = (
+    *_MIGRATION_1_BASE,
+    *(
+        f"""
+    CREATE TRIGGER terminal_{table}_no_{action.lower()}
+    BEFORE {action} ON {table}
+    WHEN EXISTS(
+      SELECT 1 FROM scans
+      WHERE scan_id={row_alias}.scan_id
+        AND status IN ('completed','completed_partial','failed','cancelled','interrupted')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'terminal scan ledger is immutable');
+    END
+    """
+        for table in _TERMINAL_IMMUTABLE_LEDGER_TABLES
+        for action, row_alias in (
+            ("INSERT", "NEW"),
+            ("UPDATE", "OLD"),
+            ("DELETE", "OLD"),
+        )
+    ),
+)
+
+
+class SQLiteScanRepository:
+    """SQLite-backed scan ledger with lease-generation fencing."""
+
+    def __init__(self, database_path: str | Path, *, busy_timeout_ms: int = 5_000) -> None:
+        self.database_path = Path(database_path)
+        if busy_timeout_ms <= 0:
+            raise ValueError("busy_timeout_ms must be positive")
+        self.busy_timeout_ms = busy_timeout_ms
+
+    def initialize(self, *, now: float = 0.0) -> None:
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        connection = self._connect()
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    checksum TEXT NOT NULL,
+                    applied_at REAL NOT NULL
+                )
+                """
+            )
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT checksum FROM schema_migrations WHERE version=?",
+                (MIGRATION_VERSION,),
+            ).fetchone()
+            checksum = sha256_text("\n".join(_MIGRATION_1))
+            if row is None:
+                for statement in _MIGRATION_1:
+                    connection.execute(statement)
+                connection.execute(
+                    """
+                    INSERT INTO schema_migrations(version,name,checksum,applied_at)
+                    VALUES(?,?,?,?)
+                    """,
+                    (MIGRATION_VERSION, "m1-active-ledger", checksum, now),
+                )
+            elif row["checksum"] != checksum:
+                raise RepositoryError("migration checksum mismatch")
+            connection.commit()
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def submit(
+        self,
+        *,
+        scan_id: str,
+        target_id: str,
+        target_path: str,
+        output_dir: str,
+        now: float,
+        display_name: str | None = None,
+        mode: str = "standard",
+        scope: str = ".",
+        recipe: Mapping[str, Any] | None = None,
+        resource_budget: Mapping[str, Any] | None = None,
+        priority: int = 0,
+        requested_by: str | None = None,
+        submission_session_id: str | None = None,
+    ) -> ScanRecord:
+        if mode not in {"standard", "deep"}:
+            raise ValueError("mode must be standard or deep")
+        _require_identifier("scan_id", scan_id)
+        _require_identifier("target_id", target_id)
+        with self._transaction() as connection:
+            existing_target = connection.execute(
+                "SELECT canonical_path FROM security_targets WHERE target_id=?",
+                (target_id,),
+            ).fetchone()
+            if existing_target is not None and existing_target["canonical_path"] != target_path:
+                raise RepositoryError("target ID cannot be rebound to a different path")
+            connection.execute(
+                """
+                INSERT INTO security_targets(
+                  target_id,canonical_path,display_name,created_at,updated_at
+                ) VALUES(?,?,?,?,?)
+                ON CONFLICT(target_id) DO UPDATE SET
+                  display_name=excluded.display_name,
+                  updated_at=excluded.updated_at
+                """,
+                (target_id, target_path, display_name or target_id, now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO scans(
+                  scan_id,target_id,mode,status,phase,scope,output_dir,recipe_json,
+                  resource_budget_json,priority,requested_by,submission_session_id,
+                  queued_at,created_at,updated_at
+                ) VALUES(?,?,?,'queued','queued',?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    scan_id,
+                    target_id,
+                    mode,
+                    scope,
+                    output_dir,
+                    _json(recipe or {}),
+                    _json(resource_budget or {}),
+                    priority,
+                    requested_by,
+                    submission_session_id,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO scan_progress(scan_id,updated_at) VALUES(?,?)",
+                (scan_id, now),
+            )
+            connection.executemany(
+                """
+                INSERT INTO coverage_surfaces(scan_id,taxonomy_id,label,is_baseline)
+                VALUES(?,?,?,1)
+                """,
+                ((scan_id, surface.value, surface.value) for surface in BASELINE_RISK_SURFACES),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="scan.queued",
+                phase=ScanPhase.QUEUED,
+                payload={},
+                now=now,
+            )
+        return self.get_scan(scan_id)
+
+    def get_scan(self, scan_id: str) -> ScanRecord:
+        with self._connection() as connection:
+            row = connection.execute("SELECT * FROM scans WHERE scan_id=?", (scan_id,)).fetchone()
+        if row is None:
+            raise KeyError(scan_id)
+        return _scan_record(row)
+
+    def get_scan_context(self, scan_id: str) -> ScanContext:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT scans.scan_id,scans.target_id,targets.canonical_path AS target_path,
+                  scans.output_dir,scans.mode,scans.scope,scans.recipe_json,
+                  scans.resource_budget_json
+                FROM scans
+                JOIN security_targets AS targets ON targets.target_id=scans.target_id
+                WHERE scans.scan_id=?
+                """,
+                (scan_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(scan_id)
+        recipe = json.loads(row["recipe_json"])
+        resource_budget = json.loads(row["resource_budget_json"])
+        if not isinstance(recipe, dict) or not isinstance(resource_budget, dict):
+            raise RepositoryError("persisted scan context is not a JSON object")
+        return ScanContext(
+            scan_id=row["scan_id"],
+            target_id=row["target_id"],
+            target_path=row["target_path"],
+            output_dir=row["output_dir"],
+            mode=row["mode"],
+            scope=row["scope"],
+            recipe=recipe,
+            resource_budget=resource_budget,
+        )
+
+    def schema_version(self) -> int:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT MAX(version) AS version FROM schema_migrations"
+            ).fetchone()
+        return int(row["version"] or 0)
+
+    def record_inventory(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        snapshot_digest: str,
+        revision: str | None,
+        files: Sequence[InventoryFileEntry],
+        now: float,
+    ) -> bool:
+        """Persist one deterministic inventory under the active inventory-phase fence.
+
+        An exact retry is accepted without appending a second event. Once a snapshot
+        has been accepted, a different snapshot or file payload is a ledger conflict.
+        """
+
+        snapshot_digest = require_sha256(snapshot_digest)
+        revision = _optional_text("revision", revision)
+        normalized = tuple(_inventory_file_entry(item) for item in files)
+        if len({item.path for item in normalized}) != len(normalized):
+            raise ValueError("inventory paths must be unique")
+        normalized = tuple(sorted(normalized, key=lambda item: item.path))
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase.INVENTORY,),
+            )
+            if phase is None:
+                return False
+            scan = connection.execute(
+                "SELECT snapshot_digest,revision FROM scans WHERE scan_id=?",
+                (scan_id,),
+            ).fetchone()
+            assert scan is not None
+            existing = self._inventory_files_locked(connection, scan_id)
+            if scan["snapshot_digest"] is not None:
+                if (
+                    scan["snapshot_digest"] != snapshot_digest
+                    or scan["revision"] != revision
+                    or existing != normalized
+                ):
+                    raise RepositoryError("inventory conflicts with the accepted snapshot")
+                return True
+            if existing:
+                raise RepositoryError("inventory rows exist without an accepted snapshot")
+            connection.execute(
+                """
+                UPDATE scans SET snapshot_digest=?,revision=?,updated_at=?
+                WHERE scan_id=?
+                """,
+                (snapshot_digest, revision, now, scan_id),
+            )
+            connection.executemany(
+                """
+                INSERT INTO scan_files(
+                  scan_id,path,digest,language,size_bytes,token_estimate,disposition,
+                  machine_reason,last_attempt_phase,review_batch
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    (
+                        scan_id,
+                        item.path,
+                        item.digest,
+                        item.language,
+                        item.size_bytes,
+                        item.token_estimate,
+                        item.disposition,
+                        item.machine_reason,
+                        (
+                            None
+                            if item.last_attempt_phase is None
+                            else item.last_attempt_phase.value
+                        ),
+                        item.review_batch,
+                    )
+                    for item in normalized
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE scan_progress SET files_total=?,files_reviewed=?,updated_at=?
+                WHERE scan_id=?
+                """,
+                (
+                    len(normalized),
+                    sum(item.disposition == "reviewed" for item in normalized),
+                    now,
+                    scan_id,
+                ),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="inventory.recorded",
+                phase=phase,
+                payload={"filesTotal": len(normalized), "snapshotDigest": snapshot_digest},
+                now=now,
+            )
+            return True
+
+    def inventory_files(self, scan_id: str) -> tuple[InventoryFileEntry, ...]:
+        with self._connection() as connection:
+            return self._inventory_files_locked(connection, scan_id)
+
+    def record_file_dispositions(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        files: Sequence[FileDispositionEntry],
+        now: float,
+    ) -> bool:
+        """Close every inventory row before formal contract finalization."""
+
+        normalized = tuple(_file_disposition_entry(item) for item in files)
+        if len({item.path for item in normalized}) != len(normalized):
+            raise ValueError("file disposition paths must be unique")
+        normalized = tuple(sorted(normalized, key=lambda item: item.path))
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase.COVERAGE,),
+            )
+            if phase is None:
+                return False
+            inventory = self._inventory_files_locked(connection, scan_id)
+            if {item.path for item in inventory} != {item.path for item in normalized}:
+                raise RepositoryError("file dispositions must close the exact inventory")
+            marker = connection.execute(
+                """
+                SELECT 1 FROM scan_events
+                WHERE scan_id=? AND event_type='inventory.closed' LIMIT 1
+                """,
+                (scan_id,),
+            ).fetchone()
+            existing = tuple(
+                FileDispositionEntry(
+                    item.path,
+                    item.disposition,
+                    item.machine_reason,
+                    item.last_attempt_phase,
+                    item.review_batch,
+                )
+                for item in inventory
+            )
+            if marker is not None:
+                if existing != normalized:
+                    raise RepositoryError("file dispositions conflict with accepted coverage")
+                return True
+            connection.executemany(
+                """
+                UPDATE scan_files SET disposition=?,machine_reason=?,
+                  last_attempt_phase=?,review_batch=?
+                WHERE scan_id=? AND path=?
+                """,
+                (
+                    (
+                        item.disposition,
+                        item.machine_reason,
+                        (
+                            None
+                            if item.last_attempt_phase is None
+                            else item.last_attempt_phase.value
+                        ),
+                        item.review_batch,
+                        scan_id,
+                        item.path,
+                    )
+                    for item in normalized
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE scan_progress SET files_reviewed=?,updated_at=? WHERE scan_id=?
+                """,
+                (
+                    sum(item.disposition == "reviewed" for item in normalized),
+                    now,
+                    scan_id,
+                ),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="inventory.closed",
+                phase=phase,
+                payload={
+                    "filesTotal": len(normalized),
+                    "filesReviewed": sum(item.disposition == "reviewed" for item in normalized),
+                },
+                now=now,
+            )
+            return True
+
+    def record_chunks(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        chunks: Sequence[ChunkEntry],
+        now: float,
+    ) -> bool:
+        """Persist the complete semantic chunk index for a scan exactly once."""
+
+        normalized = tuple(_chunk_entry(item) for item in chunks)
+        if len({item.chunk_id for item in normalized}) != len(normalized):
+            raise ValueError("chunk IDs must be unique within a scan")
+        normalized = tuple(sorted(normalized, key=lambda item: item.chunk_id))
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase.SEMANTIC_CHUNKS,),
+            )
+            if phase is None:
+                return False
+            existing = self._file_chunks_locked(connection, scan_id)
+            marker = connection.execute(
+                """
+                SELECT 1 FROM scan_events
+                WHERE scan_id=? AND event_type='chunks.recorded' LIMIT 1
+                """,
+                (scan_id,),
+            ).fetchone()
+            if marker is not None:
+                if existing != normalized:
+                    raise RepositoryError("chunks conflict with the accepted chunk index")
+                return True
+            if existing:
+                raise RepositoryError("chunk rows exist without an accepted chunk index")
+            reviewable_paths = {
+                str(row["path"])
+                for row in connection.execute(
+                    """
+                    SELECT path FROM scan_files
+                    WHERE scan_id=? AND disposition IN ('pending','reviewed')
+                    """,
+                    (scan_id,),
+                ).fetchall()
+            }
+            missing = sorted({item.path for item in normalized} - reviewable_paths)
+            if missing:
+                raise RepositoryError(
+                    f"chunks reference files outside the reviewable inventory: {missing[0]}"
+                )
+            uncovered = sorted(reviewable_paths - {item.path for item in normalized})
+            if uncovered:
+                raise RepositoryError(
+                    f"reviewable inventory file has no semantic chunk: {uncovered[0]}"
+                )
+            connection.executemany(
+                """
+                INSERT INTO file_chunks(
+                  scan_id,chunk_id,path,symbol_id,symbol_name,symbol_kind,start_line,
+                  end_line,content_digest,token_count,summary,risk_tags_json,
+                  cache_key_digest,chunker_version,summary_schema_version,
+                  summary_prompt_digest,model_artifact_digest,model_profile_digest,
+                  tokenizer_digest,chat_template_digest
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    (
+                        scan_id,
+                        item.chunk_id,
+                        item.path,
+                        item.symbol_id,
+                        item.symbol_name,
+                        item.symbol_kind,
+                        item.start_line,
+                        item.end_line,
+                        item.content_digest,
+                        item.token_count,
+                        item.summary,
+                        _json(item.risk_tags),
+                        item.cache_key_digest,
+                        item.chunker_version,
+                        item.summary_schema_version,
+                        item.summary_prompt_digest,
+                        item.model_artifact_digest,
+                        item.model_profile_digest,
+                        item.tokenizer_digest,
+                        item.chat_template_digest,
+                    )
+                    for item in normalized
+                ),
+            )
+            connection.execute(
+                "UPDATE scan_progress SET chunks_total=?,updated_at=? WHERE scan_id=?",
+                (len(normalized), now, scan_id),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="chunks.recorded",
+                phase=phase,
+                payload={"chunksTotal": len(normalized)},
+                now=now,
+            )
+            return True
+
+    def file_chunks(self, scan_id: str) -> tuple[ChunkEntry, ...]:
+        with self._connection() as connection:
+            return self._file_chunks_locked(connection, scan_id)
+
+    def record_candidate(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        candidate: CandidateEntry,
+        observation: CandidateObservationEntry,
+        locations: Sequence[CandidateLocationEntry],
+        now: float,
+    ) -> CandidateWriteResult | None:
+        """Merge one host-canonicalized candidate and its provenance into the ledger.
+
+        The accepted stable key owns the canonical candidate payload. Later observations
+        with the same key add provenance and evidence locations but cannot replace the
+        first accepted semantic text.
+        """
+
+        candidate = _candidate_entry(candidate)
+        observation = _candidate_observation_entry(observation)
+        normalized_locations = tuple(_candidate_location_entry(item) for item in locations)
+        if not normalized_locations:
+            raise ValueError("candidate requires at least one evidence location")
+        if len(set(normalized_locations)) != len(normalized_locations):
+            raise ValueError("candidate locations must be unique")
+        normalized_locations = tuple(
+            sorted(
+                normalized_locations,
+                key=lambda item: (
+                    item.path,
+                    item.start_line,
+                    item.end_line,
+                    item.evidence_role,
+                    item.content_digest,
+                ),
+            )
+        )
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(
+                    ScanPhase.SEMGREP,
+                    ScanPhase.DISCOVERY,
+                    ScanPhase.CANONICALIZATION,
+                ),
+            )
+            if phase is None:
+                return None
+            self._validate_candidate_locations_locked(
+                connection,
+                scan_id=scan_id,
+                identity_strength=candidate.identity_strength,
+                locations=normalized_locations,
+            )
+            by_id = connection.execute(
+                """
+                SELECT stable_key FROM candidates WHERE scan_id=? AND candidate_id=?
+                """,
+                (scan_id, candidate.candidate_id),
+            ).fetchone()
+            if by_id is not None and by_id["stable_key"] != candidate.stable_key:
+                raise RepositoryError("candidate ID is already bound to another stable key")
+            by_key = connection.execute(
+                "SELECT * FROM candidates WHERE scan_id=? AND stable_key=?",
+                (scan_id, candidate.stable_key),
+            ).fetchone()
+            is_new_candidate = by_key is None
+            accepted_candidate_id = (
+                candidate.candidate_id if by_key is None else str(by_key["candidate_id"])
+            )
+            if by_key is None:
+                connection.execute(
+                    """
+                    INSERT INTO candidates(
+                      scan_id,candidate_id,stable_key,identity_strength,family_id,title,
+                      cwe_json,source_boundary_kind,control_kind,sink_kind,
+                      instance_discriminator,attacker_input,broken_control,impact,
+                      evidence_summary,first_pass,status
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        scan_id,
+                        candidate.candidate_id,
+                        candidate.stable_key,
+                        candidate.identity_strength,
+                        candidate.family_id,
+                        candidate.title,
+                        _json(candidate.cwe),
+                        candidate.source_boundary_kind,
+                        candidate.control_kind,
+                        candidate.sink_kind,
+                        candidate.instance_discriminator,
+                        candidate.attacker_input,
+                        candidate.broken_control,
+                        candidate.impact,
+                        candidate.evidence_summary,
+                        candidate.first_pass,
+                        candidate.status,
+                    ),
+                )
+            observation_id = digest_components(
+                "candidate-observation-v1",
+                accepted_candidate_id,
+                observation.origin_kind,
+                observation.origin_source_id,
+                observation.evidence_anchor_digest,
+                observation.task_id or "",
+                observation.pass_id or "",
+            )
+            is_new_observation = (
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO candidate_observations(
+                      scan_id,observation_id,candidate_id,origin_kind,origin_source_id,
+                      task_id,pass_id,evidence_anchor_digest,created_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        scan_id,
+                        observation_id,
+                        accepted_candidate_id,
+                        observation.origin_kind,
+                        observation.origin_source_id,
+                        observation.task_id,
+                        observation.pass_id,
+                        observation.evidence_anchor_digest,
+                        now,
+                    ),
+                ).rowcount
+                == 1
+            )
+            for item in normalized_locations:
+                location_id = digest_components(
+                    "candidate-location-v1",
+                    accepted_candidate_id,
+                    item.path,
+                    str(item.start_line),
+                    str(item.end_line),
+                    item.evidence_role,
+                    item.content_digest,
+                    item.symbol_id or "",
+                )
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO candidate_locations(
+                      scan_id,location_id,candidate_id,path,start_line,end_line,
+                      evidence_role,description,content_digest,symbol_id,symbol_name
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        scan_id,
+                        location_id,
+                        accepted_candidate_id,
+                        item.path,
+                        item.start_line,
+                        item.end_line,
+                        item.evidence_role,
+                        item.description,
+                        item.content_digest,
+                        item.symbol_id,
+                        item.symbol_name,
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE scan_progress SET
+                  candidates_total=(SELECT COUNT(*) FROM candidates WHERE scan_id=?),
+                  updated_at=?
+                WHERE scan_id=?
+                """,
+                (scan_id, now, scan_id),
+            )
+            if is_new_candidate or is_new_observation:
+                self._append_event(
+                    connection,
+                    scan_id=scan_id,
+                    event_type="candidate.recorded",
+                    phase=phase,
+                    payload={
+                        "candidateId": accepted_candidate_id,
+                        "newCandidate": is_new_candidate,
+                        "newObservation": is_new_observation,
+                    },
+                    now=now,
+                )
+            return CandidateWriteResult(
+                accepted_candidate_id,
+                is_new_candidate,
+                is_new_observation,
+            )
+
+    def record_validation(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        candidate_id: str,
+        validation: ValidationEntry,
+        now: float,
+    ) -> bool:
+        validation = _validation_entry(validation)
+        _require_identifier("candidate_id", candidate_id)
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase.VALIDATION,),
+            )
+            if phase is None:
+                return False
+            candidate = connection.execute(
+                "SELECT 1 FROM candidates WHERE scan_id=? AND candidate_id=?",
+                (scan_id, candidate_id),
+            ).fetchone()
+            if candidate is None:
+                raise RepositoryError("validation references an unknown scan candidate")
+            self._require_model_call_locked(
+                connection, scan_id=scan_id, model_call_id=validation.model_call_id
+            )
+            existing = connection.execute(
+                """
+                SELECT * FROM candidate_validations WHERE scan_id=? AND candidate_id=?
+                """,
+                (scan_id, candidate_id),
+            ).fetchone()
+            if existing is not None:
+                if _validation_from_row(existing) != validation:
+                    raise RepositoryError("candidate already has a conflicting validation")
+                return True
+            validation_id = digest_components("candidate-validation-v1", candidate_id)
+            connection.execute(
+                """
+                INSERT INTO candidate_validations(
+                  scan_id,validation_id,candidate_id,disposition,confidence,rationale,
+                  counterevidence_json,missing_evidence_json,model_call_id,created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    scan_id,
+                    validation_id,
+                    candidate_id,
+                    validation.disposition,
+                    validation.confidence,
+                    validation.rationale,
+                    _json(validation.counterevidence),
+                    _json(validation.missing_evidence),
+                    validation.model_call_id,
+                    now,
+                ),
+            )
+            connection.execute(
+                "UPDATE candidates SET status=? WHERE scan_id=? AND candidate_id=?",
+                (validation.disposition, scan_id, candidate_id),
+            )
+            connection.execute(
+                """
+                UPDATE scan_progress SET
+                  validations_total=(
+                    SELECT COUNT(*) FROM candidate_validations WHERE scan_id=?
+                  ),updated_at=?
+                WHERE scan_id=?
+                """,
+                (scan_id, now, scan_id),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="candidate.validated",
+                phase=phase,
+                payload={"candidateId": candidate_id, "disposition": validation.disposition},
+                now=now,
+            )
+            return True
+
+    def defer_incomplete_candidate(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        candidate_id: str,
+        reason: str,
+        now: float,
+    ) -> bool:
+        """Monotonically finalize a reportable candidate whose attack path is incomplete.
+
+        This is deliberately narrower than validation replacement: it permits only
+        ``reportable -> deferred``, only before an attack path exists, and retains the
+        original model-call provenance and validation evidence.
+        """
+
+        _require_identifier("candidate_id", candidate_id)
+        reason = _required_text("candidate deferral reason", reason)
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(
+                    ScanPhase.VALIDATION,
+                    ScanPhase.ATTACK_PATH,
+                    ScanPhase.COVERAGE,
+                ),
+            )
+            if phase is None:
+                return False
+            validation = connection.execute(
+                """
+                SELECT * FROM candidate_validations WHERE scan_id=? AND candidate_id=?
+                """,
+                (scan_id, candidate_id),
+            ).fetchone()
+            if validation is None:
+                raise RepositoryError("candidate has no validation to defer")
+            existing_event = self._candidate_deferral_event_locked(
+                connection, scan_id=scan_id, candidate_id=candidate_id
+            )
+            if validation["disposition"] == "deferred":
+                if existing_event is not None and existing_event.get("reason") == reason:
+                    return True
+                raise RepositoryError("candidate is already deferred by another decision")
+            if validation["disposition"] != "reportable":
+                raise RepositoryError("only a reportable validation can be deferred")
+            attack_path = connection.execute(
+                """
+                SELECT 1 FROM candidate_attack_paths WHERE scan_id=? AND candidate_id=?
+                """,
+                (scan_id, candidate_id),
+            ).fetchone()
+            if attack_path is not None:
+                raise RepositoryError(
+                    "candidate with an attack path cannot be deferred as incomplete"
+                )
+            current = _validation_from_row(validation)
+            missing_evidence = current.missing_evidence
+            if reason not in missing_evidence:
+                missing_evidence = (*missing_evidence, reason)
+            rationale = f"{current.rationale}; deferred: {reason}"
+            connection.execute(
+                """
+                UPDATE candidate_validations SET disposition='deferred',rationale=?,
+                  missing_evidence_json=?
+                WHERE scan_id=? AND candidate_id=? AND disposition='reportable'
+                """,
+                (rationale, _json(missing_evidence), scan_id, candidate_id),
+            )
+            connection.execute(
+                "UPDATE candidates SET status='deferred' WHERE scan_id=? AND candidate_id=?",
+                (scan_id, candidate_id),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="candidate.deferred",
+                phase=phase,
+                payload={
+                    "candidateId": candidate_id,
+                    "from": "reportable",
+                    "reason": reason,
+                    "modelCallId": current.model_call_id,
+                },
+                now=now,
+            )
+            return True
+
+    def record_attack_path(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        candidate_id: str,
+        attack_path: AttackPathEntry,
+        now: float,
+    ) -> bool:
+        attack_path = _attack_path_entry(attack_path)
+        _require_identifier("candidate_id", candidate_id)
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase.ATTACK_PATH,),
+            )
+            if phase is None:
+                return False
+            validation = connection.execute(
+                """
+                SELECT disposition FROM candidate_validations
+                WHERE scan_id=? AND candidate_id=?
+                """,
+                (scan_id, candidate_id),
+            ).fetchone()
+            if validation is None:
+                raise RepositoryError("attack path cannot precede validation")
+            if validation["disposition"] != "reportable":
+                raise RepositoryError("only a reportable validation accepts an attack path")
+            self._require_model_call_locked(
+                connection, scan_id=scan_id, model_call_id=attack_path.model_call_id
+            )
+            existing = connection.execute(
+                """
+                SELECT * FROM candidate_attack_paths WHERE scan_id=? AND candidate_id=?
+                """,
+                (scan_id, candidate_id),
+            ).fetchone()
+            if existing is not None:
+                if _attack_path_from_row(existing) != attack_path:
+                    raise RepositoryError("candidate already has a conflicting attack path")
+                return True
+            attack_path_id = digest_components("candidate-attack-path-v1", candidate_id)
+            connection.execute(
+                """
+                INSERT INTO candidate_attack_paths(
+                  scan_id,attack_path_id,candidate_id,decision,reachability,
+                  dataflow_json,severity,rationale,change_conditions_json,
+                  model_call_id,created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    scan_id,
+                    attack_path_id,
+                    candidate_id,
+                    attack_path.decision,
+                    attack_path.reachability,
+                    _json(attack_path.dataflow),
+                    attack_path.severity,
+                    attack_path.rationale,
+                    _json(attack_path.change_conditions),
+                    attack_path.model_call_id,
+                    now,
+                ),
+            )
+            connection.execute(
+                "UPDATE candidates SET status=? WHERE scan_id=? AND candidate_id=?",
+                (attack_path.decision, scan_id, candidate_id),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="candidate.attack_path_recorded",
+                phase=phase,
+                payload={"candidateId": candidate_id, "decision": attack_path.decision},
+                now=now,
+            )
+            return True
+
+    def candidate_snapshots(self, scan_id: str) -> tuple[StoredCandidate, ...]:
+        with self._connection() as connection:
+            candidate_rows = connection.execute(
+                "SELECT * FROM candidates WHERE scan_id=? ORDER BY candidate_id",
+                (scan_id,),
+            ).fetchall()
+            observation_rows = connection.execute(
+                """
+                SELECT * FROM candidate_observations
+                WHERE scan_id=? ORDER BY candidate_id,observation_id
+                """,
+                (scan_id,),
+            ).fetchall()
+            location_rows = connection.execute(
+                """
+                SELECT * FROM candidate_locations
+                WHERE scan_id=?
+                ORDER BY candidate_id,path,start_line,end_line,evidence_role,location_id
+                """,
+                (scan_id,),
+            ).fetchall()
+            validation_rows = connection.execute(
+                "SELECT * FROM candidate_validations WHERE scan_id=?",
+                (scan_id,),
+            ).fetchall()
+            attack_rows = connection.execute(
+                "SELECT * FROM candidate_attack_paths WHERE scan_id=?",
+                (scan_id,),
+            ).fetchall()
+        observations: dict[str, list[CandidateObservationEntry]] = {}
+        for row in observation_rows:
+            observations.setdefault(str(row["candidate_id"]), []).append(_observation_from_row(row))
+        locations: dict[str, list[CandidateLocationEntry]] = {}
+        for row in location_rows:
+            locations.setdefault(str(row["candidate_id"]), []).append(_location_from_row(row))
+        validations = {
+            str(row["candidate_id"]): _validation_from_row(row) for row in validation_rows
+        }
+        attack_paths = {str(row["candidate_id"]): _attack_path_from_row(row) for row in attack_rows}
+        return tuple(
+            StoredCandidate(
+                candidate=_candidate_from_row(row),
+                observations=tuple(observations.get(str(row["candidate_id"]), ())),
+                locations=tuple(locations.get(str(row["candidate_id"]), ())),
+                validation=validations.get(str(row["candidate_id"])),
+                attack_path=attack_paths.get(str(row["candidate_id"])),
+            )
+            for row in candidate_rows
+        )
+
+    def record_model_call(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        entry: ModelCallEntry,
+        now: float,
+    ) -> bool:
+        """Record model-call metadata without persisting prompt or response text."""
+
+        entry = _model_call_entry(entry)
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(entry.phase,),
+            )
+            if phase is None:
+                return False
+            if entry.candidate_id is not None:
+                candidate = connection.execute(
+                    "SELECT 1 FROM candidates WHERE scan_id=? AND candidate_id=?",
+                    (scan_id, entry.candidate_id),
+                ).fetchone()
+                if candidate is None:
+                    raise RepositoryError("model call references an unknown scan candidate")
+            existing = connection.execute(
+                "SELECT * FROM model_calls WHERE scan_id=? AND call_id=?",
+                (scan_id, entry.call_id),
+            ).fetchone()
+            if existing is not None:
+                if _model_call_from_row(existing) != entry:
+                    raise RepositoryError("model call ID already has a conflicting payload")
+                return True
+            connection.execute(
+                """
+                INSERT INTO model_calls(
+                  scan_id,call_id,phase,schema_name,pass_index,candidate_id,provider,
+                  model,context_window,working_context,estimated_input_tokens,
+                  input_tokens,output_tokens,usage_available,duration_seconds,
+                  finish_reason,schema_attempts,request_digest,response_digest,status,
+                  error_code,created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    scan_id,
+                    entry.call_id,
+                    entry.phase.value,
+                    entry.schema_name,
+                    entry.pass_index,
+                    entry.candidate_id,
+                    entry.provider,
+                    entry.model,
+                    entry.context_window,
+                    entry.working_context,
+                    entry.estimated_input_tokens,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    int(entry.usage_available),
+                    entry.duration_seconds,
+                    entry.finish_reason,
+                    entry.schema_attempts,
+                    entry.request_digest,
+                    entry.response_digest,
+                    entry.status,
+                    entry.error_code,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE scan_progress SET
+                  model_calls=model_calls+1,
+                  measured_input_tokens=measured_input_tokens+?,
+                  input_usage_unavailable_calls=input_usage_unavailable_calls+?,
+                  updated_at=?
+                WHERE scan_id=?
+                """,
+                (
+                    entry.input_tokens if entry.usage_available else 0,
+                    int(not entry.usage_available),
+                    now,
+                    scan_id,
+                ),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="model.call_recorded",
+                phase=phase,
+                payload={
+                    "callId": entry.call_id,
+                    "status": entry.status,
+                    "usageAvailable": entry.usage_available,
+                },
+                now=now,
+            )
+            return True
+
+    def model_calls(self, scan_id: str) -> tuple[ModelCallEntry, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM model_calls WHERE scan_id=? ORDER BY created_at,call_id",
+                (scan_id,),
+            ).fetchall()
+        return tuple(_model_call_from_row(row) for row in rows)
+
+    def scan_progress(self, scan_id: str) -> Mapping[str, int | float]:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM scan_progress WHERE scan_id=?", (scan_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(scan_id)
+        integer_fields = (
+            "files_total",
+            "files_reviewed",
+            "chunks_total",
+            "candidates_total",
+            "validations_total",
+            "findings_total",
+            "current_pass",
+            "no_new_streak",
+            "model_calls",
+            "agent_tasks",
+            "measured_input_tokens",
+            "input_usage_unavailable_calls",
+        )
+        return {
+            **{key: int(row[key]) for key in integer_fields},
+            "wall_clock_seconds": float(row["wall_clock_seconds"]),
+        }
+
+    def claim_next(
+        self,
+        *,
+        executor_id: str,
+        lease_id: str,
+        now: float,
+        lease_ttl_seconds: float,
+        global_limit: int = 1,
+        per_target_limit: int = 1,
+    ) -> Lease | None:
+        _require_identifier("executor_id", executor_id)
+        _require_identifier("lease_id", lease_id)
+        _require_positive("lease_ttl_seconds", lease_ttl_seconds)
+        _require_positive_integer("global_limit", global_limit)
+        _require_positive_integer("per_target_limit", per_target_limit)
+        with self._transaction(durable=True) as connection:
+            self._reap_expired_locked(connection, now=now)
+            running = connection.execute(
+                "SELECT COUNT(*) AS count FROM scans WHERE status='running'"
+            ).fetchone()["count"]
+            if int(running) >= global_limit:
+                return None
+            row = connection.execute(
+                """
+                SELECT queued.scan_id,queued.target_id,queued.lease_generation
+                FROM scans AS queued
+                WHERE queued.status='queued'
+                  AND (
+                    SELECT COUNT(*) FROM scans AS active
+                    WHERE active.status='running' AND active.target_id=queued.target_id
+                  ) < ?
+                ORDER BY queued.queued_at ASC, queued.scan_id ASC
+                LIMIT 1
+                """,
+                (per_target_limit,),
+            ).fetchone()
+            if row is None:
+                return None
+            generation = int(row["lease_generation"]) + 1
+            expires_at = now + lease_ttl_seconds
+            changed = connection.execute(
+                """
+                UPDATE scans SET
+                  status='running',phase='preflight',executor_id=?,lease_id=?,
+                  lease_generation=?,lease_expires_at=?,heartbeat_at=?,started_at=?,updated_at=?
+                WHERE scan_id=? AND status='queued' AND lease_generation=?
+                """,
+                (
+                    executor_id,
+                    lease_id,
+                    generation,
+                    expires_at,
+                    now,
+                    now,
+                    now,
+                    row["scan_id"],
+                    row["lease_generation"],
+                ),
+            ).rowcount
+            if changed != 1:
+                return None
+            self._append_event(
+                connection,
+                scan_id=row["scan_id"],
+                event_type="scan.started",
+                phase=ScanPhase.PREFLIGHT,
+                payload={"executorId": executor_id, "leaseGeneration": generation},
+                now=now,
+            )
+            return Lease(
+                scan_id=row["scan_id"],
+                target_id=row["target_id"],
+                executor_id=executor_id,
+                lease_id=lease_id,
+                generation=generation,
+                expires_at=expires_at,
+            )
+
+    def heartbeat(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        now: float,
+        lease_ttl_seconds: float,
+    ) -> bool:
+        _require_positive("lease_ttl_seconds", lease_ttl_seconds)
+        with self._transaction() as connection:
+            changed = connection.execute(
+                """
+                UPDATE scans SET heartbeat_at=?,lease_expires_at=?,updated_at=?
+                WHERE scan_id=? AND status='running' AND lease_id=? AND lease_generation=?
+                  AND lease_expires_at>?
+                """,
+                (
+                    now,
+                    now + lease_ttl_seconds,
+                    now,
+                    scan_id,
+                    lease_id,
+                    generation,
+                    now,
+                ),
+            ).rowcount
+        return changed == 1
+
+    def promote_phase(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        expected_phase: ScanPhase,
+        requested_phase: ScanPhase,
+        now: float,
+    ) -> bool:
+        expected_phase = ScanPhase(expected_phase)
+        requested_phase = ScanPhase(requested_phase)
+        require_phase_transition(expected_phase, requested_phase)
+        with self._transaction(durable=True) as connection:
+            changed = connection.execute(
+                """
+                UPDATE scans SET phase=?,updated_at=?
+                WHERE scan_id=? AND status='running' AND lease_id=?
+                  AND lease_generation=? AND phase=? AND lease_expires_at>?
+                """,
+                (
+                    requested_phase.value,
+                    now,
+                    scan_id,
+                    lease_id,
+                    generation,
+                    expected_phase.value,
+                    now,
+                ),
+            ).rowcount
+            if changed == 1:
+                self._append_event(
+                    connection,
+                    scan_id=scan_id,
+                    event_type="scan.phase",
+                    phase=requested_phase,
+                    payload={"from": expected_phase.value, "to": requested_phase.value},
+                    now=now,
+                )
+        return changed == 1
+
+    def append_fenced_event(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        event_type: str,
+        payload: Mapping[str, Any],
+        now: float,
+    ) -> bool:
+        if not event_type.strip():
+            raise ValueError("event_type must not be empty")
+        with self._transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT phase FROM scans
+                WHERE scan_id=? AND status='running' AND lease_id=? AND lease_generation=?
+                  AND lease_expires_at>?
+                """,
+                (scan_id, lease_id, generation, now),
+            ).fetchone()
+            if row is None:
+                return False
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type=event_type,
+                phase=ScanPhase(row["phase"]),
+                payload=payload,
+                now=now,
+            )
+            return True
+
+    def events_since(self, scan_id: str, *, after_seq: int = 0) -> tuple[ScanEvent, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM scan_events WHERE scan_id=? AND seq>?
+                ORDER BY seq ASC
+                """,
+                (scan_id, after_seq),
+            ).fetchall()
+        return tuple(
+            ScanEvent(
+                scan_id=row["scan_id"],
+                seq=int(row["seq"]),
+                event_type=row["event_type"],
+                phase=ScanPhase(row["phase"]),
+                payload=json.loads(row["payload_json"]),
+                created_at=float(row["created_at"]),
+                is_terminal=bool(row["is_terminal"]),
+            )
+            for row in rows
+        )
+
+    def request_cancel(
+        self,
+        *,
+        scan_id: str,
+        idempotency_key: str,
+        reason: str,
+        now: float,
+        requested_by: str | None = None,
+    ) -> CancelOutcome:
+        _require_identifier("idempotency_key", idempotency_key)
+        if not reason.strip():
+            raise ValueError("cancel reason must not be empty")
+        with self._transaction(durable=True) as connection:
+            duplicate = connection.execute(
+                """
+                SELECT 1 FROM scan_control_requests
+                WHERE scan_id=? AND kind='cancel' AND idempotency_key=?
+                """,
+                (scan_id, idempotency_key),
+            ).fetchone()
+            if duplicate is not None:
+                return CancelOutcome.ALREADY_REQUESTED
+            scan = connection.execute(
+                "SELECT status,phase FROM scans WHERE scan_id=?", (scan_id,)
+            ).fetchone()
+            if scan is None:
+                raise KeyError(scan_id)
+            status = ScanStatus(scan["status"])
+            if status.is_terminal:
+                return CancelOutcome.ALREADY_TERMINAL
+            existing = connection.execute(
+                """
+                SELECT 1 FROM scan_control_requests
+                WHERE scan_id=? AND kind='cancel' LIMIT 1
+                """,
+                (scan_id,),
+            ).fetchone()
+            if existing is not None:
+                return CancelOutcome.ALREADY_REQUESTED
+            request_id = f"cancel-{uuid.uuid4().hex}"
+            outcome = (
+                CancelOutcome.CANCELLED_QUEUED
+                if status is ScanStatus.QUEUED
+                else CancelOutcome.ACCEPTED_RUNNING
+            )
+            acknowledged_at = now if status is ScanStatus.QUEUED else None
+            connection.execute(
+                """
+                INSERT INTO scan_control_requests(
+                  request_id,scan_id,kind,reason,requested_by,idempotency_key,
+                  requested_at,acknowledged_at,outcome
+                ) VALUES(?,?,'cancel',?,?,?,?,?,?)
+                """,
+                (
+                    request_id,
+                    scan_id,
+                    reason,
+                    requested_by,
+                    idempotency_key,
+                    now,
+                    acknowledged_at,
+                    outcome.value,
+                ),
+            )
+            if status is ScanStatus.QUEUED:
+                changed = connection.execute(
+                    """
+                    UPDATE scans SET status='cancelled',terminal_reason='user_cancelled',
+                      completed_at=?,updated_at=?
+                    WHERE scan_id=? AND status='queued'
+                    """,
+                    (now, now, scan_id),
+                ).rowcount
+                if changed != 1:
+                    raise RepositoryError("queued cancel lost its transactional compare-and-swap")
+                self._append_event(
+                    connection,
+                    scan_id=scan_id,
+                    event_type="scan.cancelled",
+                    phase=ScanPhase(scan["phase"]),
+                    payload={"reason": reason},
+                    now=now,
+                    terminal=True,
+                )
+            return outcome
+
+    def pending_cancel(self, scan_id: str) -> bool:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM scan_control_requests
+                WHERE scan_id=? AND kind='cancel' AND acknowledged_at IS NULL
+                LIMIT 1
+                """,
+                (scan_id,),
+            ).fetchone()
+        return row is not None
+
+    def acknowledge_cancel(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        now: float,
+    ) -> bool:
+        with self._transaction(durable=True) as connection:
+            scan = connection.execute(
+                """
+                SELECT phase FROM scans
+                WHERE scan_id=? AND status='running' AND lease_id=? AND lease_generation=?
+                  AND lease_expires_at>?
+                """,
+                (scan_id, lease_id, generation, now),
+            ).fetchone()
+            cancel = connection.execute(
+                """
+                SELECT 1 FROM scan_control_requests
+                WHERE scan_id=? AND kind='cancel' AND acknowledged_at IS NULL LIMIT 1
+                """,
+                (scan_id,),
+            ).fetchone()
+            if scan is None or cancel is None:
+                return False
+            changed = connection.execute(
+                """
+                UPDATE scans SET status='cancelled',terminal_reason='user_cancelled',
+                  completed_at=?,updated_at=?
+                WHERE scan_id=? AND status='running' AND lease_id=? AND lease_generation=?
+                  AND lease_expires_at>?
+                """,
+                (now, now, scan_id, lease_id, generation, now),
+            ).rowcount
+            if changed != 1:
+                return False
+            connection.execute(
+                """
+                UPDATE scan_control_requests
+                SET acknowledged_at=?,outcome='cancelled_running'
+                WHERE scan_id=? AND kind='cancel' AND acknowledged_at IS NULL
+                """,
+                (now, scan_id),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="scan.cancelled",
+                phase=ScanPhase(scan["phase"]),
+                payload={"reason": "user_cancelled"},
+                now=now,
+                terminal=True,
+            )
+            return True
+
+    def reap_expired(self, *, now: float) -> tuple[ReapedScan, ...]:
+        with self._transaction(durable=True) as connection:
+            return self._reap_expired_locked(connection, now=now)
+
+    def finish_without_contract(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        status: ScanStatus,
+        terminal_reason: str,
+        now: float,
+        error_code: str | None = None,
+    ) -> bool:
+        status = ScanStatus(status)
+        if status not in {ScanStatus.FAILED, ScanStatus.INTERRUPTED}:
+            raise ValueError("contract-free holder finish must be failed or interrupted")
+        if not terminal_reason.strip():
+            raise ValueError("terminal_reason must not be empty")
+        with self._transaction(durable=True) as connection:
+            scan = connection.execute(
+                """
+                SELECT phase FROM scans
+                WHERE scan_id=? AND status='running' AND lease_id=? AND lease_generation=?
+                  AND lease_expires_at>?
+                  AND NOT EXISTS(
+                    SELECT 1 FROM scan_control_requests
+                    WHERE scan_id=? AND kind='cancel'
+                  )
+                """,
+                (scan_id, lease_id, generation, now, scan_id),
+            ).fetchone()
+            if scan is None:
+                return False
+            changed = connection.execute(
+                """
+                UPDATE scans SET status=?,terminal_reason=?,error_code=?,completed_at=?,updated_at=?
+                WHERE scan_id=? AND status='running' AND lease_id=? AND lease_generation=?
+                  AND lease_expires_at>?
+                  AND NOT EXISTS(
+                    SELECT 1 FROM scan_control_requests
+                    WHERE scan_id=? AND kind='cancel'
+                  )
+                """,
+                (
+                    status.value,
+                    terminal_reason,
+                    error_code,
+                    now,
+                    now,
+                    scan_id,
+                    lease_id,
+                    generation,
+                    now,
+                    scan_id,
+                ),
+            ).rowcount
+            if changed != 1:
+                return False
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type=f"scan.{status.value}",
+                phase=ScanPhase(scan["phase"]),
+                payload={"terminalReason": terminal_reason, "errorCode": error_code},
+                now=now,
+                terminal=True,
+            )
+            return True
+
+    def set_coverage_surface(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        taxonomy_id: str,
+        disposition: str,
+        now: float,
+        reason: str | None = None,
+        candidate_refs: Sequence[str] = (),
+        evidence: Sequence[Mapping[str, Any]] = (),
+    ) -> bool:
+        if taxonomy_id not in {surface.value for surface in BASELINE_RISK_SURFACES}:
+            raise ValueError("unknown baseline coverage surface")
+        if disposition not in {
+            "reviewed",
+            "reported",
+            "rejected",
+            "not_applicable",
+            "needs_follow_up",
+        }:
+            raise ValueError("unknown coverage disposition")
+        if disposition == "reported" and not candidate_refs:
+            raise ValueError("reported coverage requires candidate references")
+        if disposition == "needs_follow_up" and not (reason and reason.strip()):
+            raise ValueError("needs_follow_up coverage requires a reason")
+        if disposition == "not_applicable" and not any(
+            item.get("kind") in {"deterministic_detector", "repository_evidence"}
+            and item.get("hostVerified") is True
+            for item in evidence
+        ):
+            raise ValueError("not_applicable requires host-verified deterministic evidence")
+        with self._transaction() as connection:
+            changed = connection.execute(
+                """
+                UPDATE coverage_surfaces
+                SET disposition=?,reason=?,candidate_refs_json=?,evidence_json=?
+                WHERE scan_id=? AND taxonomy_id=? AND EXISTS(
+                  SELECT 1 FROM scans
+                  WHERE scan_id=? AND status='running' AND lease_id=? AND lease_generation=?
+                    AND lease_expires_at>?
+                )
+                """,
+                (
+                    disposition,
+                    reason,
+                    _json(candidate_refs),
+                    _json(evidence),
+                    scan_id,
+                    taxonomy_id,
+                    scan_id,
+                    lease_id,
+                    generation,
+                    now,
+                ),
+            ).rowcount
+            if changed == 1:
+                connection.execute(
+                    "UPDATE scans SET updated_at=? WHERE scan_id=?",
+                    (now, scan_id),
+                )
+        return changed == 1
+
+    def seal(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        status: ScanStatus,
+        artifacts: Sequence[ArtifactToSeal],
+        coverage_complete: bool,
+        now: float,
+        terminal_reason: str | None = None,
+    ) -> bool:
+        status = ScanStatus(status)
+        if not isinstance(coverage_complete, bool):
+            raise TypeError("coverage_complete must be boolean")
+        if status not in {ScanStatus.COMPLETED, ScanStatus.COMPLETED_PARTIAL}:
+            raise ValueError("seal status must be completed or completed_partial")
+        if status is ScanStatus.COMPLETED and not coverage_complete:
+            raise ValueError("completed seal requires complete coverage")
+        if status is ScanStatus.COMPLETED_PARTIAL and coverage_complete:
+            raise ValueError("partial seal cannot claim complete coverage")
+        if status is ScanStatus.COMPLETED_PARTIAL and not (
+            terminal_reason and terminal_reason.strip()
+        ):
+            raise ValueError("partial seal requires a terminal reason")
+        kinds = [artifact.kind for artifact in artifacts]
+        if len(kinds) != len(set(kinds)) or set(kinds) != REQUIRED_ARTIFACT_KINDS:
+            raise ValueError("seal requires exactly one complete canonical artifact set")
+        with self._transaction(durable=True) as connection:
+            scan = connection.execute(
+                """
+                SELECT phase FROM scans
+                WHERE scan_id=? AND status='running' AND phase='finalization'
+                  AND lease_id=? AND lease_generation=? AND lease_expires_at>?
+                """,
+                (scan_id, lease_id, generation, now),
+            ).fetchone()
+            if scan is None:
+                return False
+            cancel = connection.execute(
+                "SELECT 1 FROM scan_control_requests WHERE scan_id=? AND kind='cancel' LIMIT 1",
+                (scan_id,),
+            ).fetchone()
+            if cancel is not None:
+                return False
+            coverage = connection.execute(
+                """
+                SELECT COUNT(*) AS total,
+                  SUM(CASE WHEN disposition IS NULL THEN 1 ELSE 0 END) AS open_count,
+                  SUM(CASE WHEN disposition='needs_follow_up' THEN 1 ELSE 0 END) AS follow_up
+                FROM coverage_surfaces WHERE scan_id=? AND is_baseline=1
+                """,
+                (scan_id,),
+            ).fetchone()
+            if int(coverage["total"]) != len(BASELINE_RISK_SURFACES):
+                return False
+            if int(coverage["open_count"] or 0) != 0:
+                return False
+            if coverage_complete and int(coverage["follow_up"] or 0) != 0:
+                return False
+            connection.executemany(
+                """
+                INSERT INTO scan_artifacts(
+                  scan_id,artifact_kind,generation,relative_path,media_type,sha256,sealed,created_at
+                ) VALUES(?,?,?,?,?,?,1,?)
+                """,
+                (
+                    (
+                        scan_id,
+                        artifact.kind,
+                        generation,
+                        artifact.relative_path,
+                        artifact.media_type,
+                        artifact.sha256,
+                        now,
+                    )
+                    for artifact in artifacts
+                ),
+            )
+            changed = connection.execute(
+                """
+                UPDATE scans SET status=?,terminal_reason=?,completed_at=?,updated_at=?
+                WHERE scan_id=? AND status='running' AND phase='finalization'
+                  AND lease_id=? AND lease_generation=?
+                  AND lease_expires_at>?
+                  AND NOT EXISTS(
+                    SELECT 1 FROM scan_control_requests
+                    WHERE scan_id=? AND kind='cancel'
+                  )
+                """,
+                (
+                    status.value,
+                    terminal_reason,
+                    now,
+                    now,
+                    scan_id,
+                    lease_id,
+                    generation,
+                    now,
+                    scan_id,
+                ),
+            ).rowcount
+            if changed != 1:
+                raise RepositoryError("seal compare-and-swap failed inside locked transaction")
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type=f"scan.{status.value}",
+                phase=ScanPhase.FINALIZATION,
+                payload={"terminalReason": terminal_reason},
+                now=now,
+                terminal=True,
+            )
+            return True
+
+    def artifacts(self, scan_id: str) -> tuple[ArtifactToSeal, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT artifact_kind,relative_path,media_type,sha256
+                FROM scan_artifacts WHERE scan_id=? AND sealed=1
+                ORDER BY artifact_kind
+                """,
+                (scan_id,),
+            ).fetchall()
+        return tuple(
+            ArtifactToSeal(
+                row["artifact_kind"],
+                row["relative_path"],
+                row["media_type"],
+                row["sha256"],
+            )
+            for row in rows
+        )
+
+    def connection_pragmas(self, *, durable: bool = False) -> Mapping[str, int | str]:
+        with self._connection(durable=durable) as connection:
+            return {
+                "foreign_keys": int(connection.execute("PRAGMA foreign_keys").fetchone()[0]),
+                "journal_mode": str(connection.execute("PRAGMA journal_mode").fetchone()[0]),
+                "synchronous": int(connection.execute("PRAGMA synchronous").fetchone()[0]),
+                "busy_timeout": int(connection.execute("PRAGMA busy_timeout").fetchone()[0]),
+            }
+
+    @staticmethod
+    def _holder_phase(
+        connection: sqlite3.Connection,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        now: float,
+        allowed_phases: Sequence[ScanPhase],
+    ) -> ScanPhase | None:
+        placeholders = ",".join("?" for _phase in allowed_phases)
+        row = connection.execute(
+            f"""
+            SELECT phase FROM scans
+            WHERE scan_id=? AND status='running' AND lease_id=? AND lease_generation=?
+              AND lease_expires_at>?
+              AND phase IN ({placeholders})
+              AND NOT EXISTS(
+                SELECT 1 FROM scan_control_requests
+                WHERE scan_id=? AND kind='cancel'
+              )
+            """,
+            (
+                scan_id,
+                lease_id,
+                generation,
+                now,
+                *(phase.value for phase in allowed_phases),
+                scan_id,
+            ),
+        ).fetchone()
+        return None if row is None else ScanPhase(row["phase"])
+
+    @staticmethod
+    def _inventory_files_locked(
+        connection: sqlite3.Connection, scan_id: str
+    ) -> tuple[InventoryFileEntry, ...]:
+        rows = connection.execute(
+            "SELECT * FROM scan_files WHERE scan_id=? ORDER BY path", (scan_id,)
+        ).fetchall()
+        return tuple(_inventory_file_from_row(row) for row in rows)
+
+    @staticmethod
+    def _file_chunks_locked(connection: sqlite3.Connection, scan_id: str) -> tuple[ChunkEntry, ...]:
+        rows = connection.execute(
+            "SELECT * FROM file_chunks WHERE scan_id=? ORDER BY chunk_id", (scan_id,)
+        ).fetchall()
+        return tuple(_chunk_from_row(row) for row in rows)
+
+    @staticmethod
+    def _validate_candidate_locations_locked(
+        connection: sqlite3.Connection,
+        *,
+        scan_id: str,
+        identity_strength: str,
+        locations: Sequence[CandidateLocationEntry],
+    ) -> None:
+        resolved_symbol = False
+        for item in locations:
+            inventory = connection.execute(
+                """
+                SELECT digest,disposition FROM scan_files WHERE scan_id=? AND path=?
+                """,
+                (scan_id, item.path),
+            ).fetchone()
+            if (
+                inventory is None
+                or inventory["digest"] is None
+                or inventory["disposition"] not in {"pending", "reviewed"}
+            ):
+                raise RepositoryError(
+                    f"candidate evidence is outside the reviewable inventory: {item.path}"
+                )
+            covering_chunk = connection.execute(
+                """
+                SELECT 1 FROM file_chunks
+                WHERE scan_id=? AND path=? AND start_line<=? AND end_line>=?
+                LIMIT 1
+                """,
+                (scan_id, item.path, item.start_line, item.end_line),
+            ).fetchone()
+            if covering_chunk is None:
+                raise RepositoryError(
+                    f"candidate evidence is outside the semantic chunk index: {item.path}"
+                )
+            if item.symbol_id is not None:
+                symbol = connection.execute(
+                    """
+                    SELECT 1 FROM file_chunks
+                    WHERE scan_id=? AND path=? AND symbol_id=? LIMIT 1
+                    """,
+                    (scan_id, item.path, item.symbol_id),
+                ).fetchone()
+                if symbol is None:
+                    raise RepositoryError("candidate references an unresolved symbol")
+                resolved_symbol = True
+        if identity_strength == "strong" and not resolved_symbol:
+            raise RepositoryError("strong candidate requires a host-resolved symbol")
+
+    @staticmethod
+    def _require_model_call_locked(
+        connection: sqlite3.Connection,
+        *,
+        scan_id: str,
+        model_call_id: str | None,
+    ) -> None:
+        if model_call_id is None:
+            return
+        row = connection.execute(
+            "SELECT 1 FROM model_calls WHERE scan_id=? AND call_id=?",
+            (scan_id, model_call_id),
+        ).fetchone()
+        if row is None:
+            raise RepositoryError("candidate result references an unknown scan model call")
+
+    @staticmethod
+    def _candidate_deferral_event_locked(
+        connection: sqlite3.Connection,
+        *,
+        scan_id: str,
+        candidate_id: str,
+    ) -> Mapping[str, Any] | None:
+        rows = connection.execute(
+            """
+            SELECT payload_json FROM scan_events
+            WHERE scan_id=? AND event_type='candidate.deferred'
+            ORDER BY seq DESC
+            """,
+            (scan_id,),
+        ).fetchall()
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            if not isinstance(payload, dict):
+                raise RepositoryError("persisted candidate deferral event is not an object")
+            if payload.get("candidateId") == candidate_id:
+                return payload
+        return None
+
+    def _reap_expired_locked(
+        self, connection: sqlite3.Connection, *, now: float
+    ) -> tuple[ReapedScan, ...]:
+        expired = connection.execute(
+            """
+            SELECT scan_id,phase,lease_id,lease_generation FROM scans
+            WHERE status='running' AND lease_expires_at<=?
+            ORDER BY scan_id
+            """,
+            (now,),
+        ).fetchall()
+        reaped: list[ReapedScan] = []
+        for row in expired:
+            cancel = connection.execute(
+                "SELECT 1 FROM scan_control_requests WHERE scan_id=? AND kind='cancel' LIMIT 1",
+                (row["scan_id"],),
+            ).fetchone()
+            status = ScanStatus.CANCELLED if cancel is not None else ScanStatus.INTERRUPTED
+            reason = "user_cancelled" if cancel is not None else "lease_expired"
+            changed = connection.execute(
+                """
+                UPDATE scans SET status=?,terminal_reason=?,completed_at=?,updated_at=?
+                WHERE scan_id=? AND status='running' AND lease_id=?
+                  AND lease_generation=? AND lease_expires_at<=?
+                """,
+                (
+                    status.value,
+                    reason,
+                    now,
+                    now,
+                    row["scan_id"],
+                    row["lease_id"],
+                    row["lease_generation"],
+                    now,
+                ),
+            ).rowcount
+            if changed != 1:
+                continue
+            if cancel is not None:
+                connection.execute(
+                    """
+                    UPDATE scan_control_requests SET acknowledged_at=?,outcome='cancelled_reaped'
+                    WHERE scan_id=? AND kind='cancel' AND acknowledged_at IS NULL
+                    """,
+                    (now, row["scan_id"]),
+                )
+            self._append_event(
+                connection,
+                scan_id=row["scan_id"],
+                event_type=f"scan.{status.value}",
+                phase=ScanPhase(row["phase"]),
+                payload={"reason": reason},
+                now=now,
+                terminal=True,
+            )
+            reaped.append(ReapedScan(row["scan_id"], status))
+        return tuple(reaped)
+
+    @contextmanager
+    def _connection(self, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
+        connection = self._connect(durable=durable)
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    @contextmanager
+    def _transaction(self, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
+        with self._connection(durable=durable) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+            except Exception:
+                connection.rollback()
+                raise
+            else:
+                connection.commit()
+
+    def _connect(self, *, durable: bool = False) -> sqlite3.Connection:
+        connection = sqlite3.connect(
+            self.database_path,
+            timeout=self.busy_timeout_ms / 1_000,
+            isolation_level=None,
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+        connection.execute(f"PRAGMA synchronous={'FULL' if durable else 'NORMAL'}")
+        return connection
+
+    @staticmethod
+    def _append_event(
+        connection: sqlite3.Connection,
+        *,
+        scan_id: str,
+        event_type: str,
+        phase: ScanPhase,
+        payload: Mapping[str, Any],
+        now: float,
+        terminal: bool = False,
+    ) -> int:
+        row = connection.execute(
+            "SELECT COALESCE(MAX(seq),0)+1 AS next_seq FROM scan_events WHERE scan_id=?",
+            (scan_id,),
+        ).fetchone()
+        seq = int(row["next_seq"])
+        connection.execute(
+            """
+            INSERT INTO scan_events(
+              scan_id,seq,event_type,phase,payload_json,created_at,is_terminal
+            ) VALUES(?,?,?,?,?,?,?)
+            """,
+            (scan_id, seq, event_type, phase.value, _json(payload), now, int(terminal)),
+        )
+        return seq
+
+
+def _scan_record(row: sqlite3.Row) -> ScanRecord:
+    return ScanRecord(
+        scan_id=str(row["scan_id"]),
+        target_id=str(row["target_id"]),
+        status=ScanStatus(row["status"]),
+        phase=ScanPhase(row["phase"]),
+        lease_id=row["lease_id"],
+        lease_generation=int(row["lease_generation"]),
+        executor_id=row["executor_id"],
+        lease_expires_at=row["lease_expires_at"],
+        terminal_reason=row["terminal_reason"],
+    )
+
+
+def _inventory_file_entry(item: InventoryFileEntry) -> InventoryFileEntry:
+    path = canonical_relative_path(item.path)
+    digest = None if item.digest is None else require_sha256(item.digest)
+    language = _required_text("inventory language", item.language)
+    _require_nonnegative_integer("size_bytes", item.size_bytes)
+    _require_nonnegative_integer("token_estimate", item.token_estimate)
+    if item.disposition not in {
+        "pending",
+        "reviewed",
+        "excluded",
+        "unsupported",
+        "failed",
+        "not_reviewed",
+    }:
+        raise ValueError("unknown inventory disposition")
+    if item.disposition in {"pending", "reviewed"} and digest is None:
+        raise ValueError(f"{item.disposition} inventory file requires a digest")
+    reason = _optional_text("machine_reason", item.machine_reason)
+    if item.disposition in {"excluded", "unsupported", "failed", "not_reviewed"} and (
+        reason is None
+    ):
+        raise ValueError(f"{item.disposition} inventory file requires a machine reason")
+    phase = None if item.last_attempt_phase is None else ScanPhase(item.last_attempt_phase)
+    if item.disposition == "not_reviewed" and phase is None:
+        raise ValueError("not_reviewed inventory file requires last_attempt_phase")
+    review_batch = _optional_identifier("review_batch", item.review_batch)
+    return InventoryFileEntry(
+        path,
+        digest,
+        language,
+        item.size_bytes,
+        item.token_estimate,
+        item.disposition,
+        reason,
+        phase,
+        review_batch,
+    )
+
+
+def _inventory_file_from_row(row: sqlite3.Row) -> InventoryFileEntry:
+    return InventoryFileEntry(
+        path=str(row["path"]),
+        digest=row["digest"],
+        language=str(row["language"]),
+        size_bytes=int(row["size_bytes"]),
+        token_estimate=int(row["token_estimate"]),
+        disposition=str(row["disposition"]),
+        machine_reason=row["machine_reason"],
+        last_attempt_phase=(
+            None if row["last_attempt_phase"] is None else ScanPhase(row["last_attempt_phase"])
+        ),
+        review_batch=row["review_batch"],
+    )
+
+
+def _file_disposition_entry(item: FileDispositionEntry) -> FileDispositionEntry:
+    path = canonical_relative_path(item.path)
+    if item.disposition not in {
+        "reviewed",
+        "excluded",
+        "unsupported",
+        "failed",
+        "not_reviewed",
+    }:
+        raise ValueError("file disposition must be terminal")
+    reason = _optional_text("machine_reason", item.machine_reason)
+    phase = None if item.last_attempt_phase is None else ScanPhase(item.last_attempt_phase)
+    if item.disposition in {"excluded", "unsupported", "failed", "not_reviewed"} and (
+        reason is None
+    ):
+        raise ValueError(f"{item.disposition} file disposition requires a machine reason")
+    if item.disposition in {"failed", "not_reviewed"} and phase is None:
+        raise ValueError(f"{item.disposition} file disposition requires last_attempt_phase")
+    review_batch = _optional_identifier("review_batch", item.review_batch)
+    return FileDispositionEntry(path, item.disposition, reason, phase, review_batch)
+
+
+def _chunk_entry(item: ChunkEntry) -> ChunkEntry:
+    _require_identifier("chunk_id", item.chunk_id)
+    path = canonical_relative_path(item.path)
+    symbol_id = _optional_identifier("symbol_id", item.symbol_id)
+    symbol_name = _optional_text("symbol_name", item.symbol_name)
+    if (symbol_id is None) != (symbol_name is None):
+        raise ValueError("chunk symbol_id and symbol_name must be supplied together")
+    symbol_kind = _required_text("symbol_kind", item.symbol_kind)
+    _require_positive_integer("start_line", item.start_line)
+    _require_positive_integer("end_line", item.end_line)
+    if item.end_line < item.start_line:
+        raise ValueError("chunk end_line must not precede start_line")
+    content_digest = require_sha256(item.content_digest)
+    _require_nonnegative_integer("token_count", item.token_count)
+    summary = _required_text("chunk summary", item.summary)
+    risk_tags = _canonical_text_tuple("risk_tags", item.risk_tags, sorted_unique=True)
+    cache_key_digest = require_sha256(item.cache_key_digest)
+    components = (
+        _required_text("chunker_version", item.chunker_version),
+        _required_text("summary_schema_version", item.summary_schema_version),
+        _required_text("summary_prompt_digest", item.summary_prompt_digest),
+        _required_text("model_artifact_digest", item.model_artifact_digest),
+        _required_text("model_profile_digest", item.model_profile_digest),
+        _required_text("tokenizer_digest", item.tokenizer_digest),
+        _required_text("chat_template_digest", item.chat_template_digest),
+    )
+    expected_cache_key = sha256_text("\0".join((content_digest, *components)))
+    if cache_key_digest != expected_cache_key:
+        raise ValueError("chunk cache key does not match its versioned components")
+    return ChunkEntry(
+        item.chunk_id,
+        path,
+        symbol_id,
+        symbol_name,
+        symbol_kind,
+        item.start_line,
+        item.end_line,
+        content_digest,
+        item.token_count,
+        summary,
+        risk_tags,
+        cache_key_digest,
+        *components,
+    )
+
+
+def _chunk_from_row(row: sqlite3.Row) -> ChunkEntry:
+    return ChunkEntry(
+        chunk_id=str(row["chunk_id"]),
+        path=str(row["path"]),
+        symbol_id=row["symbol_id"],
+        symbol_name=row["symbol_name"],
+        symbol_kind=str(row["symbol_kind"]),
+        start_line=int(row["start_line"]),
+        end_line=int(row["end_line"]),
+        content_digest=str(row["content_digest"]),
+        token_count=int(row["token_count"]),
+        summary=str(row["summary"]),
+        risk_tags=_text_tuple_from_json(row["risk_tags_json"]),
+        cache_key_digest=str(row["cache_key_digest"]),
+        chunker_version=str(row["chunker_version"]),
+        summary_schema_version=str(row["summary_schema_version"]),
+        summary_prompt_digest=str(row["summary_prompt_digest"]),
+        model_artifact_digest=str(row["model_artifact_digest"]),
+        model_profile_digest=str(row["model_profile_digest"]),
+        tokenizer_digest=str(row["tokenizer_digest"]),
+        chat_template_digest=str(row["chat_template_digest"]),
+    )
+
+
+def _candidate_entry(item: CandidateEntry) -> CandidateEntry:
+    _require_identifier("candidate_id", item.candidate_id)
+    stable_key = _required_text("candidate stable_key", item.stable_key)
+    if item.identity_strength not in {"strong", "weak"}:
+        raise ValueError("candidate identity_strength must be strong or weak")
+    expected_prefix = "identity-v1:" if item.identity_strength == "strong" else "identity-weak-v1:"
+    if not stable_key.startswith(expected_prefix):
+        raise ValueError("candidate stable key does not match its identity strength")
+    family_id = _required_text("candidate family_id", item.family_id)
+    title = _required_text("candidate title", item.title)
+    cwe = _canonical_text_tuple("candidate cwe", item.cwe, sorted_unique=True)
+    if any(not value.startswith("CWE-") or not value[4:].isdigit() for value in cwe):
+        raise ValueError("candidate CWE values must use CWE-N identifiers")
+    source = _optional_text("source_boundary_kind", item.source_boundary_kind)
+    control = _optional_text("control_kind", item.control_kind)
+    sink = _optional_text("sink_kind", item.sink_kind)
+    if item.identity_strength == "strong" and any(
+        value is None or value == "unknown" for value in (source, control, sink)
+    ):
+        raise ValueError("strong candidate requires resolved identity taxonomies")
+    instance = _required_text("instance_discriminator", item.instance_discriminator)
+    attacker_input = _required_text("attacker_input", item.attacker_input)
+    broken_control = _optional_text("broken_control", item.broken_control)
+    impact = _required_text("candidate impact", item.impact)
+    evidence_summary = _required_text("candidate evidence_summary", item.evidence_summary)
+    if item.first_pass is not None:
+        _require_nonnegative_integer("first_pass", item.first_pass)
+    if item.status not in {
+        "accepted",
+        "reportable",
+        "suppressed",
+        "not_applicable",
+        "deferred",
+        "ignore",
+    }:
+        raise ValueError("unknown candidate status")
+    return CandidateEntry(
+        item.candidate_id,
+        stable_key,
+        item.identity_strength,
+        family_id,
+        title,
+        cwe,
+        source,
+        control,
+        sink,
+        instance,
+        attacker_input,
+        broken_control,
+        impact,
+        evidence_summary,
+        item.first_pass,
+        item.status,
+    )
+
+
+def _candidate_from_row(row: sqlite3.Row) -> CandidateEntry:
+    return CandidateEntry(
+        candidate_id=str(row["candidate_id"]),
+        stable_key=str(row["stable_key"]),
+        identity_strength=str(row["identity_strength"]),
+        family_id=str(row["family_id"]),
+        title=str(row["title"]),
+        cwe=_text_tuple_from_json(row["cwe_json"]),
+        source_boundary_kind=row["source_boundary_kind"],
+        control_kind=row["control_kind"],
+        sink_kind=row["sink_kind"],
+        instance_discriminator=str(row["instance_discriminator"]),
+        attacker_input=str(row["attacker_input"]),
+        broken_control=row["broken_control"],
+        impact=str(row["impact"]),
+        evidence_summary=str(row["evidence_summary"]),
+        first_pass=(None if row["first_pass"] is None else int(row["first_pass"])),
+        status=str(row["status"]),
+    )
+
+
+def _candidate_observation_entry(
+    item: CandidateObservationEntry,
+) -> CandidateObservationEntry:
+    if item.origin_kind not in {"semgrep", "structured_model", "local_agent"}:
+        raise ValueError("unknown candidate observation origin")
+    origin_source_id = _required_text("origin_source_id", item.origin_source_id)
+    evidence_anchor_digest = require_sha256(item.evidence_anchor_digest)
+    task_id = _optional_identifier("task_id", item.task_id)
+    pass_id = _optional_identifier("pass_id", item.pass_id)
+    return CandidateObservationEntry(
+        item.origin_kind,
+        origin_source_id,
+        evidence_anchor_digest,
+        task_id,
+        pass_id,
+    )
+
+
+def _observation_from_row(row: sqlite3.Row) -> CandidateObservationEntry:
+    return CandidateObservationEntry(
+        origin_kind=str(row["origin_kind"]),
+        origin_source_id=str(row["origin_source_id"]),
+        evidence_anchor_digest=str(row["evidence_anchor_digest"]),
+        task_id=row["task_id"],
+        pass_id=row["pass_id"],
+    )
+
+
+def _candidate_location_entry(item: CandidateLocationEntry) -> CandidateLocationEntry:
+    path = canonical_relative_path(item.path)
+    _require_positive_integer("candidate location start_line", item.start_line)
+    _require_positive_integer("candidate location end_line", item.end_line)
+    if item.end_line < item.start_line:
+        raise ValueError("candidate location end_line must not precede start_line")
+    if item.evidence_role not in {"entrypoint", "source", "root_control", "sink", "evidence"}:
+        raise ValueError("unknown candidate evidence role")
+    description = _required_text("candidate location description", item.description)
+    digest = require_sha256(item.content_digest)
+    symbol_id = _optional_identifier("candidate location symbol_id", item.symbol_id)
+    symbol_name = _optional_text("candidate location symbol_name", item.symbol_name)
+    return CandidateLocationEntry(
+        path,
+        item.start_line,
+        item.end_line,
+        item.evidence_role,
+        description,
+        digest,
+        symbol_id,
+        symbol_name,
+    )
+
+
+def _location_from_row(row: sqlite3.Row) -> CandidateLocationEntry:
+    return CandidateLocationEntry(
+        path=str(row["path"]),
+        start_line=int(row["start_line"]),
+        end_line=int(row["end_line"]),
+        evidence_role=str(row["evidence_role"]),
+        description=str(row["description"]),
+        content_digest=str(row["content_digest"]),
+        symbol_id=row["symbol_id"],
+        symbol_name=row["symbol_name"],
+    )
+
+
+def _validation_entry(item: ValidationEntry) -> ValidationEntry:
+    if item.disposition not in {"reportable", "suppressed", "not_applicable", "deferred"}:
+        raise ValueError("unknown validation disposition")
+    if isinstance(item.confidence, bool) or not math.isfinite(item.confidence):
+        raise ValueError("validation confidence must be finite")
+    if not 0 <= item.confidence <= 1:
+        raise ValueError("validation confidence must be in [0, 1]")
+    rationale = _required_text("validation rationale", item.rationale)
+    counterevidence = _canonical_text_tuple("counterevidence", item.counterevidence)
+    missing_evidence = _canonical_text_tuple("missing_evidence", item.missing_evidence)
+    model_call_id = _optional_identifier("model_call_id", item.model_call_id)
+    return ValidationEntry(
+        item.disposition,
+        float(item.confidence),
+        rationale,
+        counterevidence,
+        missing_evidence,
+        model_call_id,
+    )
+
+
+def _validation_from_row(row: sqlite3.Row) -> ValidationEntry:
+    return ValidationEntry(
+        disposition=str(row["disposition"]),
+        confidence=float(row["confidence"]),
+        rationale=str(row["rationale"]),
+        counterevidence=_text_tuple_from_json(row["counterevidence_json"]),
+        missing_evidence=_text_tuple_from_json(row["missing_evidence_json"]),
+        model_call_id=row["model_call_id"],
+    )
+
+
+def _attack_path_entry(item: AttackPathEntry) -> AttackPathEntry:
+    if item.decision not in {"reportable", "ignore", "deferred"}:
+        raise ValueError("unknown attack-path decision")
+    if item.reachability not in {"reachable", "conditional", "unreachable", "unknown"}:
+        raise ValueError("unknown attack-path reachability")
+    dataflow = _canonical_text_tuple("attack-path dataflow", item.dataflow)
+    if not dataflow:
+        raise ValueError("attack path requires at least one dataflow step")
+    if item.severity not in {"low", "medium", "high", "critical"}:
+        raise ValueError("unknown attack-path severity")
+    rationale = _required_text("attack-path rationale", item.rationale)
+    changes = _canonical_text_tuple("attack-path change_conditions", item.change_conditions)
+    model_call_id = _optional_identifier("model_call_id", item.model_call_id)
+    return AttackPathEntry(
+        item.decision,
+        item.reachability,
+        dataflow,
+        item.severity,
+        rationale,
+        changes,
+        model_call_id,
+    )
+
+
+def _attack_path_from_row(row: sqlite3.Row) -> AttackPathEntry:
+    return AttackPathEntry(
+        decision=str(row["decision"]),
+        reachability=str(row["reachability"]),
+        dataflow=_text_tuple_from_json(row["dataflow_json"]),
+        severity=str(row["severity"]),
+        rationale=str(row["rationale"]),
+        change_conditions=_text_tuple_from_json(row["change_conditions_json"]),
+        model_call_id=row["model_call_id"],
+    )
+
+
+def _model_call_entry(item: ModelCallEntry) -> ModelCallEntry:
+    _require_identifier("call_id", item.call_id)
+    phase = ScanPhase(item.phase)
+    if phase is ScanPhase.QUEUED:
+        raise ValueError("model calls cannot run in the queued phase")
+    schema_name = _required_text("model schema_name", item.schema_name)
+    provider = _required_text("model provider", item.provider)
+    model = _required_text("model", item.model)
+    _require_positive_integer("context_window", item.context_window)
+    _require_positive_integer("working_context", item.working_context)
+    if item.working_context > item.context_window:
+        raise ValueError("working_context cannot exceed context_window")
+    _require_nonnegative_integer("estimated_input_tokens", item.estimated_input_tokens)
+    if not isinstance(item.usage_available, bool):
+        raise TypeError("usage_available must be boolean")
+    if item.usage_available:
+        if item.input_tokens is None or item.output_tokens is None:
+            raise ValueError("available usage requires input and output token counts")
+        _require_nonnegative_integer("input_tokens", item.input_tokens)
+        _require_nonnegative_integer("output_tokens", item.output_tokens)
+    elif item.input_tokens is not None or item.output_tokens is not None:
+        raise ValueError("unavailable usage must not be reported as zero")
+    request_digest = require_sha256(item.request_digest)
+    response_digest = None if item.response_digest is None else require_sha256(item.response_digest)
+    if item.status not in {
+        "completed",
+        "schema_invalid",
+        "truncated",
+        "failed",
+        "cancelled",
+    }:
+        raise ValueError("unknown model call status")
+    if item.status == "completed" and response_digest is None:
+        raise ValueError("completed model call requires a response digest")
+    if item.pass_index is not None:
+        _require_nonnegative_integer("pass_index", item.pass_index)
+    candidate_id = _optional_identifier("candidate_id", item.candidate_id)
+    if item.duration_seconds is not None and (
+        isinstance(item.duration_seconds, bool)
+        or not math.isfinite(item.duration_seconds)
+        or item.duration_seconds < 0
+    ):
+        raise ValueError("duration_seconds must be finite and non-negative")
+    finish_reason = _optional_text("finish_reason", item.finish_reason)
+    _require_positive_integer("schema_attempts", item.schema_attempts)
+    error_code = _optional_identifier("error_code", item.error_code)
+    if item.status == "completed" and error_code is not None:
+        raise ValueError("completed model call cannot have an error code")
+    if item.status != "completed" and error_code is None:
+        raise ValueError("non-completed model call requires an error code")
+    return ModelCallEntry(
+        item.call_id,
+        phase,
+        schema_name,
+        provider,
+        model,
+        item.context_window,
+        item.working_context,
+        item.estimated_input_tokens,
+        item.usage_available,
+        item.input_tokens,
+        item.output_tokens,
+        request_digest,
+        item.status,
+        item.pass_index,
+        candidate_id,
+        item.duration_seconds,
+        finish_reason,
+        item.schema_attempts,
+        response_digest,
+        error_code,
+    )
+
+
+def _model_call_from_row(row: sqlite3.Row) -> ModelCallEntry:
+    return ModelCallEntry(
+        call_id=str(row["call_id"]),
+        phase=ScanPhase(row["phase"]),
+        schema_name=str(row["schema_name"]),
+        provider=str(row["provider"]),
+        model=str(row["model"]),
+        context_window=int(row["context_window"]),
+        working_context=int(row["working_context"]),
+        estimated_input_tokens=int(row["estimated_input_tokens"]),
+        usage_available=bool(row["usage_available"]),
+        input_tokens=(None if row["input_tokens"] is None else int(row["input_tokens"])),
+        output_tokens=(None if row["output_tokens"] is None else int(row["output_tokens"])),
+        request_digest=str(row["request_digest"]),
+        status=str(row["status"]),
+        pass_index=(None if row["pass_index"] is None else int(row["pass_index"])),
+        candidate_id=row["candidate_id"],
+        duration_seconds=(
+            None if row["duration_seconds"] is None else float(row["duration_seconds"])
+        ),
+        finish_reason=row["finish_reason"],
+        schema_attempts=int(row["schema_attempts"]),
+        response_digest=row["response_digest"],
+        error_code=row["error_code"],
+    )
+
+
+def _text_tuple_from_json(value: str) -> tuple[str, ...]:
+    decoded = json.loads(value)
+    if not isinstance(decoded, list) or any(not isinstance(item, str) for item in decoded):
+        raise RepositoryError("persisted ledger JSON is not an array of strings")
+    return tuple(decoded)
+
+
+def _canonical_text_tuple(
+    name: str, value: Sequence[str], *, sorted_unique: bool = False
+) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes)):
+        raise TypeError(f"{name} must be a sequence of text values")
+    normalized = tuple(_required_text(name, item) for item in value)
+    if len(set(normalized)) != len(normalized):
+        raise ValueError(f"{name} values must be unique")
+    if sorted_unique and normalized != tuple(sorted(normalized)):
+        raise ValueError(f"{name} values must be in canonical sorted order")
+    return normalized
+
+
+def _required_text(name: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be non-empty text")
+    return value.strip()
+
+
+def _optional_text(name: str, value: str | None) -> str | None:
+    return None if value is None else _required_text(name, value)
+
+
+def _optional_identifier(name: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    _require_identifier(name, value)
+    return value
+
+
+def _json(value: Mapping[str, Any] | Sequence[Any]) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _require_identifier(name: str, value: str) -> None:
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(character.isspace() or ord(character) < 32 for character in value)
+    ):
+        raise ValueError(f"{name} must be a non-empty opaque identifier")
+
+
+def _require_positive(name: str, value: float) -> None:
+    if isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be positive")
+
+
+def _require_positive_integer(name: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+
+
+def _require_nonnegative_integer(name: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")

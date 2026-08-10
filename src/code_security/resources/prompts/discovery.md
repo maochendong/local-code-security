@@ -1,0 +1,1 @@
+Review every supplied file/chunk for plausible security vulnerabilities. Report candidate root causes with concrete repository-relative evidence, attacker-controlled source boundary, broken control, sensitive sink/action, impact, and taxonomy IDs. Prefer fewer evidence-backed candidates to speculative claims. Do not treat static-analyzer matches as confirmed findings.

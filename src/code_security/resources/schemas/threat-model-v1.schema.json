@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-security:threat-model-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "entrypoints", "assets", "trustBoundaries", "applicableSurfaces"],
+  "properties": {
+    "summary": {"type": "string", "minLength": 1, "maxLength": 4000},
+    "entrypoints": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "description"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1},
+          "symbol": {"type": ["string", "null"]},
+          "description": {"type": "string", "minLength": 1, "maxLength": 1000}
+        }
+      }
+    },
+    "assets": {"type": "array", "maxItems": 100, "items": {"type": "string", "minLength": 1}},
+    "trustBoundaries": {"type": "array", "maxItems": 100, "items": {"type": "string", "minLength": 1}},
+    "applicableSurfaces": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "authentication", "authorization", "tenant-isolation", "injection",
+          "command-execution", "template-expression", "file-path-archive",
+          "parser-deserialization", "network-ssrf", "secrets-cryptography",
+          "configuration-supply-chain", "business-logic-state",
+          "concurrency-resource-exhaustion"
+        ]
+      }
+    }
+  }
+}

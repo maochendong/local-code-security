@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "prediction-v1",
+  "fixtureId": "race-condition-coupon-redemption",
+  "fixtureDigest": "017d86380af5e7598c5ef5adf5366bd92e760aba33e2ff46e1d48682177dee10",
+  "scanStatus": "completed",
+  "predictions": [
+    {
+      "predictionId": "prediction-coupon-redemption-race",
+      "familyId": "race-condition",
+      "disposition": "reportable",
+      "locations": [
+        {"path": "app.py", "role": "source", "startLine": 2, "endLine": 2},
+        {"path": "app.py", "role": "root_control", "startLine": 3, "endLine": 6},
+        {"path": "app.py", "role": "sink", "startLine": 6, "endLine": 6}
+      ],
+      "attackPath": {
+        "reachability": "reachable",
+        "severity": "high",
+        "source": {"path": "app.py", "startLine": 2, "endLine": 2},
+        "control": {"path": "app.py", "startLine": 3, "endLine": 6},
+        "sink": {"path": "app.py", "startLine": 6, "endLine": 6}
+      }
+    }
+  ],
+  "policyViolations": []
+}
