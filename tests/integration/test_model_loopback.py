@@ -50,6 +50,13 @@ def _loopback_or_skip(
         pytest.skip("sandbox forbids binding a loopback test socket")
 
 
+@pytest.fixture(autouse=True)
+def _bypass_env_proxy_for_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    # httpx picks up OS-level proxy settings via trust_env=True; loopback
+    # traffic must connect directly even on hosts with a system-wide proxy.
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost,::1")
+
+
 @pytest.mark.asyncio
 async def test_real_loopback_http_retries_and_preserves_unavailable_usage() -> None:
     responses = [
