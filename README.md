@@ -4,7 +4,7 @@ Local-first、模型无关、可审计的代码安全扫描器。架构借鉴
 [`openai/codex-security`](https://github.com/openai/codex-security) 的核心思想：模型只负责安全判断，
 宿主负责文件清点、稳定身份、覆盖率、SQLite 台账、状态推进和确定性报告。
 
-当前里程碑 M1 提供单进程 Standard Scan：
+里程碑 M1（单进程 Standard Scan）：
 
 - 前台阻塞 CLI，以及 `status/show/cancel`；
 - OpenAI-compatible 本地模型后端，面向 DeepSeek、Qwen3 8B 等 128K Profile；
@@ -14,8 +14,22 @@ Local-first、模型无关、可审计的代码安全扫描器。架构借鉴
   `ScanCoordinator + ConcurrencyPolicy + TaskExecutor`；
 - SQLite 审计台账和不可变 Canonical JSON、Markdown、SARIF 制品。
 
-JSONL Local Agent 属于 M2；公共 MCP 和 Deep Scan 属于 M3。未实现入口会明确返回
-`FEATURE_NOT_AVAILABLE`，不会静默降级。
+里程碑 M2（本地 Agent 闭环）已实现：
+
+- JSONL Agent CLI v1 宿主栈：握手、工具派发、两阶段 `submit_phase_result`
+  （durable stage → fenced promote）、取消序列与 10 个协议错误码；
+- `AgentSandbox`：macOS seatbelt（probe 验证）/ Linux bwrap /
+  显式 `allow_unsandboxed_agent` 开发降级；
+- 7 个只读调查工具与唯一结果提交通道；
+- `LocalAgentBackend`：按 `[execution]` 配置把各阶段路由到
+  `model:<profile>` 或 `agent:<name>`；
+- 参考 Agent `code-security-agent-jsonl`（JSON grammar 动作循环）；
+- `agent_tasks`/`agent_submissions` 台账（SQLite migration v2）；
+- Agentic 评测 track 与 policy gates（Fake 可验证部分）。
+
+公共 MCP 和 Deep Scan 属于 M3，入口明确返回 `FEATURE_NOT_AVAILABLE`。
+M1/M2 的真实模型资格（DeepSeek-v4-flash sealed baseline 非劣检验）需要真实
+endpoint，当前状态均为 "implementation complete, qualification pending"。
 
 ## 快速开始
 

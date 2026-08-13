@@ -9,6 +9,7 @@ The scenario is ``{"steps": [...]}``; each step is one of:
 - ``{"send": {...}}`` — write one JSONL protocol line. Strings of the form
   ``"{result.submissionId}"`` are substituted with previously captured values.
 - ``{"raw": "..."}`` — write one verbatim stdout line (protocol pollution).
+- ``{"stderr": "..."}`` — write one verbatim stderr line (redaction tests).
 - ``{"expect": "host.task.start", "capture": ["result.submissionId"]}`` — read
   one stdin line, record it, assert its ``type``, optionally capture dotted
   fields for later substitution.
@@ -66,6 +67,10 @@ def main(argv: list[str]) -> int:
         if "raw" in step:
             sys.stdout.write(str(step["raw"]) + "\n")
             sys.stdout.flush()
+            continue
+        if "stderr" in step:
+            sys.stderr.write(str(step["stderr"]) + "\n")
+            sys.stderr.flush()
             continue
         if "send" in step:
             payload = _substitute(step["send"], captured)

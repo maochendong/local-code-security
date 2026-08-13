@@ -32,9 +32,11 @@ from code_security.adapters.agent_protocol import (
     HostTaskStart,
     HostToolResult,
     ToolSpec,
+    agent_message_bytes,
     canonical_payload_digest,
     host_message_bytes,
     parse_agent_line,
+    parse_host_line,
     registry_schema_name,
     wire_schema_name,
 )
@@ -433,3 +435,231 @@ def test_canonical_payload_digest_is_key_order_independent() -> None:
 
 def test_canonical_payload_digest_changes_with_payload() -> None:
     assert canonical_payload_digest({"a": 1}) != canonical_payload_digest({"a": 2})
+
+
+# --- host message parsing (agent-side symmetric pair) -----------------------------
+
+
+def test_parse_host_task_start_round_trip_with_tools() -> None:
+    message = HostTaskStart(
+        task_id="task_1",
+        scan_id="scan_1",
+        phase="discovery",
+        context_budget=65536,
+        result_schema="candidate-set/v1",
+        input={"reviewItems": [], "note": "中文"},
+        tools=(
+            ToolSpec(
+                name="search_source",
+                description="Search source files",
+                arguments_schema={
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+            ),
+            ToolSpec(
+                name="get_threat_model",
+                description="Return the scan threat model.",
+                arguments_schema={"type": "object"},
+            ),
+        ),
+    )
+    assert parse_host_line(host_message_bytes(message)) == message
+
+
+def test_parse_host_task_start_defaults_input_and_tools() -> None:
+    payload = {
+        "type": "host.task.start",
+        "taskId": "t",
+        "scanId": "s",
+        "phase": "discovery",
+        "contextBudget": 1024,
+        "resultSchema": "candidate-set/v1",
+    }
+    message = parse_host_line(_line(payload))
+    assert message == HostTaskStart(
+        task_id="t",
+        scan_id="s",
+        phase="discovery",
+        context_budget=1024,
+        result_schema="candidate-set/v1",
+        input={},
+        tools=(),
+    )
+
+
+def test_parse_host_tool_result_round_trip_variants() -> None:
+    variants = [
+        HostToolResult(call_id="c1", ok=True, result={"value": 1}, error=None),
+        HostToolResult(call_id="c2", ok=False, result=None, error="denied: 权限不足"),
+        HostToolResult(call_id="c3", ok=True, result=None, error=None),
+    ]
+    for message in variants:
+        assert parse_host_line(host_message_bytes(message)) == message
+    # result/error may be omitted entirely on the wire.
+    payload = {"type": "host.tool.result", "callId": "c4", "ok": True}
+    assert parse_host_line(_line(payload)) == HostToolResult(
+        call_id="c4", ok=True, result=None, error=None
+    )
+
+
+def test_parse_host_task_cancel_round_trip() -> None:
+    message = HostTaskCancel(reason="用户取消")
+    assert parse_host_line(host_message_bytes(message)) == message
+
+
+_HOST_TASK_START = {
+    "type": "host.task.start",
+    "taskId": "t",
+    "scanId": "s",
+    "phase": "discovery",
+    "contextBudget": 1024,
+    "resultSchema": "candidate-set/v1",
+}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"not json",
+        b"",
+        b"[1, 2, 3]",
+        b"123",
+        b"null",
+        json.dumps({}).encode(),
+        json.dumps({"type": 42}).encode(),
+        json.dumps({"type": "host.nope"}).encode(),
+        # agent-originated types are unknown in this direction
+        json.dumps({"type": "agent.progress", "message": "m"}).encode(),
+        # task.start: missing / extra / wrong-typed fields
+        json.dumps(
+            {key: value for key, value in _HOST_TASK_START.items() if key != "scanId"}
+        ).encode(),
+        json.dumps({**_HOST_TASK_START, "extra": 1}).encode(),
+        json.dumps({**_HOST_TASK_START, "taskId": 5}).encode(),
+        json.dumps({**_HOST_TASK_START, "contextBudget": True}).encode(),
+        json.dumps({**_HOST_TASK_START, "contextBudget": "1024"}).encode(),
+        json.dumps({**_HOST_TASK_START, "input": []}).encode(),
+        json.dumps({**_HOST_TASK_START, "tools": {}}).encode(),
+        json.dumps({**_HOST_TASK_START, "tools": ["search_source"]}).encode(),
+        json.dumps({**_HOST_TASK_START, "tools": [{"name": "n", "description": "d"}]}).encode(),
+        json.dumps(
+            {
+                **_HOST_TASK_START,
+                "tools": [{"name": "n", "description": "d", "argumentsSchema": []}],
+            }
+        ).encode(),
+        json.dumps(
+            {
+                **_HOST_TASK_START,
+                "tools": [{"name": 1, "description": "d", "argumentsSchema": {}}],
+            }
+        ).encode(),
+        # tool.result
+        json.dumps({"type": "host.tool.result", "callId": "c"}).encode(),
+        json.dumps({"type": "host.tool.result", "callId": "c", "ok": "yes"}).encode(),
+        json.dumps({"type": "host.tool.result", "callId": 1, "ok": True}).encode(),
+        json.dumps(
+            {"type": "host.tool.result", "callId": "c", "ok": True, "result": []}
+        ).encode(),
+        json.dumps(
+            {"type": "host.tool.result", "callId": "c", "ok": True, "error": 5}
+        ).encode(),
+        json.dumps(
+            {"type": "host.tool.result", "callId": "c", "ok": True, "extra": 1}
+        ).encode(),
+        # task.cancel
+        json.dumps({"type": "host.task.cancel"}).encode(),
+        json.dumps({"type": "host.task.cancel", "reason": 1}).encode(),
+        json.dumps({"type": "host.task.cancel", "reason": "r", "extra": 1}).encode(),
+        # not UTF-8
+        b'{"type":"host.task.cancel","reason":"\xff\xfe"}',
+    ],
+)
+def test_parse_host_line_rejects_malformed_lines(line: bytes) -> None:
+    with pytest.raises(AgentProtocolError):
+        parse_host_line(line)
+
+
+def test_parse_host_line_rejects_line_over_max_bytes() -> None:
+    line = b'{"type":"host.task.cancel","reason":"' + b"x" * MAX_LINE_BYTES + b'"}'
+    assert len(line) > MAX_LINE_BYTES
+    with pytest.raises(AgentProtocolError, match="exceeds"):
+        parse_host_line(line)
+
+
+def test_parse_host_line_error_carries_code_and_reason() -> None:
+    with pytest.raises(AgentProtocolError, match="missing field") as excinfo:
+        parse_host_line(json.dumps({"type": "host.task.cancel"}).encode())
+    assert excinfo.value.code == "AGENT_PROTOCOL_ERROR"
+
+
+# --- agent message serialization ---------------------------------------------------
+
+
+def test_agent_hello_bytes_round_trip() -> None:
+    message = AgentHello(
+        protocol=PROTOCOL_VERSION,
+        agent_name="local-openai-compatible-agent",
+        agent_version="0.1.0",
+        capabilities={"tools": True, "maxContextWindow": 4096},
+    )
+    data = agent_message_bytes(message)
+    assert data.endswith(b"\n")
+    assert b'", "' not in data and b'": "' not in data  # compact separators
+    assert parse_agent_line(data) == message
+
+
+def test_agent_tool_call_bytes_round_trip() -> None:
+    message = AgentToolCall(
+        call_id="call_1",
+        name="search_source",
+        arguments={"query": "exec", "paths": ["src/中文"]},
+    )
+    assert parse_agent_line(agent_message_bytes(message)) == message
+
+
+def test_agent_progress_bytes_are_sorted_compact_and_utf8() -> None:
+    data = agent_message_bytes(AgentProgress(message="扫描中"))
+    assert data == '{"message":"扫描中","type":"agent.progress"}\n'.encode()
+
+
+def test_agent_task_completed_bytes_round_trip_with_usage() -> None:
+    message = AgentTaskCompleted(
+        task_id="task_1",
+        submission_id="submission_1",
+        sha256="a" * 64,
+        usage=AgentUsage(input_tokens=42000, output_tokens=3100),
+    )
+    assert parse_agent_line(agent_message_bytes(message)) == message
+
+
+def test_agent_task_completed_bytes_omit_usage_key_when_absent() -> None:
+    message = AgentTaskCompleted(
+        task_id="task_1", submission_id="submission_1", sha256="b" * 64, usage=None
+    )
+    payload = json.loads(agent_message_bytes(message))
+    assert payload == {
+        "type": "agent.task.completed",
+        "taskId": "task_1",
+        "submissionId": "submission_1",
+        "sha256": "b" * 64,
+    }
+    assert "usage" not in payload
+
+
+def test_agent_task_completed_bytes_with_null_usage_tokens() -> None:
+    message = AgentTaskCompleted(
+        task_id="task_1",
+        submission_id="submission_1",
+        sha256="c" * 64,
+        usage=AgentUsage(input_tokens=None, output_tokens=None),
+    )
+    payload = json.loads(agent_message_bytes(message))
+    assert payload["usage"] == {"inputTokens": None, "outputTokens": None}
+    assert parse_agent_line(agent_message_bytes(message)) == message
+
+
+def test_agent_message_bytes_rejects_host_message() -> None:
+    with pytest.raises(TypeError):
+        agent_message_bytes(HostTaskCancel(reason="wrong direction"))  # type: ignore[arg-type]

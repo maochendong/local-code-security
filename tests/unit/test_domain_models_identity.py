@@ -124,6 +124,25 @@ def test_redactor_treats_custom_replacement_as_literal_text() -> None:
     assert Redactor(replacement=r"hidden\\1").text("Bearer abcdefghijkl") == r"hidden\\1"
 
 
+def test_redactor_catches_standalone_vendor_token_shapes() -> None:
+    message = (
+        "aws=AKIAIOSFODNN7EXAMPLE "
+        "github=ghp_aBcDeFgHiJkLmNoPqRsT1234 "
+        "fine-grained=github_pat_11ABCDEFG0_abcdefghiJKLMNOP "
+        "slack=xoxb-1234567890-abcdefghij "
+        "openai=sk-abcdefghijklmnop"
+    )
+    redacted = Redactor().text(message)
+    for needle in ("AKIAIOSFODNN7EXAMPLE", "ghp_", "github_pat_", "xoxb-", "sk-abcdef"):
+        assert needle not in redacted
+    assert "aws=" in redacted and "github=" in redacted
+
+
+def test_redactor_leaves_short_or_ordinary_text_untouched() -> None:
+    text = "token-short key-abc skipper tokenize AKIA123 x-ray"
+    assert Redactor().text(text) == text
+
+
 def test_strong_identity_uses_only_host_canonical_fields() -> None:
     identity = strong_identity()
     assert identity.family_id == "sql-injection"

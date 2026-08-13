@@ -305,6 +305,9 @@ class MacOSSeatbeltSandbox:
                 [
                     *_MACOS_SYSTEM_READ,
                     snapshot,
+                    # The agent owns its scratch directory; reads must also be
+                    # allowed or the interpreter cannot even search it.
+                    work,
                     *(_canonical(path) for path in spec.extra_readonly),
                 ]
             )

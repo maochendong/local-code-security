@@ -1,7 +1,8 @@
 # Local Code Security M2 实现计划
 
 - 日期：2026-08-12
-- 状态：执行中（Task 1–7、9、11 已落地并通过全量门禁；Task 8、10、12 待做）
+- 状态：实现完成（Task 1–12 全部落地；全量门禁绿，覆盖率 87.57% ≥ 85%）。真实模型
+  Agentic Capability 资格仍为 qualification pending（需要真实 endpoint）
 - 设计基线：[`2026-08-06-local-code-security-design.md`](../specs/2026-08-06-local-code-security-design.md) §5、§14 M2、§13.2
 - 目标分支：`master`（单分支交付）
 

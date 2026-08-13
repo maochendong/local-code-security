@@ -18,6 +18,7 @@ from code_security.adapters.inventory import (
 )
 from code_security.adapters.model import CancellationToken, ModelBackendError, ModelCancelled
 from code_security.adapters.semgrep import SemgrepError, SemgrepRunResult
+from code_security.application.agent_tools import AgentPhaseContext
 from code_security.application.candidates import CandidateLedger, ValidationDisposition
 from code_security.application.contracts import ContractBundle, build_contract_bundle
 from code_security.application.model_phases import StructuredPhaseRunner
@@ -84,12 +85,16 @@ class StandardScanEngine:
         resources: ResourceRegistry | None = None,
         now: Callable[[], datetime] | None = None,
         phase_observer: Callable[[ScanPhase], None] | None = None,
+        agent_context: AgentPhaseContext | None = None,
+        staged_submission_count: Callable[[], int] | None = None,
     ) -> None:
         self.phases = phases
         self.semgrep = semgrep
         self.resources = resources or ResourceRegistry()
         self.now = now or (lambda: datetime.now(UTC))
         self.phase_observer = phase_observer or (lambda _phase: None)
+        self.agent_context = agent_context
+        self._staged_submission_count = staged_submission_count or (lambda: 0)
 
     async def run(
         self,
@@ -113,6 +118,8 @@ class StandardScanEngine:
         inventory: Inventory | None = None
         chunks: ChunkIndex | None = None
         ledger = CandidateLedger(request.scan_id)
+        if self.agent_context is not None:
+            self.agent_context.ledger = ledger
         snapshot_root: Path | None = None
         phase_error: BaseException | None = None
         threat_model: Mapping[str, Any] = {}
@@ -131,6 +138,9 @@ class StandardScanEngine:
 
             observe(ScanPhase.SEMANTIC_CHUNKS)
             chunks = build_chunk_index(snapshot_root, inventory)
+            if self.agent_context is not None:
+                self.agent_context.snapshot_root = snapshot_root
+                self.agent_context.chunk_index = chunks
 
             observe(ScanPhase.SEMGREP)
             if self.semgrep is None:
@@ -148,6 +158,8 @@ class StandardScanEngine:
             _raise_if_cancelled(cancellation)
             observe(ScanPhase.THREAT_MODEL)
             threat_model = await self.phases.threat_model(inventory, chunks, cancellation)
+            if self.agent_context is not None:
+                self.agent_context.threat_model = threat_model
 
             observe(ScanPhase.DISCOVERY)
             batches = pack_review_batches(chunks.chunks)
@@ -209,6 +221,7 @@ class StandardScanEngine:
                     surface_coverage=surface_coverage,
                     ledger=ledger,
                     reason=reason,
+                    unabandoned_staged=self._staged_submission_count(),
                 ).require_sealable()
 
             observe(ScanPhase.CONTRACTS)
@@ -339,12 +352,13 @@ def _partial_preconditions(
     surface_coverage: CoverageSnapshot,
     ledger: CandidateLedger,
     reason: str | None,
+    unabandoned_staged: int,
 ) -> PartialContractPreconditions:
     return PartialContractPreconditions(
         snapshot_sealed=True,
         inventory_sealed=True,
         in_flight_work=0,
-        unabandoned_staged_submissions=0,
+        unabandoned_staged_submissions=unabandoned_staged,
         pending_files=file_coverage.pending_count,
         accepted_candidates_without_final_validation=sum(
             candidate.validation is None for candidate in ledger.candidates

@@ -141,6 +141,7 @@ class StructuredTask:
     schema: Mapping[str, Any]
     system_prompt: str
     user_prompt: str
+    packet: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)

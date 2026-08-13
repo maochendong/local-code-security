@@ -349,6 +349,8 @@ class AgentHostDriver:
                 "CODE_SECURITY_AGENT_WORKING_CONTEXT": str(profile.working_context),
                 "CODE_SECURITY_AGENT_MAX_OUTPUT_TOKENS": str(profile.max_output_tokens),
                 "CODE_SECURITY_AGENT_CONTEXT_WINDOW": str(profile.context_window),
+                # The read-only repository snapshot the agent investigates.
+                "CODE_SECURITY_AGENT_SNAPSHOT_ROOT": str(spec.snapshot_root),
                 # Loopback model endpoints must connect directly even on hosts
                 # with a system-wide proxy configured.
                 "NO_PROXY": "127.0.0.1,localhost,::1",
@@ -704,7 +706,9 @@ class AgentHostDriver:
                 raise _CancelRequested(cancellation.reason or "cancelled")
             try:
                 line = read_task.result()
-            except asyncio.LimitOverrunError as exc:
+            except ValueError as exc:
+                # StreamReader.readline() surfaces LimitOverrunError as
+                # ValueError when no separator arrives within the limit.
                 raise AgentProtocolError("agent line exceeds the size limit") from exc
             return line if line else None
         finally:

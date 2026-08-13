@@ -41,6 +41,27 @@ class StructuredBackend(Protocol):
     ) -> ModelResult: ...
 
 
+class PhaseRoutingBackend:
+    """Routes each structured task to the backend configured for its phase."""
+
+    def __init__(self, backends: Mapping[str, StructuredBackend]) -> None:
+        self._backends = dict(backends)
+
+    async def execute(
+        self,
+        task: StructuredTask,
+        cancellation: CancellationToken | None = None,
+        observer: ModelCallObserver | None = None,
+    ) -> ModelResult:
+        try:
+            backend = self._backends[task.phase]
+        except KeyError:
+            raise PhaseRunnerError(
+                f"no backend configured for phase {task.phase!r}"
+            ) from None
+        return await backend.execute(task, cancellation, observer)
+
+
 class StructuredPhaseRunner:
     """Creates independent, versioned structured calls for Standard Scan phases."""
 
@@ -52,6 +73,8 @@ class StructuredPhaseRunner:
         schemas: SchemaRegistry | None = None,
         resources: ResourceRegistry | None = None,
         observer: ModelCallObserver | None = None,
+        origin_labels: Mapping[str, str] | None = None,
+        phase_profile_digests: Mapping[str, str] | None = None,
     ) -> None:
         self.backend = backend
         self.profile = profile
@@ -60,6 +83,8 @@ class StructuredPhaseRunner:
         self.observer = observer
         profile_material = canonical_bytes(profile.public_dict())
         self.profile_digest = hashlib.sha256(profile_material).hexdigest()
+        self._origin_labels = dict(origin_labels or {})
+        self._phase_profile_digests = dict(phase_profile_digests or {})
 
     async def threat_model(
         self,
@@ -196,7 +221,9 @@ class StructuredPhaseRunner:
 
     def origin_source_id(self, phase: str) -> str:
         prompt = self.resources.prompt(phase).sha256
-        return f"structured:{self.profile_digest}:{prompt}:{phase}-v1"
+        label = self._origin_labels.get(phase, "structured")
+        digest = self._phase_profile_digests.get(phase, self.profile_digest)
+        return f"{label}:{digest}:{prompt}:{phase}-v1"
 
     async def _call(
         self,
@@ -213,6 +240,7 @@ class StructuredPhaseRunner:
             schema=self.schemas.schema(schema_name),
             system_prompt=self.resources.prompt("system").text,
             user_prompt=user_prompt,
+            packet=packet,
         )
         return await self.backend.execute(task, cancellation, self.observer)
 

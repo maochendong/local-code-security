@@ -22,6 +22,7 @@ influences host-side permission decisions.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,21 @@ MAX_MATCH_LINE_CHARS = 200
 MAX_CANDIDATE_ITEMS = 500
 
 _LOCATION_PRIORITY = {"sink": 0, "root_control": 1, "source": 2, "entrypoint": 3, "evidence": 4}
+
+
+@dataclass
+class AgentPhaseContext:
+    """Late-bound scan state shared between the engine and agent backends.
+
+    The engine populates the fields as the serial phases complete; agent
+    backends read them when a phase task starts, because the snapshot, chunk
+    index, ledger, and threat model only exist once earlier phases have run.
+    """
+
+    snapshot_root: Path | None = None
+    chunk_index: ChunkIndex | None = None
+    ledger: CandidateLedger | None = None
+    threat_model: Mapping[str, Any] | None = None
 
 
 class AgentToolset:
