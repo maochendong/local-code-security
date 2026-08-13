@@ -336,7 +336,7 @@ def test_migration_is_idempotent_and_creates_all_m1_active_tables(
     repository: SQLiteScanRepository,
 ) -> None:
     repository.initialize(now=2.0)
-    assert repository.schema_version() == 1
+    assert repository.schema_version() == 2
     expected = {
         "schema_migrations",
         "security_targets",
@@ -357,6 +357,8 @@ def test_migration_is_idempotent_and_creates_all_m1_active_tables(
         "coverage_surfaces",
         "scan_artifacts",
         "model_calls",
+        "agent_tasks",
+        "agent_submissions",
     }
     connection = sqlite3.connect(repository.database_path)
     try:

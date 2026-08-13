@@ -215,10 +215,115 @@ class SecurityConfig:
 
 
 @dataclass(frozen=True)
+class AgentConfig:
+    command: tuple[str, ...]
+    protocol: str
+    model_profile: str
+    startup_timeout_seconds: float = 10
+    task_timeout_seconds: float = 1800
+    cancel_grace_seconds: float = 5
+    completion_exit_grace_seconds: float = 2
+    session_mode: str = "per_task"
+    allow_unsandboxed_agent: bool = False
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> AgentConfig:
+        command_value = value.get("command", ())
+        if not isinstance(command_value, (list, tuple)):
+            raise ConfigError("agent command must be an array of executable arguments")
+        config = cls(
+            command=tuple(str(part) for part in command_value),
+            protocol=str(value.get("protocol", "")),
+            model_profile=str(value.get("model_profile", "")),
+            startup_timeout_seconds=float(value.get("startup_timeout_seconds", 10)),
+            task_timeout_seconds=float(value.get("task_timeout_seconds", 1800)),
+            cancel_grace_seconds=float(value.get("cancel_grace_seconds", 5)),
+            completion_exit_grace_seconds=float(
+                value.get("completion_exit_grace_seconds", 2)
+            ),
+            session_mode=str(value.get("session_mode", "per_task")),
+            allow_unsandboxed_agent=bool(value.get("allow_unsandboxed_agent", False)),
+        )
+        config.validate()
+        return config
+
+    def validate(self) -> None:
+        if not self.command or any(
+            not isinstance(part, str) or not part for part in self.command
+        ):
+            raise ConfigError(
+                "agent command must be a non-empty array of non-empty strings"
+            )
+        if self.protocol != "code-security-agent-jsonl/v1":
+            raise ConfigError(
+                "agent protocol must be exactly code-security-agent-jsonl/v1"
+            )
+        if not self.model_profile:
+            raise ConfigError("agent model_profile is required")
+        if self.session_mode != "per_task":
+            raise ConfigError("agent session_mode must be per_task")
+        timeouts = (
+            self.startup_timeout_seconds,
+            self.task_timeout_seconds,
+            self.cancel_grace_seconds,
+            self.completion_exit_grace_seconds,
+        )
+        if any(timeout <= 0 for timeout in timeouts):
+            raise ConfigError("agent timeouts and grace periods must be positive")
+
+
+_EXECUTION_PHASES = ("threat_model", "discovery", "validation", "attack_path")
+
+
+@dataclass(frozen=True)
+class ExecutionConfig:
+    threat_model: str | None = None
+    discovery: str | None = None
+    validation: str | None = None
+    attack_path: str | None = None
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> ExecutionConfig:
+        config = cls(
+            threat_model=(
+                str(value["threat_model"]) if value.get("threat_model") else None
+            ),
+            discovery=(str(value["discovery"]) if value.get("discovery") else None),
+            validation=(str(value["validation"]) if value.get("validation") else None),
+            attack_path=(
+                str(value["attack_path"]) if value.get("attack_path") else None
+            ),
+        )
+        config.validate()
+        return config
+
+    def validate(self) -> None:
+        for phase in _EXECUTION_PHASES:
+            backend = self.backend_for(phase)
+            if backend is not None:
+                _parse_execution_backend(backend, f"execution.{phase}")
+
+    def backend_for(self, phase: str) -> str | None:
+        """Return the configured backend for a phase; None means the selected model."""
+        backends = {
+            "threat_model": self.threat_model,
+            "discovery": self.discovery,
+            "validation": self.validation,
+            "attack_path": self.attack_path,
+        }
+        try:
+            return backends[phase]
+        except KeyError as exc:
+            raise ConfigError(f"unknown execution phase: {phase}") from exc
+
+
+@dataclass(frozen=True)
 class AppConfig:
     state_dir: Path
     selected_model: str
     models: Mapping[str, ModelProfile]
+    agents: Mapping[str, AgentConfig] = field(default_factory=dict)
+    execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     limits: ResourceLimits = field(default_factory=ResourceLimits)
     semgrep: SemgrepConfig = field(default_factory=SemgrepConfig)
@@ -237,6 +342,19 @@ class AppConfig:
         return {
             "selectedModel": self.selected_model,
             "model": self.model.public_dict(),
+            "agents": {
+                name: {
+                    "protocol": agent.protocol,
+                    "model_profile": agent.model_profile,
+                    "session_mode": agent.session_mode,
+                    "allow_unsandboxed_agent": agent.allow_unsandboxed_agent,
+                    "command": list(agent.command),
+                }
+                for name, agent in self.agents.items()
+            },
+            "execution": {
+                phase: self.execution.backend_for(phase) for phase in _EXECUTION_PHASES
+            },
             "scheduler": asdict(self.scheduler),
             "limits": asdict(self.limits),
             "semgrep": {
@@ -292,6 +410,12 @@ def load_config(path: Path | None) -> AppConfig:
     selected_model = str(raw.get("selected_model", next(iter(models))))
     state_dir = Path(str(raw.get("state_dir", default_state_dir()))).expanduser().resolve()
 
+    agents = {
+        str(name): AgentConfig.from_mapping(value)
+        for name, value in _mapping(raw.get("agents")).items()
+        if isinstance(value, Mapping)
+    }
+
     scheduler_raw = _mapping(raw.get("scheduler"))
     limits_raw = _mapping(_mapping(raw.get("limits")).get("standard", raw.get("limits")))
     semgrep_raw = _mapping(raw.get("semgrep"))
@@ -301,6 +425,8 @@ def load_config(path: Path | None) -> AppConfig:
         state_dir=state_dir,
         selected_model=selected_model,
         models=models,
+        agents=agents,
+        execution=ExecutionConfig.from_mapping(_mapping(raw.get("execution"))),
         scheduler=SchedulerConfig(
             max_active_scans=int(scheduler_raw.get("max_active_scans", 1)),
             max_model_requests=int(scheduler_raw.get("max_model_requests", 1)),
@@ -344,6 +470,13 @@ def load_config(path: Path | None) -> AppConfig:
     return config
 
 
+def _parse_execution_backend(value: str, label: str) -> tuple[str, str]:
+    kind, _, name = value.partition(":")
+    if kind not in {"model", "agent"} or not name:
+        raise ConfigError(f"{label} must be model:<name> or agent:<name>")
+    return kind, name
+
+
 def _validate_app_config(config: AppConfig) -> None:
     _ = config.model
     if config.scheduler.max_active_scans < 1 or config.scheduler.per_target_limit < 1:
@@ -366,6 +499,24 @@ def _validate_app_config(config: AppConfig) -> None:
         raise ConfigError("Semgrep limits must be positive")
     if config.security.max_file_bytes <= 0 or config.security.max_response_bytes <= 0:
         raise ConfigError("security size limits must be positive")
+    for agent_name, agent in config.agents.items():
+        agent.validate()
+        if agent.model_profile not in config.models:
+            raise ConfigError(
+                f"agents.{agent_name}.model_profile does not exist: "
+                f"{agent.model_profile}"
+            )
+    for phase in _EXECUTION_PHASES:
+        backend = config.execution.backend_for(phase)
+        if backend is None:
+            continue
+        kind, name = _parse_execution_backend(backend, f"execution.{phase}")
+        if kind == "model" and name not in config.models:
+            raise ConfigError(
+                f"execution.{phase} references unknown model profile: {name}"
+            )
+        if kind == "agent" and name not in config.agents:
+            raise ConfigError(f"execution.{phase} references unknown agent: {name}")
     if config.model.tokenizer.kind == "endpoint":
         host = (urlparse(config.model.tokenizer.url or "").hostname or "").lower()
         allowed = {item.lower() for item in config.security.allowed_tokenizer_hosts}

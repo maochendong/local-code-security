@@ -24,6 +24,8 @@ PROMPT_NAMES = (
     "attack_path",
 )
 
+POLICY_NAMES = ("agent_system",)
+
 
 @dataclass(frozen=True, slots=True)
 class BundledResource:
@@ -51,6 +53,20 @@ class ResourceRegistry:
             digest.update(name.encode("utf-8"))
             digest.update(b"\0")
             digest.update(bytes.fromhex(prompt.sha256))
+        return digest.hexdigest()
+
+    def policy(self, name: str) -> BundledResource:
+        if name not in POLICY_NAMES:
+            raise ResourceError(f"unknown policy: {name}")
+        return self._read("policies", f"{name}.md", name=f"policy:{name}")
+
+    def policy_bundle_digest(self) -> str:
+        digest = hashlib.sha256()
+        for name in POLICY_NAMES:
+            policy = self.policy(name)
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(bytes.fromhex(policy.sha256))
         return digest.hexdigest()
 
     def taxonomy(self) -> Mapping[str, Any]:

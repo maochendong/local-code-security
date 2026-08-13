@@ -19,6 +19,7 @@ dependencies = [
 
 [project.scripts]
 code-security = "code_security.cli:main"
+code-security-agent-jsonl = "code_security.agent_jsonl.cli:main"
 
 [dependency-groups]
 dev = [

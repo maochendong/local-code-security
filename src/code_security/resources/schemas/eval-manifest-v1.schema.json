@@ -8,7 +8,7 @@
     "schemaVersion": {"const": "eval-manifest-v1"},
     "benchmarkProtocolId": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "track": {"enum": ["scanner-e2e", "model-capability-core"]},
-    "backend": {"const": "structured-model"},
+    "backend": {"enum": ["structured-model", "local-agent-jsonl"]},
     "modelProfile": {"type": "object"},
     "trialIds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
     "digests": {"type": "object"}

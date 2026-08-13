@@ -34,8 +34,13 @@ REQUIRED_PROTOCOL_INPUTS: Final = frozenset(
         "decoding",
     }
 )
-TRACKS: Final = frozenset({"scanner-e2e", "model-capability-core"})
-MODES: Final = frozenset({"scanner", "core"})
+TRACKS: Final = frozenset(
+    {"scanner-e2e", "model-capability-core", "model-capability-agentic"}
+)
+MODES: Final = frozenset({"scanner", "core", "agentic"})
+# Protocol inputs that must carry a concrete (non-null) value in agentic mode:
+# the agentic track scores a model driving the reference agent and toolset.
+AGENTIC_REQUIRED_PROTOCOL_INPUTS: Final = frozenset({"agent", "toolset", "adapter"})
 PHASES: Final = frozenset({"full", "discovery", "validation", "attack_path"})
 
 
@@ -103,6 +108,19 @@ class EvalProfile:
             raise EvalProtocolError(
                 f"eval profile.protocolInputs has unknown fields: {sorted(unknown)}"
             )
+        if mode == "agentic":
+            null_inputs = tuple(
+                sorted(
+                    key
+                    for key in AGENTIC_REQUIRED_PROTOCOL_INPUTS
+                    if protocol_inputs.get(key) is None
+                )
+            )
+            if null_inputs:
+                raise EvalProtocolError(
+                    "eval profile.protocolInputs must provide concrete agentic "
+                    f"values for: {list(null_inputs)}"
+                )
         protocol_value = {
             "schemaVersion": PROTOCOL_SCHEMA_VERSION,
             "track": track,

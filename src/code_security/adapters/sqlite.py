@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final
@@ -24,7 +25,7 @@ from code_security.domain.states import (
     require_phase_transition,
 )
 
-MIGRATION_VERSION: Final = 1
+MIGRATION_VERSION: Final = 2
 REQUIRED_ARTIFACT_KINDS: Final = frozenset({"manifest", "findings", "coverage", "report", "sarif"})
 
 
@@ -252,6 +253,103 @@ class ModelCallEntry:
     schema_attempts: int = 1
     response_digest: str | None = None
     error_code: str | None = None
+
+
+class AgentTaskStatus(StrEnum):
+    STARTING = "starting"
+    RUNNING = "running"
+    SUBMISSION_STAGED = "submission_staged"
+    COMPLETION_RECEIVED = "completion_received"
+    PROMOTED = "promoted"
+    ABANDONED = "abandoned"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class AgentSubmissionStatus(StrEnum):
+    STAGED = "staged"
+    COMPLETION_RECEIVED = "completion_received"
+    PROMOTED = "promoted"
+    ABANDONED = "abandoned"
+
+
+_AGENT_TASK_PHASES: Final = frozenset(
+    {
+        ScanPhase.THREAT_MODEL,
+        ScanPhase.DISCOVERY,
+        ScanPhase.VALIDATION,
+        ScanPhase.ATTACK_PATH,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentTaskEntry:
+    task_id: str
+    phase: ScanPhase
+    backend: str
+    protocol: str
+    agent_name: str
+    agent_version: str
+    request_digest: str
+    schema_name: str
+    schema_digest: str
+    prompt_digest: str
+    parent_task_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentTaskRecord:
+    task_id: str
+    scan_id: str
+    phase: ScanPhase
+    backend: str
+    protocol: str
+    agent_name: str
+    agent_version: str
+    request_digest: str
+    schema_name: str
+    schema_digest: str
+    prompt_digest: str
+    lease_id: str
+    lease_generation: int
+    parent_task_id: str | None
+    status: AgentTaskStatus
+    created_at: str
+    started_at: str | None
+    completed_at: str | None
+    exited_at: str | None
+    exit_code: int | None
+    input_tokens: int | None
+    output_tokens: int | None
+    usage_available: bool
+    error_code: str | None
+    error_message: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentSubmissionEntry:
+    submission_id: str
+    canonicalization_version: str
+    payload_digest: str
+    artifact_digest: str
+    host_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class AgentSubmissionRecord:
+    submission_id: str
+    task_id: str
+    scan_id: str
+    canonicalization_version: str
+    payload_digest: str
+    artifact_digest: str
+    host_path: str
+    status: AgentSubmissionStatus
+    staged_at: str
+    completion_received_at: str | None
+    promoted_at: str | None
+    abandoned_at: str | None
 
 
 _MIGRATION_1_BASE: tuple[str, ...] = (
@@ -732,6 +830,69 @@ _MIGRATION_1: tuple[str, ...] = (
     ),
 )
 
+# The agent task and submission ledgers intentionally stay out of
+# _TERMINAL_IMMUTABLE_LEDGER_TABLES: staged submissions must remain
+# abandonable after the owning scan reaches a terminal state.
+_MIGRATION_2: tuple[str, ...] = (
+    """
+    CREATE TABLE agent_tasks (
+        task_id TEXT PRIMARY KEY,
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        phase TEXT NOT NULL,
+        backend TEXT NOT NULL,
+        protocol TEXT NOT NULL,
+        agent_name TEXT NOT NULL,
+        agent_version TEXT NOT NULL,
+        request_digest TEXT NOT NULL,
+        schema_name TEXT NOT NULL,
+        schema_digest TEXT NOT NULL,
+        prompt_digest TEXT NOT NULL,
+        lease_id TEXT NOT NULL,
+        lease_generation INTEGER NOT NULL,
+        parent_task_id TEXT REFERENCES agent_tasks(task_id),
+        status TEXT NOT NULL CHECK (status IN
+          ('starting','running','submission_staged','completion_received',
+           'promoted','abandoned','failed','cancelled')),
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        completed_at TEXT,
+        exited_at TEXT,
+        exit_code INTEGER,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        usage_available INTEGER NOT NULL DEFAULT 0 CHECK(usage_available IN (0,1)),
+        error_code TEXT,
+        error_message TEXT,
+        CHECK((usage_available=0 AND input_tokens IS NULL AND output_tokens IS NULL)
+              OR usage_available=1)
+    )
+    """,
+    "CREATE INDEX agent_tasks_scan_idx ON agent_tasks(scan_id, status)",
+    """
+    CREATE TABLE agent_submissions (
+        submission_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL UNIQUE REFERENCES agent_tasks(task_id) ON DELETE CASCADE,
+        scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+        canonicalization_version TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        artifact_digest TEXT NOT NULL,
+        host_path TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN
+          ('staged','completion_received','promoted','abandoned')),
+        staged_at TEXT NOT NULL,
+        completion_received_at TEXT,
+        promoted_at TEXT,
+        abandoned_at TEXT
+    )
+    """,
+    "CREATE INDEX agent_submissions_scan_idx ON agent_submissions(scan_id, status)",
+)
+
+_MIGRATIONS: Final = (
+    ("m1-active-ledger", _MIGRATION_1),
+    ("m2-agent-ledger", _MIGRATION_2),
+)
+
 
 class SQLiteScanRepository:
     """SQLite-backed scan ledger with lease-generation fencing."""
@@ -758,23 +919,24 @@ class SQLiteScanRepository:
                 """
             )
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT checksum FROM schema_migrations WHERE version=?",
-                (MIGRATION_VERSION,),
-            ).fetchone()
-            checksum = sha256_text("\n".join(_MIGRATION_1))
-            if row is None:
-                for statement in _MIGRATION_1:
-                    connection.execute(statement)
-                connection.execute(
-                    """
-                    INSERT INTO schema_migrations(version,name,checksum,applied_at)
-                    VALUES(?,?,?,?)
-                    """,
-                    (MIGRATION_VERSION, "m1-active-ledger", checksum, now),
-                )
-            elif row["checksum"] != checksum:
-                raise RepositoryError("migration checksum mismatch")
+            for version, (name, statements) in enumerate(_MIGRATIONS, start=1):
+                row = connection.execute(
+                    "SELECT checksum FROM schema_migrations WHERE version=?",
+                    (version,),
+                ).fetchone()
+                checksum = sha256_text("\n".join(statements))
+                if row is None:
+                    for statement in statements:
+                        connection.execute(statement)
+                    connection.execute(
+                        """
+                        INSERT INTO schema_migrations(version,name,checksum,applied_at)
+                        VALUES(?,?,?,?)
+                        """,
+                        (version, name, checksum, now),
+                    )
+                elif row["checksum"] != checksum:
+                    raise RepositoryError("migration checksum mismatch")
             connection.commit()
         except Exception:
             if connection.in_transaction:
@@ -1876,6 +2038,655 @@ class SQLiteScanRepository:
             "wall_clock_seconds": float(row["wall_clock_seconds"]),
         }
 
+    def begin_agent_task(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        task: AgentTaskEntry,
+        now: float,
+    ) -> bool:
+        """Insert a starting agent task under the holder fence for its phase.
+
+        An exact replay of an already-recorded task is accepted; the same task
+        ID carrying a different payload is a ledger conflict.
+        """
+
+        task = _agent_task_entry(task)
+        with self._transaction() as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(task.phase,),
+            )
+            if phase is None:
+                return False
+            if task.parent_task_id is not None:
+                parent = connection.execute(
+                    "SELECT scan_id FROM agent_tasks WHERE task_id=?",
+                    (task.parent_task_id,),
+                ).fetchone()
+                if parent is None or parent["scan_id"] != scan_id:
+                    raise RepositoryError("agent task parent is unknown to this scan")
+            existing = connection.execute(
+                "SELECT * FROM agent_tasks WHERE task_id=?",
+                (task.task_id,),
+            ).fetchone()
+            if existing is not None:
+                record = _agent_task_from_row(existing)
+                if (
+                    record.scan_id != scan_id
+                    or _agent_task_identity(record) != task
+                    or record.lease_id != lease_id
+                    or record.lease_generation != generation
+                ):
+                    raise RepositoryError("agent task ID already has a conflicting payload")
+                return True
+            connection.execute(
+                """
+                INSERT INTO agent_tasks(
+                  task_id,scan_id,phase,backend,protocol,agent_name,agent_version,
+                  request_digest,schema_name,schema_digest,prompt_digest,lease_id,
+                  lease_generation,parent_task_id,status,created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    task.task_id,
+                    scan_id,
+                    task.phase.value,
+                    task.backend,
+                    task.protocol,
+                    task.agent_name,
+                    task.agent_version,
+                    task.request_digest,
+                    task.schema_name,
+                    task.schema_digest,
+                    task.prompt_digest,
+                    lease_id,
+                    generation,
+                    task.parent_task_id,
+                    AgentTaskStatus.STARTING.value,
+                    _iso_timestamp(now),
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE scan_progress SET agent_tasks=agent_tasks+1,updated_at=?
+                WHERE scan_id=?
+                """,
+                (now, scan_id),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="agent.task_started",
+                phase=phase,
+                payload={
+                    "taskId": task.task_id,
+                    "backend": task.backend,
+                    "protocol": task.protocol,
+                    "parentTaskId": task.parent_task_id,
+                },
+                now=now,
+            )
+            return True
+
+    def mark_agent_task_running(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        task_id: str,
+        now: float,
+    ) -> bool:
+        """Advance a starting task to running under the holder fence."""
+
+        _require_identifier("task_id", task_id)
+        with self._transaction() as connection:
+            task = self._agent_task_locked(connection, scan_id=scan_id, task_id=task_id)
+            if task is None:
+                raise RepositoryError("unknown agent task for this scan")
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase(task["phase"]),),
+            )
+            if phase is None:
+                return False
+            status = AgentTaskStatus(task["status"])
+            if status is AgentTaskStatus.RUNNING:
+                return True
+            if status is not AgentTaskStatus.STARTING:
+                raise RepositoryError("agent task cannot restart from its current status")
+            connection.execute(
+                "UPDATE agent_tasks SET status=?,started_at=? WHERE task_id=? AND status=?",
+                (
+                    AgentTaskStatus.RUNNING.value,
+                    _iso_timestamp(now),
+                    task_id,
+                    AgentTaskStatus.STARTING.value,
+                ),
+            )
+            return True
+
+    def stage_agent_submission(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        task_id: str,
+        submission: AgentSubmissionEntry,
+        now: float,
+    ) -> AgentSubmissionRecord | None:
+        """Atomically stage an accepted submission in one durable transaction.
+
+        A retry carrying the same canonical payload digest replays the
+        originally accepted submission; a different payload for the same task
+        is a conflict because the first accepted payload wins.
+        """
+
+        submission = _agent_submission_entry(submission)
+        _require_identifier("task_id", task_id)
+        with self._transaction(durable=True) as connection:
+            task = self._agent_task_locked(connection, scan_id=scan_id, task_id=task_id)
+            if task is None:
+                raise RepositoryError("unknown agent task for this scan")
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase(task["phase"]),),
+            )
+            if phase is None:
+                return None
+            existing = connection.execute(
+                "SELECT * FROM agent_submissions WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if existing is not None:
+                record = _agent_submission_from_row(existing)
+                if record.payload_digest != submission.payload_digest:
+                    raise RepositoryError(
+                        "agent task already accepted a different submission payload"
+                    )
+                return record
+            conflicting_id = connection.execute(
+                "SELECT 1 FROM agent_submissions WHERE submission_id=?",
+                (submission.submission_id,),
+            ).fetchone()
+            if conflicting_id is not None:
+                raise RepositoryError("submission ID already belongs to another task")
+            if AgentTaskStatus(task["status"]) is not AgentTaskStatus.RUNNING:
+                raise RepositoryError("agent task is not running")
+            connection.execute(
+                """
+                INSERT INTO agent_submissions(
+                  submission_id,task_id,scan_id,canonicalization_version,
+                  payload_digest,artifact_digest,host_path,status,staged_at
+                ) VALUES(?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    submission.submission_id,
+                    task_id,
+                    scan_id,
+                    submission.canonicalization_version,
+                    submission.payload_digest,
+                    submission.artifact_digest,
+                    submission.host_path,
+                    AgentSubmissionStatus.STAGED.value,
+                    _iso_timestamp(now),
+                ),
+            )
+            connection.execute(
+                "UPDATE agent_tasks SET status=? WHERE task_id=? AND status=?",
+                (
+                    AgentTaskStatus.SUBMISSION_STAGED.value,
+                    task_id,
+                    AgentTaskStatus.RUNNING.value,
+                ),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="agent.submission_staged",
+                phase=phase,
+                payload={
+                    "taskId": task_id,
+                    "submissionId": submission.submission_id,
+                    "payloadDigest": submission.payload_digest,
+                },
+                now=now,
+            )
+            stored = connection.execute(
+                "SELECT * FROM agent_submissions WHERE submission_id=?",
+                (submission.submission_id,),
+            ).fetchone()
+            assert stored is not None
+            return _agent_submission_from_row(stored)
+
+    def record_agent_completion(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        task_id: str,
+        submission_id: str,
+        payload_digest: str,
+        input_tokens: int | None,
+        output_tokens: int | None,
+        now: float,
+    ) -> bool:
+        """Confirm a staged submission from the agent's completion event.
+
+        The completion must reference the staged submission ID and payload
+        digest; a mismatch is a protocol error, not a stale fence.
+        """
+
+        _require_identifier("task_id", task_id)
+        _require_identifier("submission_id", submission_id)
+        payload_digest = require_sha256(payload_digest)
+        usage_available = input_tokens is not None or output_tokens is not None
+        if usage_available:
+            if input_tokens is None or output_tokens is None:
+                raise ValueError("usage requires both input and output token counts")
+            _require_nonnegative_integer("input_tokens", input_tokens)
+            _require_nonnegative_integer("output_tokens", output_tokens)
+        with self._transaction() as connection:
+            task = self._agent_task_locked(connection, scan_id=scan_id, task_id=task_id)
+            if task is None:
+                raise RepositoryError("unknown agent task for this scan")
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase(task["phase"]),),
+            )
+            if phase is None:
+                return False
+            submission = connection.execute(
+                "SELECT * FROM agent_submissions WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if submission is None or submission["submission_id"] != submission_id:
+                raise RepositoryError("agent completion references an unknown submission")
+            if submission["payload_digest"] != payload_digest:
+                raise RepositoryError("agent completion digest does not match the staged payload")
+            submission_status = AgentSubmissionStatus(submission["status"])
+            if submission_status is AgentSubmissionStatus.COMPLETION_RECEIVED:
+                if task["input_tokens"] != input_tokens or task["output_tokens"] != output_tokens:
+                    raise RepositoryError("conflicting agent completion usage")
+                return True
+            if submission_status is not AgentSubmissionStatus.STAGED:
+                raise RepositoryError("agent submission cannot accept a completion")
+            if AgentTaskStatus(task["status"]) is not AgentTaskStatus.SUBMISSION_STAGED:
+                raise RepositoryError("agent task is not awaiting a completion")
+            timestamp = _iso_timestamp(now)
+            connection.execute(
+                """
+                UPDATE agent_submissions SET status=?,completion_received_at=?
+                WHERE submission_id=? AND status=?
+                """,
+                (
+                    AgentSubmissionStatus.COMPLETION_RECEIVED.value,
+                    timestamp,
+                    submission_id,
+                    AgentSubmissionStatus.STAGED.value,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE agent_tasks SET status=?,completed_at=?,input_tokens=?,
+                  output_tokens=?,usage_available=?
+                WHERE task_id=? AND status=?
+                """,
+                (
+                    AgentTaskStatus.COMPLETION_RECEIVED.value,
+                    timestamp,
+                    input_tokens,
+                    output_tokens,
+                    int(usage_available),
+                    task_id,
+                    AgentTaskStatus.SUBMISSION_STAGED.value,
+                ),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="agent.completion_received",
+                phase=phase,
+                payload={
+                    "taskId": task_id,
+                    "submissionId": submission_id,
+                    "usageAvailable": usage_available,
+                },
+                now=now,
+            )
+            return True
+
+    def promote_agent_submission(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        task_id: str,
+        submission_id: str,
+        payload_digest: str,
+        now: float,
+    ) -> bool:
+        """Promote a verified staged submission in one durable fenced transaction.
+
+        A late or stale promotion affects zero rows: the submission is then
+        marked abandoned so it can never enter the phase ledger.
+        """
+
+        _require_identifier("task_id", task_id)
+        _require_identifier("submission_id", submission_id)
+        payload_digest = require_sha256(payload_digest)
+        with self._transaction(durable=True) as connection:
+            task = self._agent_task_locked(connection, scan_id=scan_id, task_id=task_id)
+            submission = connection.execute(
+                "SELECT * FROM agent_submissions WHERE submission_id=?",
+                (submission_id,),
+            ).fetchone()
+            if (
+                submission is not None
+                and submission["scan_id"] == scan_id
+                and submission["task_id"] == task_id
+                and submission["payload_digest"] == payload_digest
+                and submission["status"] == AgentSubmissionStatus.PROMOTED.value
+            ):
+                return True
+            timestamp = _iso_timestamp(now)
+            changed = connection.execute(
+                """
+                UPDATE agent_submissions SET status=?,promoted_at=?
+                WHERE submission_id=? AND task_id=? AND scan_id=?
+                  AND status IN ('staged','completion_received')
+                  AND payload_digest=?
+                  AND EXISTS(
+                    SELECT 1 FROM scans
+                    WHERE scan_id=? AND status='running' AND lease_id=?
+                      AND lease_generation=? AND lease_expires_at>?
+                  )
+                  AND NOT EXISTS(
+                    SELECT 1 FROM scan_control_requests
+                    WHERE scan_id=? AND kind='cancel'
+                  )
+                """,
+                (
+                    AgentSubmissionStatus.PROMOTED.value,
+                    timestamp,
+                    submission_id,
+                    task_id,
+                    scan_id,
+                    payload_digest,
+                    scan_id,
+                    lease_id,
+                    generation,
+                    now,
+                    scan_id,
+                ),
+            ).rowcount
+            if changed == 1:
+                connection.execute(
+                    "UPDATE agent_tasks SET status=? WHERE task_id=?",
+                    (AgentTaskStatus.PROMOTED.value, task_id),
+                )
+                assert task is not None
+                self._append_event(
+                    connection,
+                    scan_id=scan_id,
+                    event_type="agent.submission_promoted",
+                    phase=ScanPhase(task["phase"]),
+                    payload={"taskId": task_id, "submissionId": submission_id},
+                    now=now,
+                )
+                return True
+            abandoned = connection.execute(
+                """
+                UPDATE agent_submissions SET status=?,abandoned_at=?
+                WHERE submission_id=? AND task_id=? AND scan_id=?
+                  AND status IN ('staged','completion_received')
+                """,
+                (
+                    AgentSubmissionStatus.ABANDONED.value,
+                    timestamp,
+                    submission_id,
+                    task_id,
+                    scan_id,
+                ),
+            ).rowcount
+            if abandoned == 1 and task is not None:
+                connection.execute(
+                    """
+                    UPDATE agent_tasks SET status=?
+                    WHERE task_id=? AND status IN ('submission_staged','completion_received')
+                    """,
+                    (AgentTaskStatus.ABANDONED.value, task_id),
+                )
+                self._append_event(
+                    connection,
+                    scan_id=scan_id,
+                    event_type="agent.submission_abandoned",
+                    phase=ScanPhase(task["phase"]),
+                    payload={"taskId": task_id, "submissionId": submission_id},
+                    now=now,
+                )
+            return False
+
+    def abandon_agent_submissions(
+        self,
+        *,
+        scan_id: str,
+        task_id: str | None = None,
+        now: float,
+    ) -> int:
+        """Mark every still-pending submission as abandoned and return the count.
+
+        The cleanup is deliberately unfenced: it must also run after the scan
+        reached a terminal state, where no lease fence is valid anymore.
+        """
+
+        _require_identifier("scan_id", scan_id)
+        if task_id is not None:
+            _require_identifier("task_id", task_id)
+        with self._transaction() as connection:
+            scan = connection.execute(
+                "SELECT phase FROM scans WHERE scan_id=?", (scan_id,)
+            ).fetchone()
+            if scan is None:
+                raise KeyError(scan_id)
+            if task_id is None:
+                pending = connection.execute(
+                    """
+                    SELECT submission_id,task_id FROM agent_submissions
+                    WHERE scan_id=? AND status IN ('staged','completion_received')
+                    ORDER BY submission_id
+                    """,
+                    (scan_id,),
+                ).fetchall()
+            else:
+                pending = connection.execute(
+                    """
+                    SELECT submission_id,task_id FROM agent_submissions
+                    WHERE scan_id=? AND task_id=? AND status IN ('staged','completion_received')
+                    ORDER BY submission_id
+                    """,
+                    (scan_id, task_id),
+                ).fetchall()
+            timestamp = _iso_timestamp(now)
+            for row in pending:
+                connection.execute(
+                    """
+                    UPDATE agent_submissions SET status=?,abandoned_at=?
+                    WHERE submission_id=? AND status IN ('staged','completion_received')
+                    """,
+                    (AgentSubmissionStatus.ABANDONED.value, timestamp, row["submission_id"]),
+                )
+                connection.execute(
+                    """
+                    UPDATE agent_tasks SET status=?
+                    WHERE task_id=? AND status IN ('submission_staged','completion_received')
+                    """,
+                    (AgentTaskStatus.ABANDONED.value, row["task_id"]),
+                )
+                self._append_event(
+                    connection,
+                    scan_id=scan_id,
+                    event_type="agent.submission_abandoned",
+                    phase=ScanPhase(scan["phase"]),
+                    payload={"taskId": row["task_id"], "submissionId": row["submission_id"]},
+                    now=now,
+                )
+            return len(pending)
+
+    def count_unabandoned_staged_submissions(self, scan_id: str) -> int:
+        """Count submissions that are accepted but neither promoted nor abandoned."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS count FROM agent_submissions
+                WHERE scan_id=? AND status IN ('staged','completion_received')
+                """,
+                (scan_id,),
+            ).fetchone()
+        return int(row["count"])
+
+    def mark_agent_task_exited(
+        self,
+        *,
+        scan_id: str,
+        task_id: str,
+        exit_code: int,
+        now: float,
+    ) -> bool:
+        """Record the observed process exit; unfenced late diagnostics."""
+
+        _require_identifier("scan_id", scan_id)
+        _require_identifier("task_id", task_id)
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+            raise TypeError("exit_code must be an integer")
+        with self._transaction() as connection:
+            task = self._agent_task_locked(connection, scan_id=scan_id, task_id=task_id)
+            if task is None:
+                return False
+            if task["exited_at"] is not None:
+                if int(task["exit_code"]) != exit_code:
+                    raise RepositoryError("agent task already exited with a different code")
+                return True
+            connection.execute(
+                "UPDATE agent_tasks SET exited_at=?,exit_code=? WHERE task_id=?",
+                (_iso_timestamp(now), exit_code, task_id),
+            )
+            return True
+
+    def mark_agent_task_failed(
+        self,
+        *,
+        scan_id: str,
+        task_id: str,
+        error_code: str,
+        error_message: str,
+        now: float,
+    ) -> bool:
+        """Record a terminal task failure and abandon its pending submission.
+
+        Unfenced so failure diagnostics are not lost when the lease is gone.
+        """
+
+        _require_identifier("scan_id", scan_id)
+        _require_identifier("task_id", task_id)
+        error_code = _required_text("agent error_code", error_code)
+        error_message = _required_text("agent error_message", error_message)
+        with self._transaction() as connection:
+            task = self._agent_task_locked(connection, scan_id=scan_id, task_id=task_id)
+            if task is None:
+                return False
+            status = AgentTaskStatus(task["status"])
+            if status is AgentTaskStatus.PROMOTED:
+                raise RepositoryError("a promoted agent task cannot fail")
+            if status is AgentTaskStatus.FAILED:
+                if task["error_code"] != error_code:
+                    raise RepositoryError("agent task already failed with a different error")
+                return True
+            timestamp = _iso_timestamp(now)
+            connection.execute(
+                """
+                UPDATE agent_tasks SET status=?,error_code=?,error_message=?
+                WHERE task_id=?
+                """,
+                (AgentTaskStatus.FAILED.value, error_code, error_message, task_id),
+            )
+            abandoned = connection.execute(
+                """
+                UPDATE agent_submissions SET status=?,abandoned_at=?
+                WHERE task_id=? AND status IN ('staged','completion_received')
+                """,
+                (AgentSubmissionStatus.ABANDONED.value, timestamp, task_id),
+            ).rowcount
+            phase = ScanPhase(task["phase"])
+            if abandoned == 1:
+                self._append_event(
+                    connection,
+                    scan_id=scan_id,
+                    event_type="agent.submission_abandoned",
+                    phase=phase,
+                    payload={"taskId": task_id, "reason": error_code},
+                    now=now,
+                )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="agent.task_failed",
+                phase=phase,
+                payload={"taskId": task_id, "errorCode": error_code},
+                now=now,
+            )
+            return True
+
+    def agent_task(self, task_id: str) -> AgentTaskRecord:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM agent_tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(task_id)
+        return _agent_task_from_row(row)
+
+    def agent_submission(self, submission_id: str) -> AgentSubmissionRecord:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM agent_submissions WHERE submission_id=?",
+                (submission_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(submission_id)
+        return _agent_submission_from_row(row)
+
+    def agent_submissions(self, scan_id: str) -> tuple[AgentSubmissionRecord, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM agent_submissions WHERE scan_id=? ORDER BY submission_id",
+                (scan_id,),
+            ).fetchall()
+        return tuple(_agent_submission_from_row(row) for row in rows)
+
     def claim_next(
         self,
         *,
@@ -2544,6 +3355,16 @@ class SQLiteScanRepository:
             ),
         ).fetchone()
         return None if row is None else ScanPhase(row["phase"])
+
+    @staticmethod
+    def _agent_task_locked(
+        connection: sqlite3.Connection, *, scan_id: str, task_id: str
+    ) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = connection.execute(
+            "SELECT * FROM agent_tasks WHERE task_id=? AND scan_id=?",
+            (task_id, scan_id),
+        ).fetchone()
+        return row
 
     @staticmethod
     def _inventory_files_locked(
@@ -3244,6 +4065,119 @@ def _text_tuple_from_json(value: str) -> tuple[str, ...]:
     if not isinstance(decoded, list) or any(not isinstance(item, str) for item in decoded):
         raise RepositoryError("persisted ledger JSON is not an array of strings")
     return tuple(decoded)
+
+
+def _iso_timestamp(now: float) -> str:
+    return datetime.fromtimestamp(now, tz=UTC).isoformat()
+
+
+def _agent_task_entry(item: AgentTaskEntry) -> AgentTaskEntry:
+    _require_identifier("task_id", item.task_id)
+    phase = ScanPhase(item.phase)
+    if phase not in _AGENT_TASK_PHASES:
+        raise ValueError("agent tasks must run in a model execution phase")
+    backend = _required_text("agent backend", item.backend)
+    protocol = _required_text("agent protocol", item.protocol)
+    agent_name = _required_text("agent name", item.agent_name)
+    agent_version = _required_text("agent version", item.agent_version)
+    request_digest = require_sha256(item.request_digest)
+    schema_name = _required_text("agent schema_name", item.schema_name)
+    schema_digest = require_sha256(item.schema_digest)
+    prompt_digest = require_sha256(item.prompt_digest)
+    parent_task_id = _optional_identifier("parent_task_id", item.parent_task_id)
+    return AgentTaskEntry(
+        item.task_id,
+        phase,
+        backend,
+        protocol,
+        agent_name,
+        agent_version,
+        request_digest,
+        schema_name,
+        schema_digest,
+        prompt_digest,
+        parent_task_id,
+    )
+
+
+def _agent_task_identity(record: AgentTaskRecord) -> AgentTaskEntry:
+    return AgentTaskEntry(
+        task_id=record.task_id,
+        phase=record.phase,
+        backend=record.backend,
+        protocol=record.protocol,
+        agent_name=record.agent_name,
+        agent_version=record.agent_version,
+        request_digest=record.request_digest,
+        schema_name=record.schema_name,
+        schema_digest=record.schema_digest,
+        prompt_digest=record.prompt_digest,
+        parent_task_id=record.parent_task_id,
+    )
+
+
+def _agent_task_from_row(row: sqlite3.Row) -> AgentTaskRecord:
+    return AgentTaskRecord(
+        task_id=str(row["task_id"]),
+        scan_id=str(row["scan_id"]),
+        phase=ScanPhase(row["phase"]),
+        backend=str(row["backend"]),
+        protocol=str(row["protocol"]),
+        agent_name=str(row["agent_name"]),
+        agent_version=str(row["agent_version"]),
+        request_digest=str(row["request_digest"]),
+        schema_name=str(row["schema_name"]),
+        schema_digest=str(row["schema_digest"]),
+        prompt_digest=str(row["prompt_digest"]),
+        lease_id=str(row["lease_id"]),
+        lease_generation=int(row["lease_generation"]),
+        parent_task_id=row["parent_task_id"],
+        status=AgentTaskStatus(row["status"]),
+        created_at=str(row["created_at"]),
+        started_at=row["started_at"],
+        completed_at=row["completed_at"],
+        exited_at=row["exited_at"],
+        exit_code=(None if row["exit_code"] is None else int(row["exit_code"])),
+        input_tokens=(None if row["input_tokens"] is None else int(row["input_tokens"])),
+        output_tokens=(None if row["output_tokens"] is None else int(row["output_tokens"])),
+        usage_available=bool(row["usage_available"]),
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+    )
+
+
+def _agent_submission_entry(item: AgentSubmissionEntry) -> AgentSubmissionEntry:
+    _require_identifier("submission_id", item.submission_id)
+    canonicalization_version = _required_text(
+        "canonicalization_version", item.canonicalization_version
+    )
+    payload_digest = require_sha256(item.payload_digest)
+    artifact_digest = require_sha256(item.artifact_digest)
+    host_path = canonical_relative_path(item.host_path)
+    return AgentSubmissionEntry(
+        item.submission_id,
+        canonicalization_version,
+        payload_digest,
+        artifact_digest,
+        host_path,
+    )
+
+
+def _agent_submission_from_row(row: sqlite3.Row) -> AgentSubmissionRecord:
+    return AgentSubmissionRecord(
+        submission_id=str(row["submission_id"]),
+        task_id=str(row["task_id"]),
+        scan_id=str(row["scan_id"]),
+        canonicalization_version=str(row["canonicalization_version"]),
+        payload_digest=str(row["payload_digest"]),
+        artifact_digest=str(row["artifact_digest"]),
+        host_path=str(row["host_path"]),
+        status=AgentSubmissionStatus(row["status"]),
+        staged_at=str(row["staged_at"]),
+        completion_received_at=row["completion_received_at"],
+        promoted_at=row["promoted_at"],
+        abandoned_at=row["abandoned_at"],
+    )
 
 
 def _canonical_text_tuple(

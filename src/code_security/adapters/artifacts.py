@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from code_security.adapters import safefs
 from code_security.adapters.inventory import InventoryError, ensure_path_outside_repository
 from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.registry import ContractError, SchemaRegistry
@@ -322,19 +323,7 @@ class ArtifactStore:
         if parent.is_symlink() or target.is_symlink():
             raise ArtifactError("artifact path traverses a symbolic link")
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(target, flags, 0o600)
-        try:
-            view = memoryview(content)
-            while view:
-                written = os.write(descriptor, view)
-                if written <= 0:
-                    raise OSError("short artifact write")
-                view = view[written:]
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        safefs.write_new_file(target, content, ArtifactError)
 
     def _references(
         self, generation_id: str, contents: Mapping[str, bytes]
@@ -368,64 +357,21 @@ def _generation_digest(contents: Mapping[str, bytes]) -> str:
 
 
 def _require_contained(path: Path, root: Path) -> None:
-    try:
-        path.relative_to(root)
-    except ValueError as exc:
-        raise ArtifactError("artifact path escapes the configured scan root") from exc
+    safefs.require_contained(path, root, ArtifactError)
 
 
 def _require_no_symlink_components(path: Path, root: Path | None = None) -> None:
     """Reject an existing symlink in a path, including parent components."""
 
-    absolute = path.absolute()
-    if root is None:
-        anchor = Path(absolute.anchor)
-        relative_parts = absolute.parts[1:]
-    else:
-        root_absolute = root.absolute()
-        _require_contained(absolute, root_absolute)
-        anchor = root_absolute
-        relative_parts = absolute.relative_to(root_absolute).parts
-        if anchor.is_symlink():
-            raise ArtifactError("artifact path traverses a symbolic link")
-
-    current = anchor
-    for component in relative_parts:
-        current /= component
-        try:
-            mode = current.lstat().st_mode
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise ArtifactError(f"cannot inspect artifact path component: {exc}") from exc
-        if stat.S_ISLNK(mode):
-            raise ArtifactError("artifact path traverses a symbolic link")
+    safefs.require_no_symlink_components(path, root, ArtifactError)
 
 
 def _fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    safefs.fsync_directory(path)
 
 
 def _read_regular_file(path: Path) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise ArtifactError("artifact ref does not resolve to a regular file") from exc
-    try:
-        file_stat = os.fstat(descriptor)
-        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
-            raise ArtifactError("artifact ref does not resolve to a unique regular file")
-        chunks: list[bytes] = []
-        while chunk := os.read(descriptor, 1024 * 1024):
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(descriptor)
+    return safefs.read_regular_file(path, ArtifactError)
 
 
 def _fsync_tree_directories(root: Path) -> None:
