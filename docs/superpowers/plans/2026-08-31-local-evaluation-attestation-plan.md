@@ -416,3 +416,118 @@ work and is not implemented in this plan.
 - [ ] Confirm only the two engineering design documents changed in the design
   commit; commit the implementation separately and do not modify Task 8,
   README, release, or publication files.
+
+## Final amendment plan: fail-closed diagnostic qualification
+
+This plan supersedes Amendments I, J, and L wherever they describe an
+authorizing local execution or receipt.  Existing capsule, privacy, pinned-read,
+scoring, and sealing work remains as diagnostic defense-in-depth.  The earlier
+prohibition on Task 8 and README edits is replaced only by Amendment P below,
+which must document that the external authorization gate is unavailable.
+
+### Amendment M: Disable local authorization and fail AppConfig closed
+
+**Files:**
+- Modify: `src/code_security/evaluation/cli.py`
+- Modify: `src/code_security/evaluation/qualification_receipt.py`
+- Modify: `src/code_security/config.py`
+- Modify: `src/code_security/evaluation/__init__.py`
+- Test: `tests/e2e/test_eval_cli.py`
+- Test: `tests/integration/test_qualification_receipt.py`
+- Test: `tests/unit/test_config_qualification.py`
+
+**Public seams:**
+- `code-security-eval run`, `baseline refresh`, `qualify`, and `qualify-suite`.
+- `verify_qualification_receipt(...)` and
+  `verify_aggregate_qualification_receipt(...)`.
+- `AppConfig.from_mapping(...)` model qualification validation.
+
+- [ ] RED: prove public perfect predictions, fake/in-process executors, an
+  external Adapter, a current aggregate-v2 receipt, a legacy receipt, and a
+  matching local authority can never make `authorizesModelProfile` true.
+- [ ] RED: prove `runner approve`, `execution launch`, `execution attest`, and
+  `baseline approve`, plus former authorizing run/refresh arguments, fail before
+  file/key/FD reads, handler calls, capsule materialization, or Adapter launch.
+- [ ] GREEN: emit diagnostic receipts with `status=not_evaluable`, separate
+  `provisionalOutcome=pass|fail|incomplete`, and
+  `authorizesModelProfile=false`; make both qualification CLI commands exit 2.
+- [ ] GREEN: make every `benchmark_qualified` AppConfig fail with the stable
+  `qualification_issuer_unavailable` error without parsing a receipt.  Legacy and
+  current receipt verification remains inspection-only and grants false.
+- [ ] Commit this vertical slice independently after its focused tests pass.
+
+### Amendment N: Best-effort diagnostic process cleanup
+
+**Files:**
+- Modify: `src/code_security/evaluation/external_adapter.py`
+- Modify: `src/code_security/evaluation/runner.py`
+- Modify: `src/code_security/adapters/agent_sandbox.py` only if the existing
+  diagnostic cleanup seam cannot report all independent outcomes.
+- Test: `tests/integration/test_eval_external_adapter.py`
+- Test: `tests/integration/test_eval_runner_fake.py`
+
+**Public seams:**
+- `ExternalJsonAdapter.invoke(...)` and its normalized execution record.
+- Candidate/reference bundle `execution-transcript.json` and run result status.
+
+- [ ] RED: for completion, failure, timeout, cancellation, malformed response,
+  and a process-group cleanup failure, prove the direct process is waited, bounded
+  output is drained, temporary stages are removed, and each invocation has an
+  explicit cleanup result.
+- [ ] GREEN: implement idempotent best-effort terminate/kill/wait and bounded
+  drain in `finally`; record `cleanupStatus=complete|uncertain`.  Never describe
+  this as malicious-descendant containment.
+- [ ] GREEN: propagate any uncertain cleanup to an `incomplete` provisional
+  outcome while retaining the task in all denominators.
+- [ ] Commit this vertical slice independently after its focused tests pass.
+
+### Amendment O: Bind normalized per-call evidence to all computed results
+
+**Files:**
+- Modify: `src/code_security/evaluation/external_adapter.py`
+- Modify: `src/code_security/evaluation/runner.py`
+- Modify: `src/code_security/evaluation/bundle_attestation.py`
+- Modify: `src/code_security/evaluation/qualification_receipt.py`
+- Test: `tests/integration/test_eval_external_adapter.py`
+- Test: `tests/integration/test_eval_runner_fake.py`
+- Test: `tests/unit/test_eval_bundle_attestation.py`
+- Test: `tests/integration/test_qualification_receipt.py`
+
+**Public seams:**
+- Sealed diagnostic bundle verification.
+- Host-owned normalized-result evidence and `run-results.json`.
+- Aggregate diagnostic receipt recomputation across 49 source bundles.
+
+- [ ] RED: reject missing, duplicate, unknown, reordered, cross-trial, or
+  digest-mismatched evidence; reject a forged summary boolean or metric even when
+  the bundle itself is content-addressed and internally well-formed.
+- [ ] RED: prove timeout, truncation, schema error, and empty response each store
+  an empty normalized prediction while preserving the gold denominator.
+- [ ] GREEN: persist one strict normalized-result evidence row per invocation,
+  bind request/response/result/telemetry/cleanup digests and internal task/trial,
+  and reconstruct run results, control counts, core groups, and ratios only from
+  those rows plus trusted public gold.
+- [ ] GREEN: make aggregate verification reopen all 49 bundles and repeat the
+  reconstruction; summaries are checked outputs, never inputs to authorization.
+- [ ] Commit this vertical slice independently after its focused tests pass.
+
+### Amendment P: External-gate documentation and final evidence
+
+**Files:**
+- Modify: `README.md`
+- Modify: `docs/qualification/README.md`
+- Modify: `docs/superpowers/plans/2026-08-30-security-control-coverage-implementation-plan.md`
+- Test: `tests/contract/test_distribution.py`
+
+- [ ] Document that v0.1 has no qualification issuer, all included corpora are
+  public conformance fixtures, provisional pass is non-authorizing, and
+  `benchmark_qualified` configuration fails closed.
+- [ ] State that Task 8's external qualification gate requires future Design B:
+  a private holdout plus separately trusted broker or OS-keystore issuer.  It
+  cannot be satisfied by fake/perfect predictions, a local authority, or current
+  receipts.
+- [ ] Run focused Task 7 tests, the exact Task 7 gate, the complete no-network
+  suite, `uv run ruff check src tests`, `uv run mypy src/code_security`, and
+  `git diff --check`.
+- [ ] Commit implementation separately from this design amendment and record the
+  exact test evidence without claiming a real-model qualification.

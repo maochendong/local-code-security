@@ -316,3 +316,91 @@ v2 receipt under its pinned installation authority.  Key rotation invalidates al
 old evidence without fallback.  Failure in an authorizing invocation never
 silently downgrades to diagnostic; diagnostic execution occurs only when the user
 explicitly requests it.
+
+## Final security amendment: v0.1 is diagnostic and conformance only
+
+This amendment supersedes every earlier statement that describes a local
+execution, local signature, runner approval, lifecycle permit, baseline approval,
+or aggregate receipt as authorizing.  The public paired corpus and perfect
+predictions are installed with the same operating-system identity as the runner,
+and the Python signing APIs are callable by that identity.  The preceding designs
+can provide useful integrity, privacy, isolation, and audit evidence, but they
+cannot prove that a model was evaluated without access to the answers.  They
+therefore cannot establish `benchmark_qualified`.
+
+### Frozen v0.1 qualification semantics
+
+Every in-process, fake, local-model, and external JSONL execution is diagnostic or
+conformance evidence.  A complete 25-cell evaluation continues to reopen all 49
+content-addressed evidence bundles, apply the frozen control and capability
+scorers, retain every failed invocation in the denominator, and report all
+threshold and power results.  Its receipt has:
+
+- `status = "not_evaluable"`;
+- a separate `provisionalOutcome` of `pass`, `fail`, or `incomplete`;
+- `authorizesModelProfile = false`; and
+- provenance that distinguishes fake, conformance, local diagnostic, and external
+  diagnostic execution without treating any provenance as an issuer.
+
+The `qualify` and `qualify-suite` commands always exit 2.  A provisional pass means
+only that the supplied public-corpus evidence passed the deterministic gates.  It
+is not a qualification grant and must not be represented as one in a receipt,
+configuration, log, test, or user-facing document.
+
+`AppConfig` rejects every model whose qualification is
+`benchmark_qualified` with `qualification_issuer_unavailable`, before accepting or
+interpreting a receipt.  There is no v0.1 issuer, fallback issuer, self-selected
+authority, legacy exception, or grace period.  Component receipts, aggregate
+receipt versions 1 and 2, runner approvals, execution attestations, lifecycle
+permits, and reference approvals remain available only for structural or
+cryptographic inspection.  Their verified representation always reports that
+they do not grant benchmark qualification.
+
+### Disabled authorizing commands
+
+`runner approve`, `execution launch`, `execution attest`, and `baseline approve`
+are non-operational compatibility commands in v0.1.  They fail with
+`NOT_EVALUABLE` and exit 2 before reading any input file, opening any key or file
+descriptor, constructing a handler, materializing a capsule, or starting an
+Adapter.  `run` and `baseline refresh` reject former authorizing arguments before
+the same boundaries and otherwise produce diagnostic bundles only.  This is an
+explicit fail-closed transition, not an automatic downgrade from an attempted
+authorizing run.
+
+The capsule allowlist, opaque outward handles, strict JSONL protocol, sandbox
+profiles, descriptor-pinned reads, hardlink rejection, bounded transcript, and
+content-addressed sealing remain defense-in-depth for diagnostics.  None is an
+authorization proof.
+
+### Diagnostic process and result integrity
+
+Diagnostic execution must still protect availability and audit correctness.  On
+success, failure, timeout, cancellation, and protocol rejection, the host performs
+a bounded drain, terminates and reaps the direct Adapter and its process group on
+a best-effort basis, and removes staged repositories, capsule material, and work
+directories.  Each invocation records `cleanupStatus` as `complete` or
+`uncertain`.  An uncertain cleanup makes the provisional outcome `incomplete`.
+The status is operational evidence only: it never claims containment of a
+malicious descendant that escaped the process group.  Running an unsandboxed or
+same-UID Adapter remains an explicitly accepted diagnostic risk.
+
+Every invocation also emits one strict host-owned normalized-result evidence row.
+The row binds the random outward request to the internal task and trial, execution
+status, normalized result (including an empty prediction for failures), bounded
+telemetry, request digest, response digest, and cleanup status.  Duplicate,
+missing, unknown, or inconsistent rows are rejected.  Bundle verification and
+qualification reconstruct `run-results.json`, control metrics, group coverage,
+failure denominators, and provisional gate outcomes from those rows rather than
+trusting summary booleans or Adapter-supplied metrics.
+
+### Future authorizing design B
+
+The only future authorizing path is a separately versioned broker receipt backed
+by a private holdout corpus and an issuer outside the runner's security domain.
+The broker or OS-keystore service owns the holdout, supervises execution, performs
+or verifies scoring, and signs a receipt whose issuer is pinned by installation
+configuration.  The runner, ordinary host process, package resources, fake test
+helpers, and public Python APIs cannot read the holdout or obtain an issuer
+signature.  v0.1 implements no such issuer or receipt verifier.  Enabling it later
+requires a new schema and a fresh private-holdout run; no current artifact is
+grandfathered or migrated into authorization.
