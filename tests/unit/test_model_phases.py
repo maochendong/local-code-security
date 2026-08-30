@@ -9,22 +9,31 @@ from typing import Any
 import pytest
 
 from code_security.adapters.chunks import build_chunk_index, pack_review_batches
-from code_security.adapters.inventory import build_inventory
+from code_security.adapters.inventory import build_inventory, estimate_tokens
 from code_security.adapters.model import (
     CancellationToken,
+    ConservativeTokenCounter,
     ModelCallAttempt,
     ModelResult,
     ModelUsage,
     StructuredTask,
 )
-from code_security.application.candidates import CandidateLedger
-from code_security.application.control_assessment import ControlAssessmentPack, build_control_packs
+from code_security.application.candidates import CandidateLedger, canonicalize_model_candidates
+from code_security.application.control_assessment import (
+    CONTROL_CANDIDATE_INDEX_TOKEN_BUDGET,
+    CONTROL_SAFE_INPUT_TOKEN_CEILING,
+    ControlAssessmentPack,
+    build_control_packs,
+    estimate_control_packet_tokens,
+    select_control_candidate_index,
+)
 from code_security.application.control_catalog import (
     load_bundled_control_catalog,
     resolve_control_applicability,
 )
 from code_security.application.model_phases import PhaseRunnerError, StructuredPhaseRunner
 from code_security.config import ControlConfig, ModelProfile, TokenizerConfig
+from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.resources import ResourceRegistry
 
 
@@ -47,6 +56,34 @@ def _profile() -> ModelProfile:
         base_url="http://127.0.0.1:8000/v1",
         model="local",
         tokenizer=TokenizerConfig(kind="conservative"),
+    )
+
+
+async def _structured_request_input_tokens(
+    task: StructuredTask,
+    profile: ModelProfile,
+) -> int:
+    request_body: dict[str, Any] = {
+        "model": profile.model,
+        "messages": [
+            {"role": "system", "content": task.system_prompt},
+            {"role": "user", "content": task.user_prompt},
+        ],
+        "temperature": 0,
+        "max_tokens": profile.max_output_tokens,
+        "stream": False,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": task.schema_name.replace("-", "_"),
+                "strict": True,
+                "schema": task.schema,
+            },
+        },
+    }
+    request_body.update(profile.reasoning_request)
+    return await ConservativeTokenCounter().count(
+        canonical_bytes(request_body).decode("utf-8")
     )
 
 
@@ -349,3 +386,197 @@ async def test_control_assessment_rejects_catalog_digest_mismatch_before_backend
             task_id="mismatched-catalog-task",
         )
     assert backend.tasks == []
+
+
+@pytest.mark.asyncio
+async def test_control_assessment_bounds_large_candidate_index_and_dedups_omitted_proposal(
+    tmp_path: Path,
+) -> None:
+    repo, inventory, chunks = _repo(tmp_path)
+    resources = ResourceRegistry()
+    catalog = load_bundled_control_catalog(resources)
+    applicability = resolve_control_applicability(
+        catalog,
+        inventory,
+        chunks,
+        ControlConfig(enabled_profiles=("access-control",)),
+    )
+    pack = build_control_packs(
+        catalog,
+        applicability,
+        chunks,
+        max_controls=8,
+        max_candidate_proposals=2,
+    )[0]
+    ledger = CandidateLedger("scan-1")
+    proposals = [
+        {**_candidate(), "instanceDiscriminator": f"tenant-order-{index:04d}"}
+        for index in range(200)
+    ]
+    seeded = canonicalize_model_candidates(
+        {"candidates": proposals},
+        scan_id="scan-1",
+        origin_source_id="seed:test",
+        inventory=inventory,
+        chunks=chunks,
+        ledger=ledger,
+        task_id="seed-task",
+    )
+    assert len(seeded.accepted) == 200
+    raw_by_id = {
+        record.candidate_id: raw
+        for raw, (record, _) in zip(proposals, seeded.accepted, strict=True)
+    }
+    selected_index = select_control_candidate_index(
+        catalog,
+        pack.control_ids,
+        {item.path for item in chunks.chunks if item.chunk_id in pack.chunk_ids},
+        ledger,
+    )
+    selected_ids = {
+        item["candidateId"]
+        for item in selected_index
+    }
+    omitted_id = next(
+        candidate_id for candidate_id in sorted(raw_by_id) if candidate_id not in selected_ids
+    )
+    omitted = raw_by_id[omitted_id]
+    chunk = chunks.chunks[0]
+    backend = FakeBackend(
+        [
+            {
+                "observations": [
+                    {
+                        "controlId": pack.control_ids[0],
+                        "kind": "violation",
+                        "rationale": "The same omitted candidate remains host-deduplicated.",
+                        "evidence": [
+                            {
+                                "path": chunk.path,
+                                "startLine": chunk.start_line,
+                                "endLine": chunk.end_line,
+                                "role": "root_control",
+                                "digest": chunk.digest,
+                                "symbolId": chunk.symbol_id,
+                            }
+                        ],
+                        "candidate": omitted,
+                    }
+                ]
+            }
+        ]
+    )
+    before = len(ledger.candidates)
+
+    profile = _profile()
+    result = await StructuredPhaseRunner(backend, profile, resources=resources).assess_controls(
+        pack,
+        catalog=catalog,
+        applicability=applicability,
+        inventory=inventory,
+        chunks=chunks,
+        snapshot_root=repo,
+        ledger=ledger,
+        cancellation=CancellationToken(),
+        task_id="control-task-large-ledger",
+    )
+
+    task = backend.tasks[0]
+    assert task.packet is not None
+    assert len(task.packet["existingCandidates"]) < before
+    assert estimate_control_packet_tokens(task.packet) <= CONTROL_SAFE_INPUT_TOKEN_CEILING
+    estimated_input = await _structured_request_input_tokens(task, profile)
+    assert estimated_input + profile.max_output_tokens <= profile.working_context
+    candidate_material = json.dumps(
+        task.packet["existingCandidates"], sort_keys=True, separators=(",", ":")
+    )
+    assert estimate_tokens(candidate_material) <= CONTROL_CANDIDATE_INDEX_TOKEN_BUDGET
+    assert len(ledger.candidates) == before
+    assert result.observations[0].candidate_id == omitted_id
+
+
+@pytest.mark.asyncio
+async def test_control_assessment_materializes_large_chunks_deterministically_below_ceiling(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "large-repo"
+    repo.mkdir()
+    source = "\n".join(
+        (
+            f"def authorize_{index:03d}(tenant_id):\n"
+            f"    tenant_authorization_policy = {'x' * 8_000!r}\n"
+            "    return tenant_id and tenant_authorization_policy\n"
+        )
+        for index in range(40)
+    )
+    (repo / "authorization.py").write_text(source, encoding="utf-8")
+    inventory = build_inventory(repo)
+    chunks = build_chunk_index(repo, inventory)
+    resources = ResourceRegistry()
+    catalog = load_bundled_control_catalog(resources)
+    applicability = resolve_control_applicability(
+        catalog,
+        inventory,
+        chunks,
+        ControlConfig(enabled_profiles=("access-control",)),
+    )
+    pack = build_control_packs(
+        catalog,
+        applicability,
+        chunks,
+        max_controls=8,
+        max_candidate_proposals=2,
+    )[0]
+    backend = FakeBackend([{"observations": []}, {"observations": []}])
+    profile = _profile()
+    runner = StructuredPhaseRunner(backend, profile, resources=resources)
+    ledger = CandidateLedger("scan-1")
+    evidence_chunk = chunks.chunks[0]
+    proposals: list[dict[str, Any]] = []
+    for index in range(200):
+        proposal = _candidate()
+        proposal["instanceDiscriminator"] = f"large-authorization-{index:04d}"
+        proposal["evidence"] = [
+            {
+                **proposal["evidence"][0],
+                "path": evidence_chunk.path,
+                "startLine": evidence_chunk.start_line,
+                "endLine": evidence_chunk.end_line,
+                "symbol": evidence_chunk.symbol,
+            }
+        ]
+        proposals.append(proposal)
+    seeded = canonicalize_model_candidates(
+        {"candidates": proposals},
+        scan_id="scan-1",
+        origin_source_id="seed:large-context",
+        inventory=inventory,
+        chunks=chunks,
+        ledger=ledger,
+        task_id="seed-large-context",
+    )
+    assert len(seeded.accepted) == 200
+
+    for task_id in ("large-control-task-1", "large-control-task-2"):
+        await runner.assess_controls(
+            pack,
+            catalog=catalog,
+            applicability=applicability,
+            inventory=inventory,
+            chunks=chunks,
+            snapshot_root=repo,
+            ledger=ledger,
+            cancellation=CancellationToken(),
+            task_id=task_id,
+        )
+
+    first_packet = backend.tasks[0].packet
+    second_packet = backend.tasks[1].packet
+    assert first_packet == second_packet
+    assert first_packet is not None
+    assert len(first_packet["chunks"]) < len(chunks.chunks)
+    assert len(first_packet["existingCandidates"]) < len(ledger.candidates)
+    assert estimate_control_packet_tokens(first_packet) <= CONTROL_SAFE_INPUT_TOKEN_CEILING
+    assert estimate_control_packet_tokens(first_packet) <= pack.estimated_tokens
+    estimated_input = await _structured_request_input_tokens(backend.tasks[0], profile)
+    assert estimated_input + profile.max_output_tokens <= profile.working_context

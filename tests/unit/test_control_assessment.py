@@ -3,10 +3,23 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from code_security.adapters.chunks import ChunkIndex, SourceChunk, build_chunk_index
 from code_security.adapters.inventory import build_inventory
+from code_security.adapters.model import (
+    CancellationToken,
+    ModelCallAttempt,
+    ModelResult,
+    ModelUsage,
+)
 from code_security.application.candidates import CandidateLedger
 from code_security.application.control_assessment import (
+    CONTROL_CHUNK_TOKEN_BUDGET,
+    CONTROL_SAFE_INPUT_TOKEN_CEILING,
+    ControlAssessmentBatchResult,
+    ControlAssessmentContext,
+    ControlAssessmentStrategy,
     ControlEvidenceLocation,
     ControlObservation,
     ControlObservationKind,
@@ -178,6 +191,115 @@ def test_static_violation_path_is_ranked_into_its_control_pack(tmp_path: Path) -
 
     target = next(pack for pack in packs if "AC-003" in pack.control_ids)
     assert "chunk-z.py" in target.chunk_ids
+
+
+def test_large_chunks_produce_deterministic_packs_below_safe_input_ceiling(
+    tmp_path: Path,
+) -> None:
+    _, _, _, catalog, applicability = _repo(tmp_path)
+    chunks = ChunkIndex(
+        chunks=tuple(
+            SourceChunk(
+                chunk_id=f"chunk-{index:03d}",
+                path=f"src/authorization_{index:03d}.py",
+                symbol_id=None,
+                symbol=f"authorize_{index:03d}",
+                kind="function",
+                start_line=1,
+                end_line=500,
+                digest=f"{index:064x}",
+                estimated_tokens=4_000,
+                summary="tenant authorization policy",
+                risk_tags=("secrets",),
+                cache_key="b" * 64,
+            )
+            for index in range(40)
+        ),
+        symbols=(),
+    )
+
+    first = build_control_packs(
+        catalog,
+        applicability,
+        chunks,
+        max_controls=8,
+        max_candidate_proposals=3,
+    )
+    second = build_control_packs(
+        catalog,
+        applicability,
+        chunks,
+        max_controls=8,
+        max_candidate_proposals=3,
+    )
+
+    assert first == second
+    assert all(pack.estimated_tokens <= CONTROL_SAFE_INPUT_TOKEN_CEILING for pack in first)
+    for pack in first:
+        selected = [item for item in chunks.chunks if item.chunk_id in pack.chunk_ids]
+        assert sum(item.estimated_tokens for item in selected) <= CONTROL_CHUNK_TOKEN_BUDGET
+        assert len(selected) < len(chunks.chunks)
+
+
+@pytest.mark.asyncio
+async def test_strategy_returns_static_observations_with_model_results(tmp_path: Path) -> None:
+    repo, inventory, chunks, catalog, applicability = _repo(tmp_path)
+    static = ControlObservation(
+        observation_id="control-observation:" + "c" * 64,
+        control_id="AC-003",
+        kind=ControlObservationKind.VIOLATION,
+        rationale="Static authorization rule matched.",
+        locations=(
+            ControlEvidenceLocation(
+                chunks.chunks[0].path,
+                chunks.chunks[0].start_line,
+                chunks.chunks[0].end_line,
+                "root_control",
+                chunks.chunks[0].digest,
+            ),
+        ),
+        task_id="semgrep-pass",
+        candidate_id=None,
+        accepted=True,
+    )
+    rejected_static = ControlObservation(
+        observation_id="control-observation:" + "d" * 64,
+        control_id="AC-003",
+        kind=ControlObservationKind.VIOLATION,
+        rationale="Rejected static evidence must not enter the accepted summary.",
+        locations=static.locations,
+        task_id="semgrep-pass",
+        candidate_id=None,
+        accepted=False,
+    )
+    usage = ModelUsage(1, 1, True)
+    model_result = ModelResult(
+        {"observations": []},
+        usage,
+        "stop",
+        (ModelCallAttempt(0, 1, 1, "a" * 64, "b" * 64, "stop", usage, 1),),
+    )
+
+    class EmptyRunner:
+        async def assess_controls(self, pack, **kwargs):  # type: ignore[no-untyped-def]
+            del kwargs
+            return ControlAssessmentBatchResult(pack.pack_id, (), (), model_result)
+
+    context = ControlAssessmentContext(
+        catalog=catalog,
+        applicability=applicability,
+        inventory=inventory,
+        chunks=chunks,
+        snapshot_root=repo,
+        ledger=CandidateLedger("scan-1"),
+        scan_id="scan-1",
+        cancellation=CancellationToken(),
+        static_observations=(static, rejected_static),
+    )
+
+    summary = await ControlAssessmentStrategy(EmptyRunner(), max_controls=8).run(context)
+
+    assert summary.observations == (static,)
 
 
 def test_unknown_control_and_wrong_digest_are_rejected(tmp_path: Path) -> None:

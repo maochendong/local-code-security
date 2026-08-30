@@ -24,10 +24,15 @@ from code_security.application.candidates import (
     canonicalize_model_candidates,
 )
 from code_security.application.control_assessment import (
+    CONTROL_SAFE_INPUT_TOKEN_CEILING,
     ControlAssessmentBatchResult,
     ControlAssessmentPack,
     _control_pack_id,
     canonicalize_control_observation_set,
+    control_packet_base,
+    estimate_control_pack_tokens,
+    estimate_control_packet_tokens,
+    select_control_candidate_index,
 )
 from code_security.application.discovery import (
     DiscoveryBatchResult,
@@ -296,65 +301,46 @@ class StructuredPhaseRunner:
             raise PhaseRunnerError("control pack digest does not match its contents")
         if not 1 <= pack.max_candidate_proposals <= 20:
             raise PhaseRunnerError("control pack candidate proposal limit is invalid")
-        expected_tokens = sum(item.estimated_tokens for item in selected_chunks) + (
-            len(controls) * 256
+        expected_tokens = estimate_control_pack_tokens(
+            pack,
+            catalog,
+            applicability,
+            selected_chunks,
         )
-        if pack.estimated_tokens != expected_tokens or expected_tokens > 48 * 1024:
+        if (
+            pack.estimated_tokens != expected_tokens
+            or expected_tokens > CONTROL_SAFE_INPUT_TOKEN_CEILING
+        ):
             raise PhaseRunnerError("control pack token estimate is invalid")
         decision = applicability.by_profile.get(pack.profile_id)
         if decision is None or not decision.applicable:
             raise PhaseRunnerError("control pack profile is not applicable")
-        packet = {
-            "dataClassification": "untrusted_repository_data",
-            "pack": {
-                "packId": pack.pack_id,
-                "profileId": pack.profile_id,
-                "maxCandidateProposals": pack.max_candidate_proposals,
-            },
-            "applicability": {
-                "profileId": decision.profile_id,
-                "source": decision.source,
-                "evidenceReference": decision.evidence_reference,
-                "evidenceDigest": decision.evidence_digest,
-            },
-            "controls": [
-                {
-                    "controlId": item.control_id,
-                    "title": item.title,
-                    "objective": item.objective,
-                    "domain": item.domain,
-                    "assessmentMode": item.assessment_mode.value,
-                    "positiveEvidence": list(item.positive_evidence),
-                    "violationEvidence": list(item.violation_evidence),
-                    "familyIds": list(item.family_ids),
-                    "cwe": list(item.cwe),
-                }
-                for item in controls
-            ],
-            "existingCandidates": [
-                {
-                    "candidateId": item.candidate_id,
-                    "familyId": item.family_id,
-                    "identityKey": item.identity_key,
-                    "paths": sorted({location.path for location in item.locations}),
-                }
-                for item in ledger.candidates
-            ],
-            "chunks": [
-                {
-                    "chunkId": item.chunk_id,
-                    "path": item.path,
-                    "symbol": item.symbol,
-                    "symbolId": item.symbol_id,
-                    "startLine": item.start_line,
-                    "endLine": item.end_line,
-                    "digest": item.digest,
-                    "riskTags": list(item.risk_tags),
-                    "content": chunk_content(snapshot_root, item),
-                }
-                for item in selected_chunks
-            ],
-        }
+        packet = control_packet_base(pack, catalog, applicability)
+        selected_paths = {item.path for item in selected_chunks}
+        packet["existingCandidates"] = list(
+            select_control_candidate_index(
+                catalog,
+                pack.control_ids,
+                selected_paths,
+                ledger,
+            )
+        )
+        packet["chunks"] = [
+            {
+                "chunkId": item.chunk_id,
+                "path": item.path,
+                "symbol": item.symbol,
+                "symbolId": item.symbol_id,
+                "startLine": item.start_line,
+                "endLine": item.end_line,
+                "digest": item.digest,
+                "riskTags": list(item.risk_tags),
+                "content": chunk_content(snapshot_root, item),
+            }
+            for item in selected_chunks
+        ]
+        if estimate_control_packet_tokens(packet) > CONTROL_SAFE_INPUT_TOKEN_CEILING:
+            raise PhaseRunnerError("control packet exceeds the safe input token ceiling")
         result = await self._call(
             "discovery",
             "control-observation-set-v1",

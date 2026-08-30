@@ -7,18 +7,20 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from code_security.adapters.chunks import ChunkIndex, SourceChunk
-from code_security.adapters.inventory import Inventory
+from code_security.adapters.inventory import Inventory, estimate_tokens
 from code_security.adapters.model import CancellationToken, ModelResult
 from code_security.application.candidates import (
     CandidateLedger,
     canonicalize_model_candidates,
 )
-from code_security.contracts.canonical import canonical_sha256
+from code_security.contracts.canonical import canonical_bytes, canonical_sha256
 from code_security.domain import OriginKind, canonical_relative_path, digest_components
 from code_security.domain.controls import (
     ControlApplicabilitySnapshot,
     ControlAssessmentMode,
     ControlCatalog,
+    ControlDefinition,
+    ControlProfileDecision,
 )
 
 _EVIDENCE_ROLES = frozenset({"entrypoint", "source", "root_control", "sink", "evidence"})
@@ -27,7 +29,14 @@ _EVIDENCE_KEYS = frozenset(
     {"path", "startLine", "endLine", "role", "digest", "symbolId"}
 )
 _MAX_OBSERVATIONS = 100
-_CONTROL_INPUT_TOKEN_BUDGET = 48 * 1024
+# A 64K working context reserves at least 16K for model output. Keep a further
+# 2K below that hard 48K input boundary so provider/request framing cannot turn
+# a host-valid control pack into a deterministic preflight failure.
+CONTROL_SAFE_INPUT_TOKEN_CEILING = 46 * 1024
+CONTROL_CHUNK_TOKEN_BUDGET = 30 * 1024
+CONTROL_CANDIDATE_INDEX_TOKEN_BUDGET = 4 * 1024
+_CONTROL_FIXED_REQUEST_TOKEN_RESERVE = 10 * 1024
+_CONTROL_CHUNK_SERIALIZATION_MULTIPLIER = 2
 _PROFILE_TERMS: Mapping[str, tuple[str, ...]] = {
     "access-control": ("auth", "permission", "role", "tenant", "owner", "policy"),
     "browser-session": ("cookie", "csrf", "jwt", "login", "session", "token"),
@@ -162,7 +171,11 @@ class ControlAssessmentStrategy:
             max_candidate_proposals=self._max_candidate_proposals,
             static_observations=context.static_observations,
         )
-        accepted: list[ControlObservation] = []
+        accepted: list[ControlObservation] = [
+            observation
+            for observation in context.static_observations
+            if observation.accepted
+        ]
         rejected: list[ControlObservationRejection] = []
         for pack in packs:
             result = await self._runner.assess_controls(
@@ -229,13 +242,32 @@ def build_control_packs(
         control_ids = tuple(sorted(by_profile[profile_id]))
         for offset in range(0, len(control_ids), max_controls):
             pack_controls = control_ids[offset : offset + max_controls]
-            control_overhead = len(pack_controls) * 256
+            decision = applicability.by_profile[profile_id]
+            placeholder_pack_id = "control-pack:" + "0" * 64
+            base_packet = _control_packet_base(
+                pack_id=placeholder_pack_id,
+                profile_id=profile_id,
+                max_candidate_proposals=max_candidate_proposals,
+                decision=decision,
+                controls=tuple(catalog.by_id[item] for item in pack_controls),
+            )
+            base_tokens = estimate_control_packet_tokens(base_packet)
+            packet_chunk_budget = (
+                CONTROL_SAFE_INPUT_TOKEN_CEILING
+                - base_tokens
+                - CONTROL_CANDIDATE_INDEX_TOKEN_BUDGET
+            )
+            if packet_chunk_budget < 0:
+                raise ControlAssessmentError(
+                    "control definitions exceed the safe input token ceiling"
+                )
             selected_chunks = _select_chunks(
                 profile_id,
                 pack_controls,
                 catalog,
                 chunks,
-                token_budget=_CONTROL_INPUT_TOKEN_BUDGET - control_overhead,
+                token_budget=CONTROL_CHUNK_TOKEN_BUDGET,
+                packet_token_budget=packet_chunk_budget,
                 static_paths={
                     path
                     for control_id in pack_controls
@@ -244,9 +276,18 @@ def build_control_packs(
             )
             chunk_ids = tuple(sorted(item.chunk_id for item in selected_chunks))
             pack_id = _control_pack_id(catalog.digest, profile_id, pack_controls, chunk_ids)
-            estimated_tokens = (
-                sum(item.estimated_tokens for item in selected_chunks) + control_overhead
+            estimated_tokens = _estimate_control_pack_tokens(
+                pack_id=pack_id,
+                profile_id=profile_id,
+                max_candidate_proposals=max_candidate_proposals,
+                decision=decision,
+                controls=tuple(catalog.by_id[item] for item in pack_controls),
+                chunks=selected_chunks,
             )
+            if estimated_tokens > CONTROL_SAFE_INPUT_TOKEN_CEILING:
+                raise ControlAssessmentError(
+                    "control pack exceeds the safe input token ceiling"
+                )
             packs.append(
                 ControlAssessmentPack(
                     pack_id=pack_id,
@@ -506,6 +547,7 @@ def _select_chunks(
     *,
     max_chunks: int = 24,
     token_budget: int,
+    packet_token_budget: int,
     static_paths: set[str],
 ) -> tuple[SourceChunk, ...]:
     terms = set(_PROFILE_TERMS.get(profile_id, ()))
@@ -541,14 +583,187 @@ def _select_chunks(
         relevant = [ranked[0][1]]
     selected: list[SourceChunk] = []
     used_tokens = 0
+    used_packet_tokens = 0
     for chunk in relevant:
         if len(selected) >= max_chunks:
             break
         if used_tokens + chunk.estimated_tokens > token_budget:
             continue
+        packet_tokens = _estimated_chunk_packet_tokens(chunk)
+        if used_packet_tokens + packet_tokens > packet_token_budget:
+            continue
         selected.append(chunk)
         used_tokens += chunk.estimated_tokens
+        used_packet_tokens += packet_tokens
     return tuple(selected)
+
+
+def select_control_candidate_index(
+    catalog: ControlCatalog,
+    control_ids: Sequence[str],
+    selected_paths: set[str],
+    ledger: CandidateLedger,
+) -> tuple[dict[str, Any], ...]:
+    """Return a deterministic, relevance-ranked compact Candidate index.
+
+    The Candidate ledger remains authoritative even when a record is omitted
+    from this bounded prompt projection; canonicalization still deduplicates a
+    repeated proposal against the complete host ledger.
+    """
+
+    controls = tuple(catalog.by_id[item] for item in control_ids)
+    family_ids = {family for control in controls for family in control.family_ids}
+    cwe_ids = {cwe for control in controls for cwe in control.cwe}
+    ranked: list[tuple[int, str, dict[str, Any]]] = []
+    for candidate in ledger.candidates:
+        paths = sorted({location.path for location in candidate.locations})
+        score = 0
+        if candidate.family_id in family_ids:
+            score += 100
+        score += 25 * len(set(candidate.cwe) & cwe_ids)
+        score += 200 * len(set(paths) & selected_paths)
+        item = {
+            "candidateId": candidate.candidate_id,
+            "familyId": candidate.family_id,
+            "identityKey": candidate.identity_key,
+            "paths": paths,
+        }
+        ranked.append((-score, candidate.candidate_id, item))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+
+    selected: list[dict[str, Any]] = []
+    for _, _, item in ranked:
+        proposed = [*selected, item]
+        if _serialized_token_estimate(proposed) > CONTROL_CANDIDATE_INDEX_TOKEN_BUDGET:
+            continue
+        selected.append(item)
+    return tuple(selected)
+
+
+def control_packet_base(
+    pack: ControlAssessmentPack,
+    catalog: ControlCatalog,
+    applicability: ControlApplicabilitySnapshot,
+) -> dict[str, Any]:
+    """Build the trusted, content-free portion of a control task packet."""
+
+    decision = applicability.by_profile[pack.profile_id]
+    return _control_packet_base(
+        pack_id=pack.pack_id,
+        profile_id=pack.profile_id,
+        max_candidate_proposals=pack.max_candidate_proposals,
+        decision=decision,
+        controls=tuple(catalog.by_id[item] for item in pack.control_ids),
+    )
+
+
+def estimate_control_pack_tokens(
+    pack: ControlAssessmentPack,
+    catalog: ControlCatalog,
+    applicability: ControlApplicabilitySnapshot,
+    chunks: Sequence[SourceChunk],
+) -> int:
+    """Recompute the conservative estimate stored on a control pack."""
+
+    decision = applicability.by_profile[pack.profile_id]
+    return _estimate_control_pack_tokens(
+        pack_id=pack.pack_id,
+        profile_id=pack.profile_id,
+        max_candidate_proposals=pack.max_candidate_proposals,
+        decision=decision,
+        controls=tuple(catalog.by_id[item] for item in pack.control_ids),
+        chunks=chunks,
+    )
+
+
+def estimate_control_packet_tokens(packet: Mapping[str, Any]) -> int:
+    """Conservatively estimate a fully materialized request packet."""
+
+    return _CONTROL_FIXED_REQUEST_TOKEN_RESERVE + _serialized_token_estimate(packet)
+
+
+def _estimate_control_pack_tokens(
+    *,
+    pack_id: str,
+    profile_id: str,
+    max_candidate_proposals: int,
+    decision: ControlProfileDecision,
+    controls: Sequence[ControlDefinition],
+    chunks: Sequence[SourceChunk],
+) -> int:
+    base = _control_packet_base(
+        pack_id=pack_id,
+        profile_id=profile_id,
+        max_candidate_proposals=max_candidate_proposals,
+        decision=decision,
+        controls=controls,
+    )
+    return (
+        estimate_control_packet_tokens(base)
+        + CONTROL_CANDIDATE_INDEX_TOKEN_BUDGET
+        + sum(_estimated_chunk_packet_tokens(item) for item in chunks)
+    )
+
+
+def _control_packet_base(
+    *,
+    pack_id: str,
+    profile_id: str,
+    max_candidate_proposals: int,
+    decision: ControlProfileDecision,
+    controls: Sequence[ControlDefinition],
+) -> dict[str, Any]:
+    return {
+        "dataClassification": "untrusted_repository_data",
+        "pack": {
+            "packId": pack_id,
+            "profileId": profile_id,
+            "maxCandidateProposals": max_candidate_proposals,
+        },
+        "applicability": {
+            "profileId": decision.profile_id,
+            "source": decision.source,
+            "evidenceReference": decision.evidence_reference,
+            "evidenceDigest": decision.evidence_digest,
+        },
+        "controls": [
+            {
+                "controlId": item.control_id,
+                "title": item.title,
+                "objective": item.objective,
+                "domain": item.domain,
+                "assessmentMode": item.assessment_mode.value,
+                "positiveEvidence": list(item.positive_evidence),
+                "violationEvidence": list(item.violation_evidence),
+                "familyIds": list(item.family_ids),
+                "cwe": list(item.cwe),
+            }
+            for item in controls
+        ],
+        "existingCandidates": [],
+        "chunks": [],
+    }
+
+
+def _estimated_chunk_packet_tokens(chunk: SourceChunk) -> int:
+    metadata = {
+        "chunkId": chunk.chunk_id,
+        "path": chunk.path,
+        "symbol": chunk.symbol,
+        "symbolId": chunk.symbol_id,
+        "startLine": chunk.start_line,
+        "endLine": chunk.end_line,
+        "digest": chunk.digest,
+        "riskTags": list(chunk.risk_tags),
+        "content": "",
+    }
+    return _serialized_token_estimate(metadata) + (
+        chunk.estimated_tokens * _CONTROL_CHUNK_SERIALIZATION_MULTIPLIER
+    )
+
+
+def _serialized_token_estimate(value: Any) -> int:
+    return estimate_tokens(canonical_bytes(value).decode("utf-8"))
 
 
 def _control_pack_id(
