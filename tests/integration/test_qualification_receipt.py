@@ -303,6 +303,87 @@ def test_complete_aggregate_receipt_is_the_only_model_authorization(
     assert len(verified.matrix_digest) == 64
 
 
+def test_conformance_control_predictions_never_grant_model_qualification(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "provider": "local-vllm",
+        "modelId": "qwen3-8b",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4_k_m",
+        "serverVersion": "vllm-1.0",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    suite = build_fake_qualification_suite(
+        tmp_path / "evidence",
+        candidate_identity=identity,
+        control_provenance="conformance",
+    )
+
+    receipt = seal_aggregate_qualification_receipt(
+        EvalBundleStore(tmp_path / "qualification-bundles"),
+        evidence=AggregateQualificationEvidence(
+            suite.scanner_candidate, suite.capability_pairs
+        ),
+        evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        bootstrap_iterations=100,
+    )
+
+    assert receipt.status is QualificationStatus.NOT_QUALIFIED
+    assert receipt.grants_benchmark_qualification is False
+    assert any("provenance" in reason for reason in receipt.reasons)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    (
+        ({"empty_scanner_fixtures": True}, "fixture evidence must not be empty"),
+        (
+            {
+                "empty_tasks_cell": (
+                    "model-capability-core",
+                    "control_assessment",
+                    32_768,
+                )
+            },
+            "task evidence must not be empty",
+        ),
+    ),
+)
+def test_empty_summary_only_rows_cannot_grant_qualification(
+    tmp_path: Path,
+    change: dict[str, object],
+    message: str,
+) -> None:
+    identity = {
+        "provider": "local-vllm",
+        "modelId": "qwen3-8b",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4_k_m",
+        "serverVersion": "vllm-1.0",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    suite = build_fake_qualification_suite(
+        tmp_path / "evidence",
+        candidate_identity=identity,
+        **change,
+    )
+
+    with pytest.raises(QualificationReceiptError, match=message):
+        seal_aggregate_qualification_receipt(
+            EvalBundleStore(tmp_path / "qualification-bundles"),
+            evidence=AggregateQualificationEvidence(
+                suite.scanner_candidate, suite.capability_pairs
+            ),
+            evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+            bootstrap_iterations=100,
+        )
+
+
 @pytest.mark.parametrize(
     ("suite_change", "message"),
     (
@@ -528,6 +609,56 @@ def test_aggregate_rejects_control_counts_that_do_not_recompute_from_trials(
     pairs[pair_index] = (verify_bundle(forged_ref.path), reference)
 
     with pytest.raises(QualificationReceiptError, match="do not match its trials"):
+        seal_aggregate_qualification_receipt(
+            EvalBundleStore(tmp_path / "qualification-bundles"),
+            evidence=AggregateQualificationEvidence(
+                suite.scanner_candidate, tuple(pairs)
+            ),
+            evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+            bootstrap_iterations=100,
+        )
+
+
+def test_receipt_rejects_resealed_control_packet_digest_not_in_trust_root(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "provider": "local",
+        "modelId": "local-model",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4",
+        "serverVersion": "server-1",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    suite = build_fake_qualification_suite(
+        tmp_path / "evidence", candidate_identity=identity
+    )
+    pairs = list(suite.capability_pairs)
+    pair_index = next(
+        index
+        for index, (candidate, _reference) in enumerate(pairs)
+        if candidate.manifest["phase"] == "control_assessment"
+    )
+    candidate, reference = pairs[pair_index]
+    forged_manifest = {
+        key: value
+        for key, value in candidate.manifest.items()
+        if key not in {"bundleId", "artifacts"}
+    }
+    forged_documents = deepcopy(dict(candidate.documents))
+    evidence = forged_documents["control-evidence.json"]
+    assert isinstance(evidence, dict)
+    trials = evidence["trials"]
+    assert isinstance(trials, list)
+    trials[0]["rows"][0]["packetDigest"] = "f" * 64
+    forged_ref = EvalBundleStore(tmp_path / "forged-packet").seal(
+        forged_manifest, forged_documents
+    )
+    pairs[pair_index] = (verify_bundle(forged_ref.path), reference)
+
+    with pytest.raises(QualificationReceiptError, match="trusted packet manifest"):
         seal_aggregate_qualification_receipt(
             EvalBundleStore(tmp_path / "qualification-bundles"),
             evidence=AggregateQualificationEvidence(

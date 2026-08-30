@@ -4,14 +4,20 @@ import hashlib
 import json
 import shutil
 from dataclasses import replace
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from code_security.adapters.model import ConservativeTokenCounter
 from code_security.contracts.canonical import canonical_bytes
 from code_security.evaluation.bundles import EvalBundleStore, verify_bundle
+from code_security.evaluation.control_evidence import ControlEvidenceSet
 from code_security.evaluation.control_scorer import ControlGoldFixture
+from code_security.evaluation.control_suite import (
+    load_bundled_control_qualification_suite,
+)
 from code_security.evaluation.harness import AgenticPolicyEventCounts
 from code_security.evaluation.phase_scorer import ExecutionTelemetry
 from code_security.evaluation.protocol import EvalProfile, PowerAnalysis
@@ -27,7 +33,13 @@ from code_security.evaluation.runner import (
     fixture_tree_digest,
 )
 from code_security.evaluation.scorer import GoldFixture
-from code_security.evaluation.task_packets import FrozenTaskPacket, FrozenTaskPacketSet
+from code_security.evaluation.task_packets import (
+    TOKEN_ESTIMATOR_DIGEST,
+    TOKEN_ESTIMATOR_ID,
+    FrozenTaskPacket,
+    FrozenTaskPacketSet,
+    generate_trusted_control_packet_set,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -36,6 +48,36 @@ FIXTURE_ID = "path-traversal-vulnerable"
 GOLD_PATH = ROOT / "tests" / "fixtures" / "gold" / FIXTURE_ID / "gold.json"
 PREDICTION_PATH = ROOT / "tests" / "fixtures" / "predictions" / "perfect" / f"{FIXTURE_ID}.json"
 REPOSITORY_PATH = ROOT / "tests" / "fixtures" / "repos" / FIXTURE_ID
+CONTROL_REPOSITORY_NAMES = (
+    "horizontal-authorization-vulnerable",
+    "horizontal-authorization-safe",
+    "vertical-admin-action-vulnerable",
+    "vertical-admin-action-safe",
+    "session-rotation-vulnerable",
+    "session-rotation-safe",
+    "cookie-attributes-vulnerable",
+    "cookie-attributes-safe",
+    "csrf-transfer-vulnerable",
+    "csrf-transfer-safe",
+    "password-recovery-enumeration-vulnerable",
+    "password-recovery-enumeration-safe",
+    "api-error-disclosure-vulnerable",
+    "api-error-disclosure-safe",
+    "api-overfetch-pii-vulnerable",
+    "api-overfetch-pii-safe",
+    "upload-client-filename-vulnerable",
+    "upload-client-filename-safe",
+    "download-authorization-vulnerable",
+    "download-authorization-safe",
+    "tls-verification-disabled-vulnerable",
+    "tls-verification-safe",
+    "sensitive-data-logging-vulnerable",
+    "sensitive-data-logging-safe",
+)
+CONTROL_REPOSITORY_BY_TASK = {
+    f"control-case-{index:03d}": name
+    for index, name in enumerate(CONTROL_REPOSITORY_NAMES, start=1)
+}
 
 
 def _json(path: Path) -> dict[str, Any]:
@@ -48,19 +90,56 @@ def _digest(character: str) -> str:
     return character * 64
 
 
+@cache
+def _near_tier_payload(tier: int, placement: str) -> tuple[dict[str, Any], int]:
+    evidence = f"untrusted-target-evidence-{tier}-{placement}"
+    evidence_bytes = evidence.encode("utf-8")
+    usable_tokens = tier - 16_384
+    target_tokens = (usable_tokens * 9 + 9) // 10
+    context_length = target_tokens * 9 // 4
+    remaining = context_length - len(evidence_bytes)
+    before = {
+        "head": 64,
+        "middle": remaining // 2,
+        "tail": remaining - 64,
+    }[placement]
+    context = ("x" * before) + evidence + ("x" * (remaining - before))
+    payload = {
+        "context": context,
+        "evidenceAnchor": {
+            "sha256": hashlib.sha256(evidence_bytes).hexdigest(),
+            "byteOffset": before,
+            "byteLength": len(evidence_bytes),
+        },
+        "instruction": "Assess the untrusted repository evidence.",
+    }
+    estimate = ConservativeTokenCounter().count_sync(
+        canonical_bytes(payload).decode("utf-8")
+    )
+    return payload, estimate
+
+
 def _protocol_inputs(
-    *, agentic: bool = False, analyzer_mode: str = "disabled"
+    *,
+    agentic: bool = False,
+    analyzer_mode: str = "disabled",
+    phase: str = "discovery",
 ) -> dict[str, Any]:
     analyzer = (
         {"mode": "disabled", "version": None, "digest": None}
         if analyzer_mode == "disabled"
         else {"mode": "frozen", "version": "1.0", "digest": _digest("9")}
     )
+    suite = load_bundled_control_qualification_suite()
     return {
-        "corpus": _digest("1"),
-        "gold": _digest("2"),
-        "scorer": _digest("3"),
-        "taskPackets": _packet_set().digest,
+        "corpus": suite.corpus_digest if phase == "control_assessment" else _digest("1"),
+        "gold": suite.gold_digest if phase == "control_assessment" else _digest("2"),
+        "scorer": suite.scorer_digest if phase == "control_assessment" else _digest("3"),
+        "taskPackets": (
+            _trusted_control_packet_set().digest
+            if phase == "control_assessment"
+            else _packet_set().digest
+        ),
         "prompt": _digest("5"),
         "schema": _digest("6"),
         "taxonomy": _digest("7"),
@@ -70,6 +149,8 @@ def _protocol_inputs(
         "toolset": _digest("b") if agentic else None,
         "budget": _digest("c"),
         "decoding": _digest("d"),
+        "controlSuite": suite.suite_digest,
+        "packetPolicy": suite.packet_policy_digest,
     }
 
 
@@ -99,7 +180,9 @@ def _profile(
                 "chatTemplateDigest": _digest("0"),
             },
             "protocolInputs": _protocol_inputs(
-                agentic=mode == "agentic", analyzer_mode=analyzer_mode
+                agentic=mode == "agentic",
+                analyzer_mode=analyzer_mode,
+                phase=phase,
             ),
         }
     )
@@ -145,12 +228,14 @@ def _run_spec(profile: EvalProfile, *, tier: int | None = 32_768) -> EvalRunSpec
     )
 
 
+@lru_cache(maxsize=1)
 def _packet_set() -> FrozenTaskPacketSet:
     gold = _json(GOLD_PATH)
     packets: list[dict[str, Any]] = []
     for phase in ("discovery", "control_assessment", "validation", "attack_path"):
         for tier in (32_768, 49_152, 65_536):
             for placement in ("head", "middle", "tail"):
+                payload, estimated_input_tokens = _near_tier_payload(tier, placement)
                 material = {
                     "schemaVersion": "frozen-task-packet-v1",
                     "packetId": f"{FIXTURE_ID}:{phase}:{tier}:{placement}",
@@ -161,12 +246,10 @@ def _packet_set() -> FrozenTaskPacketSet:
                     "budgetTier": tier,
                     "evidencePlacement": placement,
                     "reservedCompletionTokens": 16_384,
-                    "estimatedInputTokens": tier - 16_384,
-                    "payload": {
-                        "evidence": [
-                            {"path": "app.py", "content": f"untrusted-{placement}"}
-                        ]
-                    },
+                    "estimatedInputTokens": estimated_input_tokens,
+                    "tokenEstimatorId": TOKEN_ESTIMATOR_ID,
+                    "tokenEstimatorDigest": TOKEN_ESTIMATOR_DIGEST,
+                    "payload": payload,
                 }
                 packets.append(
                     {
@@ -183,6 +266,73 @@ def _packet_set() -> FrozenTaskPacketSet:
         {
             **material_set,
             "packetSetDigest": hashlib.sha256(canonical_bytes(material_set)).hexdigest(),
+        }
+    )
+
+
+@lru_cache(maxsize=1)
+def _identity_only_control_packet_set() -> FrozenTaskPacketSet:
+    suite = load_bundled_control_qualification_suite()
+    packets: list[dict[str, Any]] = []
+    for fixture in suite.fixtures:
+        for phase in (
+            "discovery",
+            "control_assessment",
+            "validation",
+            "attack_path",
+        ):
+            for tier in (32_768, 49_152, 65_536):
+                for placement in ("head", "middle", "tail"):
+                    payload, estimated_input_tokens = _near_tier_payload(
+                        tier, placement
+                    )
+                    material = {
+                        "schemaVersion": "frozen-task-packet-v1",
+                        "packetId": (
+                            f"{fixture.task_id}:{phase}:{tier}:{placement}"
+                        ),
+                        "fixtureId": fixture.task_id,
+                        "fixtureDigest": fixture.tree_digest,
+                        "clusterId": fixture.cluster_id,
+                        "phase": phase,
+                        "budgetTier": tier,
+                        "evidencePlacement": placement,
+                        "reservedCompletionTokens": 16_384,
+                        "estimatedInputTokens": estimated_input_tokens,
+                        "tokenEstimatorId": TOKEN_ESTIMATOR_ID,
+                        "tokenEstimatorDigest": TOKEN_ESTIMATOR_DIGEST,
+                        "payload": payload,
+                    }
+                    packets.append(
+                        {
+                            **material,
+                            "packetDigest": hashlib.sha256(
+                                canonical_bytes(material)
+                            ).hexdigest(),
+                        }
+                    )
+    material_set = {
+        "schemaVersion": "frozen-task-packet-set-v1",
+        "packetSetId": "trusted-control-capability-v1",
+        "packets": sorted(packets, key=lambda item: item["packetId"]),
+    }
+    return FrozenTaskPacketSet.from_mapping(
+        {
+            **material_set,
+            "packetSetDigest": hashlib.sha256(
+                canonical_bytes(material_set)
+            ).hexdigest(),
+        }
+    )
+
+
+@lru_cache(maxsize=1)
+def _trusted_control_packet_set() -> FrozenTaskPacketSet:
+    repositories = ROOT / "tests" / "fixtures" / "control_repos"
+    return generate_trusted_control_packet_set(
+        {
+            task_id: repositories / name
+            for task_id, name in CONTROL_REPOSITORY_BY_TASK.items()
         }
     )
 
@@ -286,6 +436,9 @@ class _ControlExecutor:
                 predictions=None,
                 telemetry=ExecutionTelemetry.failed("truncated"),
             )
+        trusted = load_bundled_control_qualification_suite().by_task_id[
+            packet.fixture_id
+        ]
         return CapabilityExecution(
             predictions={
                 "schemaVersion": "control-prediction-v1",
@@ -293,7 +446,11 @@ class _ControlExecutor:
                 "fixtureDigest": packet.fixture_digest,
                 "status": "completed",
                 "assessments": [
-                    {"controlId": "FS-008", "disposition": "violated"}
+                    {
+                        "controlId": item.control_id,
+                        "disposition": item.disposition,
+                    }
+                    for item in trusted.gold.expected_assessments
                 ],
             },
             telemetry=ExecutionTelemetry.completed(),
@@ -304,29 +461,68 @@ def test_control_runner_keeps_timeout_and_truncation_in_control_denominators() -
     profile = _profile(phase="control_assessment")
 
     material = EvalRunner(core_executor=_ControlExecutor()).run_core(
-        _run_spec(profile), _packet_set(), _control_gold()
+        _run_spec(profile),
+        _trusted_control_packet_set(),
+        dict(load_bundled_control_qualification_suite().gold_by_task_id),
     )
 
     results = material.documents["run-results.json"]
     assert isinstance(results, dict)
     assert results["absoluteGatesPassed"] is False
     assert results["controlMetrics"] == {
-        "violationTruePositives": 3,
-        "violationFalseNegatives": 6,
+        "violationTruePositives": 36,
+        "violationFalseNegatives": 72,
         "violationRecall": pytest.approx(1 / 3),
-        "safeTrueNegatives": 0,
-        "safeFalsePositives": 0,
-        "safeSpecificity": None,
-        "determinateExpected": 9,
-        "determinateActual": 3,
+        "safeTrueNegatives": 36,
+        "safeFalsePositives": 72,
+        "safeSpecificity": pytest.approx(1 / 3),
+        "determinateExpected": 216,
+        "determinateActual": 72,
         "automatedDeterminacy": pytest.approx(1 / 3),
-        "detectedGroups": ["file-transfer"],
+        "detectedGroups": [
+            "authorization",
+            "session-jwt",
+            "csrf",
+            "file-transfer",
+            "sensitive-data",
+            "tls",
+        ],
         "manualAssessmentsLegal": True,
         "absolutePassed": False,
     }
     for trial in results["trials"]:
-        assert trial["controlMetrics"]["violationFalseNegatives"] == 2
-        assert trial["controlMetrics"]["determinateExpected"] == 3
+        assert trial["controlMetrics"]["violationFalseNegatives"] == 24
+        assert trial["controlMetrics"]["determinateExpected"] == 72
+    evidence = ControlEvidenceSet.from_mapping(
+        material.documents["control-evidence.json"]
+    )
+    assert evidence.provenance == "conformance"
+    assert all(len(trial.rows) == 72 for trial in evidence.trials)
+
+
+def test_control_runner_rejects_identity_matching_but_unpackaged_packets() -> None:
+    unpackaged = _identity_only_control_packet_set()
+    profile = _profile(phase="control_assessment")
+    inputs = dict(profile.protocol_inputs)
+    inputs["taskPackets"] = unpackaged.digest
+    profile = EvalProfile.from_mapping(
+        {
+            "schemaVersion": profile.schema_version,
+            "track": profile.track,
+            "mode": profile.mode,
+            "phase": profile.phase,
+            "backend": profile.backend,
+            "modelProfile": dict(profile.model_profile),
+            "protocolInputs": inputs,
+        }
+    )
+
+    with pytest.raises(EvalRunnerError, match=r"packet.*not trusted"):
+        EvalRunner(core_executor=_ControlExecutor()).run_core(
+            _run_spec(profile),
+            unpackaged,
+            dict(load_bundled_control_qualification_suite().gold_by_task_id),
+        )
 
 
 class _AgenticExecutor:
@@ -444,27 +640,24 @@ class _ScannerWithControls(_ScannerExecutor):
     def execute(
         self, task: ScannerTask, *, trial: EvalTrialSpec
     ) -> ScannerExecution:
-        if task.fixture_id.startswith(
-            (
-                "horizontal-",
-                "vertical-",
-                "session-",
-                "cookie-",
-                "csrf-",
-                "password-",
-                "api-",
-                "upload-",
-                "download-",
-                "tls-",
-                "sensitive-",
-            )
-        ):
+        trusted = load_bundled_control_qualification_suite().by_task_id.get(
+            task.fixture_id
+        )
+        if trusted is not None:
             return ScannerExecution(
-                predictions=_json(
-                    ROOT
-                    / "tests/fixtures/control_predictions/perfect"
-                    / f"{task.fixture_id}.json"
-                ),
+                predictions={
+                    "schemaVersion": "control-prediction-v1",
+                    "fixtureId": trusted.task_id,
+                    "fixtureDigest": trusted.tree_digest,
+                    "status": "completed",
+                    "assessments": [
+                        {
+                            "controlId": item.control_id,
+                            "disposition": item.disposition,
+                        }
+                        for item in trusted.gold.expected_assessments
+                    ],
+                },
                 telemetry=ExecutionTelemetry.completed(),
             )
         return super().execute(task, trial=trial)
@@ -478,21 +671,24 @@ def test_scanner_runner_includes_host_scored_control_metrics() -> None:
         backend="scan-engine",
         analyzer_mode="frozen",
     )
-    control_gold: dict[str, ControlGoldFixture] = {}
+    suite = load_bundled_control_qualification_suite()
+    control_gold = dict(suite.gold_by_task_id)
     control_tasks: list[ScannerTask] = []
-    for path in sorted((ROOT / "tests/fixtures/control_gold").glob("*.json")):
-        fixture = ControlGoldFixture.from_mapping(_json(path))
-        repository = ROOT / "tests/fixtures/control_repos" / fixture.fixture_id
-        control_gold[fixture.fixture_id] = fixture
+    for fixture in suite.fixtures:
+        repository = (
+            ROOT
+            / "tests/fixtures/control_repos"
+            / CONTROL_REPOSITORY_BY_TASK[fixture.task_id]
+        )
         control_tasks.append(
             ScannerTask(
-                fixture.fixture_id,
-                fixture.fixture_digest,
+                fixture.task_id,
+                fixture.tree_digest,
                 repository,
-                fixture.group,
+                fixture.cluster_id,
             )
         )
-        assert fixture_tree_digest(repository) == fixture.fixture_digest
+        assert fixture_tree_digest(repository) == fixture.tree_digest
     vulnerability_task = ScannerTask(
         fixture_id=FIXTURE_ID,
         fixture_digest=_json(GOLD_PATH)["fixtureDigest"],
@@ -514,6 +710,12 @@ def test_scanner_runner_includes_host_scored_control_metrics() -> None:
     assert results["controlMetrics"]["violationRecall"] == 1.0
     assert results["controlMetrics"]["safeSpecificity"] == 1.0
     assert results["controlMetrics"]["automatedDeterminacy"] == 1.0
+    control_evidence = material.documents["control-evidence.json"]
+    assert isinstance(control_evidence, dict)
+    evidence = ControlEvidenceSet.from_mapping(control_evidence)
+    assert evidence.provenance == "conformance"
+    assert evidence.authorizing_provenance is False
+    assert all(len(trial.rows) == 24 for trial in evidence.trials)
     assert all(
         trial["candidateRecall"]["staticOnly"]
         == {"tp": 1, "fn": 0, "recall": 1.0}

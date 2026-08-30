@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from code_security.contracts.canonical import canonical_bytes
 from code_security.evaluation.bundles import EvalBundleStore, VerifiedEvalBundle, verify_bundle
+from code_security.evaluation.control_evidence import ControlEvidenceSet
+from code_security.evaluation.control_suite import (
+    load_bundled_control_qualification_suite,
+)
 from code_security.evaluation.protocol import EvalProfile
 from tests.contract.test_eval_manifest_v2 import manifest
 
@@ -47,6 +53,9 @@ def build_fake_qualification_suite(
     scanner_candidate_evidence: bool = True,
     reference_mutable_alias: bool = False,
     reference_max_age_days: int | None = None,
+    control_provenance: str = "external_execution",
+    empty_scanner_fixtures: bool = False,
+    empty_tasks_cell: tuple[str, str, int] | None = None,
 ) -> FakeQualificationSuite:
     scanner = _scanner_bundle(
         root / "scanner",
@@ -55,6 +64,8 @@ def build_fake_qualification_suite(
         candidate_evidence=scanner_candidate_evidence,
         control_passed=scanner_control_passed,
         claimed_passed=scanner_claimed_passed,
+        control_provenance=control_provenance,
+        empty_fixtures=empty_scanner_fixtures,
     )
     pairs: list[tuple[VerifiedEvalBundle, VerifiedEvalBundle]] = []
     for track, mode, backend in CAPABILITY_TRACKS:
@@ -80,6 +91,8 @@ def build_fake_qualification_suite(
                     metric=0.70 if key == metric_failure_cell else 0.90,
                     control_metric=(0.89 if key == control_gate_failure_cell else None),
                     required_clusters=3 if key == insufficient_power_cell else 2,
+                    control_provenance=control_provenance,
+                    empty_tasks=key == empty_tasks_cell,
                 )
                 reference = _capability_bundle(
                     root / "references" / track / phase / str(tier),
@@ -109,6 +122,8 @@ def build_fake_qualification_suite(
                     execution_mismatch=key == wrong_reference_execution_cell,
                     mutable_alias=reference_mutable_alias,
                     max_baseline_age_days=reference_max_age_days,
+                    control_provenance=control_provenance,
+                    empty_tasks=key == empty_tasks_cell,
                 )
                 pairs.append((candidate, reference))
     return FakeQualificationSuite(scanner, tuple(pairs))
@@ -134,16 +149,31 @@ def _scanner_bundle(
     candidate_evidence: bool,
     control_passed: bool,
     claimed_passed: bool | None,
+    control_provenance: str,
+    empty_fixtures: bool,
 ) -> VerifiedEvalBundle:
     value = manifest(track="scanner-e2e")
     value.pop("bundleId")
     value.pop("artifacts")
     value["modelProfile"] = dict(identity)
+    suite = load_bundled_control_qualification_suite()
+    value["protocolInputs"] = {
+        **value["protocolInputs"],
+        "controlSuite": suite.suite_digest,
+        "packetPolicy": suite.packet_policy_digest,
+    }
     profile = EvalProfile.from_mapping(_profile_document(value))
     value["benchmarkProtocolId"] = profile.benchmark_protocol_id
-    control_metric = 1.0 if control_passed else 0.0
-    trial_control_metrics = _control_metrics(control_metric)
-    aggregate_control_metrics = _control_metrics(control_metric, multiplier=3)
+    control_evidence = _control_evidence_document(
+        target="scanner",
+        tier=None,
+        packet_set_digest=None,
+        provenance=control_provenance,
+        passed=control_passed,
+    )
+    parsed_control_evidence = ControlEvidenceSet.from_mapping(control_evidence)
+    trial_control_metrics = parsed_control_evidence.trials[0].score.to_mapping()
+    aggregate_control_metrics = parsed_control_evidence.score.to_mapping()
     declared_passed = (
         passed and control_passed if claimed_passed is None else claimed_passed
     )
@@ -155,7 +185,21 @@ def _scanner_bundle(
             "candidateEvidenceComplete": candidate_evidence,
             "candidateRecall": _candidate_recall(3) if candidate_evidence else None,
             "controlMetrics": trial_control_metrics,
-            "fixtures": [],
+            "fixtures": [] if empty_fixtures else [
+                {
+                    "fixtureId": "scanner-case-1",
+                    "clusterId": "repo-1",
+                    "execution": {
+                        "status": "completed",
+                        "schemaAttempts": 1,
+                        "firstSchemaSuccess": True,
+                        "truncated": False,
+                    },
+                    "metrics": {},
+                    "candidateEvidenceComplete": candidate_evidence,
+                    "candidateRecall": _candidate_recall(3),
+                }
+            ],
         }
         for index, seed in ((1, 101), (2, 202), (3, 303))
     ]
@@ -176,6 +220,7 @@ def _scanner_bundle(
                 "telemetry": {},
                 "trials": trials,
             },
+            "control-evidence.json": control_evidence,
         },
     )
     return verify_bundle(sealed.path)
@@ -206,6 +251,8 @@ def _capability_bundle(
     required_clusters: int = 2,
     mutable_alias: bool = False,
     max_baseline_age_days: int | None = None,
+    control_provenance: str = "external_execution",
+    empty_tasks: bool = False,
 ) -> VerifiedEvalBundle:
     value = manifest(track=track)
     value.pop("bundleId")
@@ -219,7 +266,18 @@ def _capability_bundle(
     value["protocolInputs"] = {
         **value["protocolInputs"],
         "budget": "5" * 64 if protocol_mismatch else _tier_digest(tier),
+        "controlSuite": load_bundled_control_qualification_suite().suite_digest,
+        "packetPolicy": load_bundled_control_qualification_suite().packet_policy_digest,
     }
+    if phase == "control_assessment":
+        suite = load_bundled_control_qualification_suite()
+        value["protocolInputs"] = {
+            **value["protocolInputs"],
+            "corpus": suite.corpus_digest,
+            "gold": suite.gold_digest,
+            "scorer": suite.scorer_digest,
+            "taskPackets": suite.trusted_packet_set_digest,
+        }
     value["modelProfile"] = dict(identity)
     if execution_mismatch:
         value["decoding"] = {**value["decoding"], "maxSchemaRetries": 1}
@@ -257,6 +315,35 @@ def _capability_bundle(
             for index, seed in ((1, 101), (2, 202), (3, 303))
         ],
     }
+    control_evidence = (
+        _control_evidence_document(
+            target="capability",
+            tier=tier,
+            packet_set_digest=str(value["protocolInputs"]["taskPackets"]),
+            provenance=control_provenance,
+            passed=control_metric_value >= 0.9,
+        )
+        if phase == "control_assessment"
+        else None
+    )
+    parsed_control_evidence = (
+        ControlEvidenceSet.from_mapping(control_evidence)
+        if control_evidence is not None
+        else None
+    )
+    if parsed_control_evidence is not None:
+        for trial, evidence_trial in zip(
+            trial_bundle["trials"], parsed_control_evidence.trials, strict=True
+        ):
+            evidence_metrics = {
+                "control_violation_recall": evidence_trial.score.violation_recall,
+                "control_safe_specificity": evidence_trial.score.safe_specificity,
+                "control_automated_determinacy": (
+                    evidence_trial.score.automated_determinacy
+                ),
+            }
+            for cluster in trial["clusters"]:
+                cluster["metrics"] = evidence_metrics
     documents: dict[str, object] = {
         "profile.json": _profile_document(value),
         "trial-bundle.json": trial_bundle,
@@ -265,22 +352,61 @@ def _capability_bundle(
             "absoluteGatesPassed": True,
             **(
                 {
-                    "controlMetrics": _control_metrics(
-                        control_metric_value, multiplier=3
-                    ),
+                    "controlMetrics": parsed_control_evidence.score.to_mapping(),
                     "trials": [
                         {
                             "trialId": f"trial-{index}",
-                            "controlMetrics": _control_metrics(control_metric_value),
+                            "seed": {1: 101, 2: 202, 3: 303}[index],
+                            "controlMetrics": parsed_control_evidence.trials[
+                                index - 1
+                            ].score.to_mapping(),
+                            "tasks": [] if empty_tasks else [
+                                {
+                                    "packetId": row.packet_id,
+                                    "fixtureId": row.task_id,
+                                    "clusterId": row.cluster_id,
+                                    "execution": {
+                                        "status": row.execution.status,
+                                        "schemaAttempts": row.execution.schema_attempts,
+                                        "firstSchemaSuccess": row.execution.first_schema_success,
+                                        "truncated": row.execution.truncated,
+                                    },
+                                }
+                                for row in parsed_control_evidence.trials[index - 1].rows
+                            ],
                         }
                         for index in (1, 2, 3)
                     ],
                 }
                 if phase == "control_assessment"
-                else {}
+                else {
+                    "trials": [
+                        {
+                            "trialId": f"trial-{index}",
+                            "seed": seed,
+                            "tasks": [] if empty_tasks else [
+                                {
+                                    "packetId": f"task-{cluster_id}",
+                                    "fixtureId": f"fixture-{cluster_id}",
+                                    "clusterId": cluster_id,
+                                    "execution": {
+                                        "status": "completed",
+                                        "schemaAttempts": 1,
+                                        "firstSchemaSuccess": True,
+                                        "truncated": False,
+                                    },
+                                }
+                                for cluster_id in ("repo-1", "repo-2")
+                            ],
+                        }
+                        for index, seed in ((1, 101), (2, 202), (3, 303))
+                    ]
+                }
             ),
         },
     }
+    if control_evidence is not None:
+        documents["control-evidence.json"] = control_evidence
     if kind == "candidate":
         documents["power-analysis.json"] = {
             "schemaVersion": "power-analysis-v1",
@@ -330,31 +456,100 @@ def _metrics(phase: str, value: float = 0.9) -> dict[str, float]:
     return {"attack_path_recall": value, "severity_accuracy": value}
 
 
-def _control_metrics(value: float, *, multiplier: int = 1) -> dict[str, object]:
-    denominator = 100 * multiplier
-    successes = round(value * denominator)
-    failures = denominator - successes
-    passed = value >= 0.9
+def _control_evidence_document(
+    *,
+    target: str,
+    tier: int | None,
+    packet_set_digest: str | None,
+    provenance: str,
+    passed: bool,
+) -> dict[str, object]:
+    suite = load_bundled_control_qualification_suite()
+    trials: list[dict[str, object]] = []
+    for trial_id, seed in (("trial-1", 101), ("trial-2", 202), ("trial-3", 303)):
+        rows: list[dict[str, object]] = []
+        for fixture in suite.fixtures:
+            placements = (None,) if target == "scanner" else ("head", "middle", "tail")
+            for placement in placements:
+                prediction = {
+                    "schemaVersion": "control-prediction-v1",
+                    "fixtureId": fixture.task_id,
+                    "fixtureDigest": fixture.tree_digest,
+                    "status": "completed" if passed else "empty_output",
+                    "assessments": (
+                        [
+                            {
+                                "controlId": assessment.control_id,
+                                "disposition": assessment.disposition,
+                            }
+                            for assessment in fixture.gold.expected_assessments
+                        ]
+                        if passed
+                        else []
+                    ),
+                }
+                execution = {
+                    "status": "completed" if passed else "failed",
+                    "schemaAttempts": 1,
+                    "firstSchemaSuccess": passed,
+                    "truncated": False,
+                }
+                row: dict[str, object] = {
+                    "taskId": fixture.task_id,
+                    "clusterId": fixture.cluster_id,
+                    "treeDigest": fixture.tree_digest,
+                    "execution": execution,
+                    "prediction": prediction,
+                    "requestDigest": hashlib.sha256(
+                        canonical_bytes(
+                            {
+                                "trialId": trial_id,
+                                "taskId": fixture.task_id,
+                                "placement": placement,
+                            }
+                        )
+                    ).hexdigest(),
+                }
+                if placement is not None:
+                    assert tier is not None
+                    packet = suite.trusted_packets_by_key[
+                        (
+                            fixture.task_id,
+                            "control_assessment",
+                            tier,
+                            placement,
+                        )
+                    ]
+                    row.update(
+                        {
+                            "packetId": packet.packet_id,
+                            "packetDigest": packet.packet_digest,
+                            "evidencePlacement": placement,
+                            "estimatedInputTokens": packet.estimated_input_tokens,
+                            "tokenEstimatorId": "conservative-token-estimator-v1",
+                            "tokenEstimatorDigest": (
+                                "d555621ebab24f1d1e559e2d1c2375b475c60ed3c5d9991e9c2cd3cab52d88b8"
+                            ),
+                            "contextTokens": packet.context_tokens,
+                            "evidenceOffsetTokens": packet.evidence_offset_tokens,
+                            "evidenceTokens": packet.evidence_tokens,
+                        }
+                    )
+                rows.append(row)
+        trials.append({"trialId": trial_id, "seed": seed, "rows": rows})
     return {
-        "violationTruePositives": successes,
-        "violationFalseNegatives": failures,
-        "violationRecall": value,
-        "safeTrueNegatives": successes,
-        "safeFalsePositives": failures,
-        "safeSpecificity": value,
-        "determinateExpected": denominator,
-        "determinateActual": successes,
-        "automatedDeterminacy": value,
-        "detectedGroups": [
-            "authorization",
-            "session-jwt",
-            "csrf",
-            "file-transfer",
-            "sensitive-data",
-            "tls",
-        ],
-        "manualAssessmentsLegal": True,
-        "absolutePassed": passed,
+        "schemaVersion": "control-evidence-v1",
+        "target": target,
+        "phase": "full" if target == "scanner" else "control_assessment",
+        "budgetTier": tier,
+        "suiteDigest": suite.suite_digest,
+        "corpusDigest": suite.corpus_digest,
+        "goldDigest": suite.gold_digest,
+        "scorerDigest": suite.scorer_digest,
+        "packetPolicyDigest": suite.packet_policy_digest,
+        "packetSetDigest": packet_set_digest,
+        "provenance": provenance,
+        "trials": trials,
     }
 
 

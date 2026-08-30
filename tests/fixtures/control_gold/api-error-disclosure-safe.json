@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-gold-v1",
-  "fixtureId": "api-error-disclosure-safe",
+  "fixtureId": "control-case-014",
   "fixtureDigest": "0cd017b9a1462190ac29c327dd1d3a29a9db59198714d4e41374d94ac3ab623e",
   "safe": true,
   "group": "sensitive-data",

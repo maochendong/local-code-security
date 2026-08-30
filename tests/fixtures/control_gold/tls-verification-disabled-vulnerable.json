@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-gold-v1",
-  "fixtureId": "tls-verification-disabled-vulnerable",
+  "fixtureId": "control-case-021",
   "fixtureDigest": "e0e7af59177b0ef555df8755cf9f2701997238916147a041ddb69b25d9c9bf7c",
   "safe": false,
   "group": "tls",

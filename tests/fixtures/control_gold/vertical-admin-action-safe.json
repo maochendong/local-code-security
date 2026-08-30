@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-gold-v1",
-  "fixtureId": "vertical-admin-action-safe",
+  "fixtureId": "control-case-004",
   "fixtureDigest": "3a42df85e8f146dd3e8d6a7b9e03f9dd1bfebf36a94fa41b6ef52471515652a9",
   "safe": true,
   "group": "authorization",

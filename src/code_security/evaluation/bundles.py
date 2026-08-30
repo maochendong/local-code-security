@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
@@ -37,6 +38,8 @@ _SENSITIVE_KEYS: Final = frozenset(
     }
 )
 _SENSITIVE_PATH_TOKENS: Final = ("rawprompt", "rawresponse", "providerresponse")
+_MAX_MANIFEST_BYTES: Final = 1024 * 1024
+_MAX_ARTIFACT_BYTES: Final = 64 * 1024 * 1024
 
 
 class EvalBundleError(ValueError):
@@ -116,6 +119,19 @@ class EvalBundleStore:
             _write_file(staging / MANIFEST_NAME, manifest_bytes)
             for relative, content in encoded_documents.items():
                 _write_file(staging.joinpath(*PurePosixPath(relative).parts), content)
+            _verify_staged_file(
+                staging / MANIFEST_NAME,
+                manifest_bytes,
+                "evaluation bundle manifest",
+                maximum_bytes=_MAX_MANIFEST_BYTES,
+            )
+            for relative, content in encoded_documents.items():
+                _verify_staged_file(
+                    staging.joinpath(*PurePosixPath(relative).parts),
+                    content,
+                    f"evaluation artifact {relative!r}",
+                    maximum_bytes=_MAX_ARTIFACT_BYTES,
+                )
             _seal_permissions(staging)
             try:
                 os.rename(staging, destination)
@@ -142,7 +158,11 @@ def verify_bundle(path: Path) -> VerifiedEvalBundle:
     manifest_path = root / MANIFEST_NAME
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise EvalBundleError("evaluation bundle manifest is missing or unsafe")
-    manifest_bytes = manifest_path.read_bytes()
+    manifest_bytes, _ = _read_regular_file(
+        manifest_path,
+        "evaluation bundle manifest",
+        maximum_bytes=_MAX_MANIFEST_BYTES,
+    )
     try:
         raw_manifest = json.loads(manifest_bytes)
     except (UnicodeError, json.JSONDecodeError) as exc:
@@ -173,10 +193,15 @@ def verify_bundle(path: Path) -> VerifiedEvalBundle:
         candidate = root.joinpath(*PurePosixPath(relative).parts)
         if candidate.is_symlink() or not candidate.is_file():
             raise EvalBundleError(f"evaluation artifact {relative!r} is missing or unsafe")
-        content = candidate.read_bytes()
+        content, actual_digest = _read_regular_file(
+            candidate,
+            f"evaluation artifact {relative!r}",
+            maximum_bytes=_MAX_ARTIFACT_BYTES,
+            expected_size=int(row["size"]),
+        )
         if len(content) != row["size"]:
             raise EvalBundleError(f"evaluation artifact {relative!r} size mismatch")
-        if hashlib.sha256(content).hexdigest() != row["sha256"]:
+        if actual_digest != row["sha256"]:
             raise EvalBundleError(f"evaluation artifact {relative!r} digest mismatch")
         try:
             value = json.loads(content)
@@ -326,16 +351,118 @@ def _aware_datetime(value: object, context: str) -> datetime:
 
 def _write_file(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
     try:
         with os.fdopen(descriptor, "wb", closefd=True) as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+            metadata = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_nlink != 1
+                or metadata.st_size != len(content)
+            ):
+                raise EvalBundleError(
+                    "generated evaluation bundle file is not a single-link regular file"
+                )
     except BaseException:
         with suppress(OSError):
             os.close(descriptor)
         raise
+
+
+def _read_regular_file(
+    path: Path,
+    context: str,
+    *,
+    maximum_bytes: int,
+    expected_size: int | None = None,
+) -> tuple[bytes, str]:
+    if expected_size is not None and expected_size > maximum_bytes:
+        raise EvalBundleError(f"{context} exceeds the {maximum_bytes}-byte safety limit")
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise EvalBundleError(f"{context} is missing or unsafe: {exc}") from exc
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise EvalBundleError(f"{context} must be a regular file")
+        if metadata.st_nlink != 1:
+            raise EvalBundleError(f"{context} must not have a hard link")
+        if metadata.st_size > maximum_bytes:
+            raise EvalBundleError(
+                f"{context} exceeds the {maximum_bytes}-byte safety limit"
+            )
+        if expected_size is not None and metadata.st_size != expected_size:
+            raise EvalBundleError(f"{context} size mismatch")
+
+        initial_identity = (
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_mode,
+            metadata.st_nlink,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        )
+        digest = hashlib.sha256()
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(
+                descriptor,
+                min(64 * 1024, maximum_bytes - total + 1),
+            )
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > maximum_bytes:
+                raise EvalBundleError(
+                    f"{context} exceeds the {maximum_bytes}-byte safety limit"
+                )
+            chunks.append(chunk)
+            digest.update(chunk)
+        content = b"".join(chunks)
+        final_metadata = os.fstat(descriptor)
+        final_identity = (
+            final_metadata.st_dev,
+            final_metadata.st_ino,
+            final_metadata.st_mode,
+            final_metadata.st_nlink,
+            final_metadata.st_size,
+            final_metadata.st_mtime_ns,
+            final_metadata.st_ctime_ns,
+        )
+        if initial_identity != final_identity or len(content) != metadata.st_size:
+            raise EvalBundleError(f"{context} changed while it was read")
+        return content, digest.hexdigest()
+    finally:
+        os.close(descriptor)
+
+
+def _verify_staged_file(
+    path: Path,
+    expected_content: bytes,
+    context: str,
+    *,
+    maximum_bytes: int,
+) -> None:
+    content, digest = _read_regular_file(
+        path,
+        context,
+        maximum_bytes=maximum_bytes,
+        expected_size=len(expected_content),
+    )
+    if content != expected_content or digest != hashlib.sha256(expected_content).hexdigest():
+        raise EvalBundleError(f"{context} changed before it could be sealed")
 
 
 def _seal_permissions(root: Path) -> None:

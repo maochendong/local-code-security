@@ -34,6 +34,7 @@ REQUIRED_PROTOCOL_INPUTS: Final = frozenset(
         "decoding",
     }
 )
+OPTIONAL_PROTOCOL_INPUTS: Final = frozenset({"controlSuite", "packetPolicy"})
 TRACKS: Final = frozenset(
     {"scanner-e2e", "model-capability-core", "model-capability-agentic"}
 )
@@ -105,7 +106,7 @@ class EvalProfile:
             raise EvalProtocolError(
                 f"eval profile.protocolInputs is missing fields: {sorted(missing)}"
             )
-        unknown = input_keys - REQUIRED_PROTOCOL_INPUTS
+        unknown = input_keys - REQUIRED_PROTOCOL_INPUTS - OPTIONAL_PROTOCOL_INPUTS
         if unknown:
             raise EvalProtocolError(
                 f"eval profile.protocolInputs has unknown fields: {sorted(unknown)}"

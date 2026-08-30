@@ -167,6 +167,24 @@ class ControlGoldFixture:
             if assessment.assessment_mode == "manual_evidence"
         )
 
+    def to_mapping(self) -> dict[str, object]:
+        return {
+            "schemaVersion": self.schema_version,
+            "fixtureId": self.fixture_id,
+            "fixtureDigest": self.fixture_digest,
+            "safe": self.safe,
+            "group": self.group,
+            "expectedViolatedControls": list(self.expected_violated_controls),
+            "expectedAssessments": [
+                {
+                    "controlId": assessment.control_id,
+                    "assessmentMode": assessment.assessment_mode,
+                    "disposition": assessment.disposition,
+                }
+                for assessment in self.expected_assessments
+            ],
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class ControlPredictionSet:
@@ -215,6 +233,21 @@ class ControlPredictionSet:
                 "failed control prediction set cannot contain assessments"
             )
         return cls(fixture_id, fixture_digest, status, assessments)
+
+    def to_mapping(self) -> dict[str, object]:
+        return {
+            "schemaVersion": self.schema_version,
+            "fixtureId": self.fixture_id,
+            "fixtureDigest": self.fixture_digest,
+            "status": self.status,
+            "assessments": [
+                {
+                    "controlId": assessment.control_id,
+                    "disposition": assessment.disposition,
+                }
+                for assessment in self.assessments
+            ],
+        }
 
 
 @dataclass(frozen=True, slots=True)

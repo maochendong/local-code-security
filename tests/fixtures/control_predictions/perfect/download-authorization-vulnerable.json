@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-prediction-v1",
-  "fixtureId": "download-authorization-vulnerable",
+  "fixtureId": "control-case-019",
   "fixtureDigest": "75447d94262d81e2b620e895beb6f12a779a3f0b15d02d95f8179842f15b9315",
   "status": "completed",
   "assessments": [{"controlId": "FS-009", "disposition": "violated"}]

@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-gold-v1",
-  "fixtureId": "session-rotation-safe",
+  "fixtureId": "control-case-006",
   "fixtureDigest": "ecc7da15344b995a16801e2a2fff4223230af7218ae59284e3beacef6c906fe6",
   "safe": true,
   "group": "session-jwt",

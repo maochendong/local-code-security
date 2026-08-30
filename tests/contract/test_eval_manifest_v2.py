@@ -141,6 +141,17 @@ def test_manifest_v2_accepts_control_assessment_capability_phase(track: str) -> 
     assert list(_validator().iter_errors(value)) == []
 
 
+def test_manifest_v2_accepts_additive_control_trust_bindings() -> None:
+    value = manifest(track="model-capability-core")
+    value["protocolInputs"] = {
+        **value["protocolInputs"],
+        "controlSuite": "1" * 64,
+        "packetPolicy": "2" * 64,
+    }
+
+    assert list(_validator().iter_errors(value)) == []
+
+
 def test_manifest_v2_rejects_illegal_track_mode_backend_combination() -> None:
     value = manifest()
     value["backend"] = "local-agent-jsonl"

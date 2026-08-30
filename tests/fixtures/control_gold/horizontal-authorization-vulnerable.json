@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-gold-v1",
-  "fixtureId": "horizontal-authorization-vulnerable",
+  "fixtureId": "control-case-001",
   "fixtureDigest": "e409c9bef0d5d33d55e47c67c80fa207c2f222cf82eade393465067d7060073e",
   "safe": false,
   "group": "authorization",

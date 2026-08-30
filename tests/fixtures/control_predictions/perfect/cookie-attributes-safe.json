@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-prediction-v1",
-  "fixtureId": "cookie-attributes-safe",
+  "fixtureId": "control-case-008",
   "fixtureDigest": "a4e67e9a221e407b27c78c633d65fa77bb0755a84d0a0a81bb6cbb08939b3087",
   "status": "completed",
   "assessments": [{"controlId": "SE-004", "disposition": "met"}]

@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-prediction-v1",
-  "fixtureId": "upload-client-filename-safe",
+  "fixtureId": "control-case-018",
   "fixtureDigest": "94712d7defb5c7434d643cc856b52cf57e7cfe1c0ea8662f80f43b68f873ad6c",
   "status": "completed",
   "assessments": [{"controlId": "FS-005", "disposition": "met"}]

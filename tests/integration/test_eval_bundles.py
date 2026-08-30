@@ -75,6 +75,41 @@ def test_bundle_verifier_detects_document_and_manifest_tampering(tmp_path: Path)
         verify_bundle(second.path)
 
 
+def test_bundle_verifier_rejects_hardlinked_artifact(tmp_path: Path) -> None:
+    reference = EvalBundleStore(tmp_path / "bundles").seal(
+        _core_manifest(), {"trials.json": {"trials": [1, 2, 3]}}
+    )
+    os.link(reference.path / "trials.json", tmp_path / "artifact-alias.json")
+
+    with pytest.raises(EvalBundleError, match="hard link"):
+        verify_bundle(reference.path)
+
+
+def test_bundle_verifier_rejects_hardlinked_manifest(tmp_path: Path) -> None:
+    reference = EvalBundleStore(tmp_path / "bundles").seal(
+        _core_manifest(), {"trials.json": {"trials": [1, 2, 3]}}
+    )
+    os.link(reference.path / "manifest.json", tmp_path / "manifest-alias.json")
+
+    with pytest.raises(EvalBundleError, match="hard link"):
+        verify_bundle(reference.path)
+
+
+def test_bundle_verifier_rejects_oversized_artifact_before_decoding(
+    tmp_path: Path,
+) -> None:
+    reference = EvalBundleStore(tmp_path / "bundles").seal(
+        _core_manifest(), {"trials.json": {"trials": [1, 2, 3]}}
+    )
+    artifact = reference.path / "trials.json"
+    os.chmod(artifact, 0o644)
+    with artifact.open("r+b") as stream:
+        stream.truncate(64 * 1024 * 1024 + 1)
+
+    with pytest.raises(EvalBundleError, match="safety limit"):
+        verify_bundle(reference.path)
+
+
 @pytest.mark.parametrize(
     "documents",
     (

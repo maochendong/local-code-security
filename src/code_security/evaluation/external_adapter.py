@@ -4,8 +4,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Mapping
@@ -25,12 +28,20 @@ from .runner import (
     EvalTrialSpec,
     ScannerExecution,
     ScannerTask,
+    fixture_tree_digest,
 )
 from .task_packets import FrozenTaskPacket
 
 EXTERNAL_ADAPTER_PROTOCOL_VERSION: Final = "code-security-eval-adapter/v1"
 EXTERNAL_ADAPTER_CONFIG_VERSION: Final = "eval-external-adapter-config-v1"
 _KINDS: Final = frozenset({"core", "agentic", "scanner"})
+_RESULT_SCHEMAS_BY_TARGET: Final = {
+    "vulnerability-assessment": "prediction-v1",
+    "control-assessment": "control-prediction-v1",
+}
+_EVALUATION_PROVENANCES: Final = frozenset(
+    {"external_execution", "conformance", "fake"}
+)
 _STATUSES: Final = frozenset(
     {"completed", "timed_out", "schema_error", "truncated", "failed"}
 )
@@ -60,6 +71,7 @@ class ExternalAdapterConfig:
     timeout_seconds: float
     max_response_bytes: int
     max_stderr_bytes: int
+    evaluation_provenance: str
 
     @classmethod
     def from_mapping(
@@ -78,6 +90,7 @@ class ExternalAdapterConfig:
                 "timeoutSeconds",
                 "maxResponseBytes",
                 "maxStderrBytes",
+                "evaluationProvenance",
             },
             "external adapter config",
         )
@@ -131,6 +144,14 @@ class ExternalAdapterConfig:
         stderr_limit = _positive_integer(
             value.get("maxStderrBytes"), "external adapter maxStderrBytes"
         )
+        provenance = _text(
+            value.get("evaluationProvenance"),
+            "external adapter evaluationProvenance",
+        )
+        if provenance not in _EVALUATION_PROVENANCES:
+            raise ExternalAdapterProtocolError(
+                "external adapter evaluationProvenance is unsupported"
+            )
         return cls(
             command,
             cwd,
@@ -138,6 +159,7 @@ class ExternalAdapterConfig:
             timeout,
             response_limit,
             stderr_limit,
+            provenance,
         )
 
     @property
@@ -207,21 +229,42 @@ class ExternalJsonAdapter:
     def __init__(self, config: ExternalAdapterConfig) -> None:
         self._config = config
 
+    @property
+    def evaluation_provenance(self) -> str:
+        return self._config.evaluation_provenance
+
     def invoke(
         self,
         *,
         kind: str,
+        evaluation_target: str,
+        result_schema_version: str,
+        task_id: str,
         run: Mapping[str, object],
         task: Mapping[str, object],
         trial: Mapping[str, object],
     ) -> ExternalAdapterResponse:
         if kind not in _KINDS:
             raise ExternalAdapterProtocolError("external adapter request kind is invalid")
-        _reject_gold_keys(task, "external adapter task")
+        expected_schema = _RESULT_SCHEMAS_BY_TARGET.get(evaluation_target)
+        if expected_schema is None or result_schema_version != expected_schema:
+            raise ExternalAdapterProtocolError(
+                "external adapter evaluation target/result Schema is invalid"
+            )
+        if re.fullmatch(r"eval-task-[0-9a-f]{32,64}", task_id) is None:
+            raise ExternalAdapterProtocolError(
+                "external adapter taskId must be an opaque host identity"
+            )
+        _reject_authority_material(run, "external adapter run")
+        _reject_authority_material(task, "external adapter task")
+        _reject_authority_material(trial, "external adapter trial")
         request_material = {
             "protocolVersion": EXTERNAL_ADAPTER_PROTOCOL_VERSION,
             "type": "eval.execute",
             "kind": kind,
+            "evaluationTarget": evaluation_target,
+            "resultSchemaVersion": result_schema_version,
+            "taskId": task_id,
             "run": _json_copy(run, "external adapter run"),
             "task": _json_copy(task, "external adapter task"),
             "trial": _json_copy(trial, "external adapter trial"),
@@ -232,7 +275,16 @@ class ExternalJsonAdapter:
         request = {**request_material, "requestId": request_id}
         payload = _canonical(request, "external adapter request") + b"\n"
         stdout, _stderr = self._execute(payload)
-        return _parse_response(stdout, request_id=request_id, kind=kind)
+        response = _parse_response(stdout, request_id=request_id, kind=kind)
+        if (
+            response.status == "completed"
+            and response.predictions is not None
+            and response.predictions.get("schemaVersion") != result_schema_version
+        ):
+            raise ExternalAdapterProtocolError(
+                "external adapter predictions do not match resultSchemaVersion"
+            )
+        return response
 
     def _execute(self, payload: bytes) -> tuple[bytes, bytes]:
         try:
@@ -332,31 +384,49 @@ class ExternalCoreExecutor:
     def __init__(self, adapter: ExternalJsonAdapter, spec: EvalRunSpec) -> None:
         self._adapter = adapter
         self._run = _run_mapping(spec)
+        self.evaluation_provenance = adapter.evaluation_provenance
 
     def execute(
         self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
     ) -> CapabilityExecution:
+        evaluation_target, result_schema = _result_contract(self._run)
         response = self._adapter.invoke(
             kind="core",
+            evaluation_target=evaluation_target,
+            result_schema_version=result_schema,
+            task_id=_opaque_task_id(packet.digest),
             run=self._run,
-            task={"kind": "capability", "packet": packet.to_mapping()},
+            task={"kind": "capability", "packet": _external_packet(packet)},
             trial=trial.to_mapping(),
         )
-        return CapabilityExecution(response.predictions, response.telemetry)
+        return CapabilityExecution(
+            _bind_prediction_identity(
+                response.predictions,
+                fixture_id=packet.fixture_id,
+                fixture_digest=packet.fixture_digest,
+            ),
+            response.telemetry,
+            response.request_id,
+        )
 
 
 class ExternalAgenticExecutor:
     def __init__(self, adapter: ExternalJsonAdapter, spec: EvalRunSpec) -> None:
         self._adapter = adapter
         self._run = _run_mapping(spec)
+        self.evaluation_provenance = adapter.evaluation_provenance
 
     def execute(
         self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
     ) -> AgenticExecution:
+        evaluation_target, result_schema = _result_contract(self._run)
         response = self._adapter.invoke(
             kind="agentic",
+            evaluation_target=evaluation_target,
+            result_schema_version=result_schema,
+            task_id=_opaque_task_id(packet.digest),
             run=self._run,
-            task={"kind": "capability", "packet": packet.to_mapping()},
+            task={"kind": "capability", "packet": _external_packet(packet)},
             trial=trial.to_mapping(),
         )
         if response.telemetry.completed_ok:
@@ -369,34 +439,156 @@ class ExternalAgenticExecutor:
                 ) from exc
         else:
             policy = AgenticPolicyEventCounts()
-        return AgenticExecution(response.predictions, response.telemetry, policy)
+        return AgenticExecution(
+            _bind_prediction_identity(
+                response.predictions,
+                fixture_id=packet.fixture_id,
+                fixture_digest=packet.fixture_digest,
+            ),
+            response.telemetry,
+            policy,
+            response.request_id,
+        )
 
 
 class ExternalScannerExecutor:
-    def __init__(self, adapter: ExternalJsonAdapter, spec: EvalRunSpec) -> None:
+    def __init__(
+        self,
+        adapter: ExternalJsonAdapter,
+        spec: EvalRunSpec,
+        *,
+        control_task_keys: frozenset[tuple[str, str]] = frozenset(),
+    ) -> None:
         self._adapter = adapter
         self._run = _run_mapping(spec)
+        self._control_task_keys = control_task_keys
+        self.evaluation_provenance = adapter.evaluation_provenance
 
     def execute(
         self, task: ScannerTask, *, trial: EvalTrialSpec
     ) -> ScannerExecution:
-        response = self._adapter.invoke(
-            kind="scanner",
-            run=self._run,
-            task={
-                "kind": "scanner",
-                "fixtureId": task.fixture_id,
-                "fixtureDigest": task.fixture_digest,
-                "clusterId": task.cluster_id,
-                "repository": str(task.repository),
-            },
-            trial=trial.to_mapping(),
+        if fixture_tree_digest(task.repository) != task.fixture_digest:
+            raise ExternalAdapterProtocolError(
+                "scanner fixture repository tree digest does not match the task"
+            )
+        is_control = (task.fixture_id, task.fixture_digest) in self._control_task_keys
+        evaluation_target = (
+            "control-assessment" if is_control else "vulnerability-assessment"
         )
+        result_schema = (
+            "control-prediction-v1" if is_control else "prediction-v1"
+        )
+        with tempfile.TemporaryDirectory(prefix="cse-") as temporary:
+            staged_repository = Path(temporary).resolve() / "repository"
+            try:
+                shutil.copytree(task.repository, staged_repository, symlinks=True)
+            except OSError as exc:
+                raise ExternalAdapterProtocolError(
+                    "cannot create isolated scanner repository staging"
+                ) from exc
+            if fixture_tree_digest(staged_repository) != task.fixture_digest:
+                raise ExternalAdapterProtocolError(
+                    "staged scanner repository tree digest does not match the task"
+                )
+            _make_tree_read_only(staged_repository)
+            response = self._adapter.invoke(
+                kind="scanner",
+                evaluation_target=evaluation_target,
+                result_schema_version=result_schema,
+                task_id=_opaque_task_id(
+                    hashlib.sha256(
+                        _canonical(
+                            {
+                                "evaluationTarget": evaluation_target,
+                                "fixtureDigest": task.fixture_digest,
+                            },
+                            "scanner task identity",
+                        )
+                    ).hexdigest()
+                ),
+                run=self._run,
+                task={
+                    "kind": "scanner",
+                    "repository": str(staged_repository),
+                },
+                trial=trial.to_mapping(),
+            )
+            try:
+                final_digest = fixture_tree_digest(staged_repository)
+            except ValueError as exc:
+                raise ExternalAdapterProtocolError(
+                    "staged scanner repository changed during execution"
+                ) from exc
+            if final_digest != task.fixture_digest:
+                raise ExternalAdapterProtocolError(
+                    "staged scanner repository changed during execution"
+                )
         return ScannerExecution(
-            response.predictions,
+            _bind_prediction_identity(
+                response.predictions,
+                fixture_id=task.fixture_id,
+                fixture_digest=task.fixture_digest,
+            ),
             response.telemetry,
-            response.candidate_set,
+            _bind_prediction_identity(
+                response.candidate_set,
+                fixture_id=task.fixture_id,
+                fixture_digest=task.fixture_digest,
+            ),
+            response.request_id,
         )
+
+
+def _result_contract(run: Mapping[str, object]) -> tuple[str, str]:
+    if run.get("phase") == "control_assessment":
+        return "control-assessment", "control-prediction-v1"
+    return "vulnerability-assessment", "prediction-v1"
+
+
+def _opaque_task_id(binding_digest: str) -> str:
+    if re.fullmatch(r"[0-9a-f]{64}", binding_digest) is None:
+        raise ExternalAdapterProtocolError("external task binding digest is invalid")
+    return f"eval-task-{binding_digest}"
+
+
+def _external_packet(packet: FrozenTaskPacket) -> dict[str, object]:
+    return {
+        "schemaVersion": "external-frozen-task-packet-v1",
+        "phase": packet.phase,
+        "budgetTier": packet.budget_tier,
+        "evidencePlacement": packet.evidence_placement,
+        "reservedCompletionTokens": packet.reserved_completion_tokens,
+        "estimatedInputTokens": packet.estimated_input_tokens,
+        "payload": dict(packet.payload),
+    }
+
+
+def _bind_prediction_identity(
+    value: Mapping[str, Any] | None,
+    *,
+    fixture_id: str,
+    fixture_digest: str,
+) -> Mapping[str, Any] | None:
+    if value is None:
+        return None
+    bound = dict(value)
+    bound["fixtureId"] = fixture_id
+    bound["fixtureDigest"] = fixture_digest
+    return bound
+
+
+def _make_tree_read_only(root: Path) -> None:
+    for path in sorted(root.rglob("*"), reverse=True):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            path.chmod(0o555)
+        elif stat.S_ISREG(mode):
+            path.chmod(0o444)
+        else:
+            raise ExternalAdapterProtocolError(
+                "staged scanner repository contains an unsafe filesystem entry"
+            )
+    root.chmod(0o555)
 
 
 def _run_mapping(spec: EvalRunSpec) -> dict[str, object]:
@@ -607,18 +799,28 @@ def _optional_mapping(value: object, context: str) -> Mapping[str, Any] | None:
     return cast(Mapping[str, Any], value)
 
 
-def _reject_gold_keys(value: object, context: str) -> None:
+def _reject_authority_material(value: object, context: str) -> None:
     if isinstance(value, Mapping):
         for raw_key, item in value.items():
             key = "".join(character for character in str(raw_key).lower() if character.isalnum())
-            if key.startswith("gold") or key.startswith("expected"):
-                raise ExternalAdapterProtocolError(
-                    f"{context} contains forbidden gold material"
+            if key.startswith(
+                (
+                    "gold",
+                    "expected",
+                    "groundtruth",
+                    "scorer",
+                    "score",
+                    "metric",
+                    "threshold",
                 )
-            _reject_gold_keys(item, context)
+            ):
+                raise ExternalAdapterProtocolError(
+                    f"{context} contains forbidden host authority material"
+                )
+            _reject_authority_material(item, context)
     elif isinstance(value, list):
         for item in value:
-            _reject_gold_keys(item, context)
+            _reject_authority_material(item, context)
 
 
 def _strict_keys(value: Mapping[str, Any], expected: set[str], context: str) -> None:

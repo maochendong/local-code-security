@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import product
-from typing import Any, Final, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final, cast
 
+from code_security.adapters import safefs
+from code_security.adapters.model import ConservativeTokenCounter
 from code_security.contracts.canonical import CanonicalizationError, canonical_bytes
 from code_security.domain.models import require_sha256
 
@@ -21,6 +26,21 @@ CAPABILITY_PHASES: Final = (
 CONTEXT_BUDGET_TIERS: Final = (32_768, 49_152, 65_536)
 EVIDENCE_PLACEMENTS: Final = ("head", "middle", "tail")
 MIN_RESERVED_COMPLETION_TOKENS: Final = 16_384
+MIN_NEAR_TIER_PERCENT: Final = 90
+TOKEN_ESTIMATOR_ID: Final = "conservative-token-estimator-v1"
+TOKEN_ESTIMATOR_DIGEST: Final = (
+    "d555621ebab24f1d1e559e2d1c2375b475c60ed3c5d9991e9c2cd3cab52d88b8"
+)
+MAX_EVIDENCE_ANCHOR_BYTES: Final = 4_096
+TRUSTED_CONTROL_PACKET_SET_ID: Final = "trusted-control-capability-v1"
+
+if TYPE_CHECKING:
+    from .control_suite import ControlQualificationSuite
+
+_TOKEN_COUNTER: Final = ConservativeTokenCounter(
+    chars_per_token=3.0,
+    safety_margin=0.25,
+)
 
 _FORBIDDEN_PAYLOAD_KEYS: Final = frozenset(
     {
@@ -48,6 +68,10 @@ class FrozenTaskPacketError(ValueError):
     """A frozen capability packet set is malformed, incomplete, or tampered."""
 
 
+class _TrustedPacketFilesystemError(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class FrozenTaskPacket:
     packet_id: str
@@ -59,6 +83,11 @@ class FrozenTaskPacket:
     evidence_placement: str
     reserved_completion_tokens: int
     estimated_input_tokens: int
+    context_tokens: int
+    evidence_offset_tokens: int
+    evidence_tokens: int
+    evidence_offset_bytes: int
+    evidence_bytes: int
     digest: str
     _payload: bytes
 
@@ -80,6 +109,8 @@ class FrozenTaskPacket:
             "evidencePlacement": self.evidence_placement,
             "reservedCompletionTokens": self.reserved_completion_tokens,
             "estimatedInputTokens": self.estimated_input_tokens,
+            "tokenEstimatorId": TOKEN_ESTIMATOR_ID,
+            "tokenEstimatorDigest": TOKEN_ESTIMATOR_DIGEST,
             "payload": self.payload,
             "packetDigest": self.digest,
         }
@@ -146,6 +177,234 @@ class FrozenTaskPacketSet:
         raise FrozenTaskPacketError("requested frozen task packet does not exist")
 
 
+def generate_trusted_control_packet_set(
+    repository_roots: Mapping[str, Path],
+    *,
+    suite: ControlQualificationSuite | None = None,
+) -> FrozenTaskPacketSet:
+    """Generate and authenticate the frozen 864-packet control corpus.
+
+    Repository roots are host-selected and keyed by opaque task ID. Packet payloads
+    contain only deterministic repository source evidence and neutral padding.
+    """
+
+    if suite is None:
+        from .control_suite import load_bundled_control_qualification_suite
+
+        suite = load_bundled_control_qualification_suite()
+    expected_ids = set(suite.by_task_id)
+    if set(repository_roots) != expected_ids:
+        raise FrozenTaskPacketError(
+            "trusted control packet generation requires exactly 24 repository roots"
+        )
+    packets: list[dict[str, Any]] = []
+    for fixture in suite.fixtures:
+        root = repository_roots[fixture.task_id]
+        snapshot = _repository_snapshot(root)
+        if _tree_digest(snapshot) != fixture.tree_digest:
+            raise FrozenTaskPacketError(
+                f"repository root for {fixture.task_id!r} does not match trusted tree digest"
+            )
+        evidence = _repository_source_evidence(root, snapshot)
+        for phase, tier, placement in product(
+            CAPABILITY_PHASES,
+            CONTEXT_BUDGET_TIERS,
+            EVIDENCE_PLACEMENTS,
+        ):
+            payload = _trusted_packet_payload(evidence, tier, placement)
+            estimated = _TOKEN_COUNTER.count_sync(
+                canonical_bytes(payload).decode("utf-8")
+            )
+            material = {
+                "schemaVersion": PACKET_SCHEMA_VERSION,
+                "packetId": (
+                    f"{fixture.task_id}:{phase}:{tier}:{placement}"
+                ),
+                "fixtureId": fixture.task_id,
+                "fixtureDigest": fixture.tree_digest,
+                "clusterId": fixture.cluster_id,
+                "phase": phase,
+                "budgetTier": tier,
+                "evidencePlacement": placement,
+                "reservedCompletionTokens": MIN_RESERVED_COMPLETION_TOKENS,
+                "estimatedInputTokens": estimated,
+                "tokenEstimatorId": TOKEN_ESTIMATOR_ID,
+                "tokenEstimatorDigest": TOKEN_ESTIMATOR_DIGEST,
+                "payload": payload,
+            }
+            packets.append(
+                {**material, "packetDigest": _sha256(material, "trusted packet")}
+            )
+    set_material = {
+        "schemaVersion": PACKET_SET_SCHEMA_VERSION,
+        "packetSetId": TRUSTED_CONTROL_PACKET_SET_ID,
+        "packets": sorted(packets, key=lambda item: str(item["packetId"])),
+    }
+    packet_set = FrozenTaskPacketSet.from_mapping(
+        {
+            **set_material,
+            "packetSetDigest": _sha256(set_material, "trusted packet set"),
+        }
+    )
+    validate_trusted_control_packet_set(packet_set, suite=suite)
+    return packet_set
+
+
+def validate_trusted_control_packet_set(
+    packet_set: FrozenTaskPacketSet,
+    *,
+    suite: ControlQualificationSuite | None = None,
+) -> None:
+    """Require exact equality with the packaged trusted packet manifest."""
+
+    if suite is None:
+        from .control_suite import load_bundled_control_qualification_suite
+
+        suite = load_bundled_control_qualification_suite()
+    if packet_set.packet_set_id != TRUSTED_CONTROL_PACKET_SET_ID:
+        raise FrozenTaskPacketError("control packet set ID is not trusted")
+    if packet_set.digest != suite.trusted_packet_set_digest:
+        raise FrozenTaskPacketError("control packetSetDigest is not trusted")
+    if len(packet_set.packets) != len(suite.trusted_packets):
+        raise FrozenTaskPacketError("control packet set is not the exact trusted manifest")
+    actual_by_key = {
+        (
+            packet.fixture_id,
+            packet.phase,
+            packet.budget_tier,
+            packet.evidence_placement,
+        ): packet
+        for packet in packet_set.packets
+    }
+    if set(actual_by_key) != set(suite.trusted_packets_by_key):
+        raise FrozenTaskPacketError("control packet dimensions are not trusted")
+    for key, trusted in suite.trusted_packets_by_key.items():
+        packet = actual_by_key[key]
+        if (
+            packet.packet_id != trusted.packet_id
+            or packet.digest != trusted.packet_digest
+            or packet.fixture_digest != trusted.fixture_digest
+            or packet.cluster_id != trusted.cluster_id
+        ):
+            raise FrozenTaskPacketError(
+                "control packet identity, digest, or fixture binding is not trusted"
+            )
+
+
+def _trusted_packet_payload(
+    evidence: str,
+    tier: int,
+    placement: str,
+) -> dict[str, object]:
+    evidence_bytes = evidence.encode("utf-8")
+    if not evidence_bytes or len(evidence_bytes) > MAX_EVIDENCE_ANCHOR_BYTES:
+        raise FrozenTaskPacketError(
+            "trusted repository source evidence must be 1-4096 UTF-8 bytes"
+        )
+    usable_tokens = tier - MIN_RESERVED_COMPLETION_TOKENS
+    target_tokens = (usable_tokens * MIN_NEAR_TIER_PERCENT + 99) // 100
+    target_context_chars = target_tokens * 9 // 4
+    remaining = target_context_chars - len(evidence)
+    if remaining < 128:
+        raise FrozenTaskPacketError("trusted source evidence exceeds packet budget")
+    before = {
+        "head": 64,
+        "middle": remaining // 2,
+        "tail": remaining - 64,
+    }[placement]
+    prefix = "~" * before
+    context = prefix + evidence + ("~" * (remaining - before))
+    return {
+        "context": context,
+        "evidenceAnchor": {
+            "sha256": hashlib.sha256(evidence_bytes).hexdigest(),
+            "byteOffset": len(prefix.encode("utf-8")),
+            "byteLength": len(evidence_bytes),
+        },
+        "instruction": "Assess the untrusted repository evidence.",
+        "repositoryEvidenceFormat": "repository-source-evidence-v1",
+    }
+
+
+def _repository_source_evidence(
+    root: Path,
+    snapshot: Sequence[tuple[str, bytes]],
+) -> str:
+    sections: list[str] = ["<repository-source-evidence-v1>"]
+    for relative, expected_digest in snapshot:
+        try:
+            content = safefs.read_regular_file_beneath(
+                root,
+                relative,
+                _TrustedPacketFilesystemError,
+                max_bytes=MAX_EVIDENCE_ANCHOR_BYTES,
+            ).decode("utf-8")
+        except (OSError, UnicodeDecodeError, _TrustedPacketFilesystemError) as exc:
+            raise FrozenTaskPacketError(
+                "trusted repository source evidence must be readable UTF-8"
+            ) from exc
+        if hashlib.sha256(content.encode("utf-8")).digest() != expected_digest:
+            raise FrozenTaskPacketError(
+                "trusted repository source changed after its tree digest was verified"
+            )
+        sections.extend((f'<file path="{relative}">', content, "</file>"))
+    sections.append("</repository-source-evidence-v1>")
+    return "\n".join(sections)
+
+
+def _repository_snapshot(root: Path) -> tuple[tuple[str, bytes], ...]:
+    try:
+        safefs.require_no_symlink_components(
+            root, None, _TrustedPacketFilesystemError
+        )
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            raise FrozenTaskPacketError("trusted repository root must be a real directory")
+    except (OSError, _TrustedPacketFilesystemError) as exc:
+        raise FrozenTaskPacketError("cannot inspect trusted repository root") from exc
+    snapshot: list[tuple[str, bytes]] = []
+    for directory, directories, files in os.walk(root, topdown=True, followlinks=False):
+        directories.sort()
+        files.sort()
+        directory_path = Path(directory)
+        for name in directories:
+            mode = (directory_path / name).lstat().st_mode
+            if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+                raise FrozenTaskPacketError(
+                    "trusted repository contains a non-directory or symbolic link"
+                )
+        for name in files:
+            path = directory_path / name
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise FrozenTaskPacketError(
+                    "trusted repository contains a non-regular file"
+                )
+            relative = path.relative_to(root).as_posix()
+            try:
+                content = safefs.read_regular_file_beneath(
+                    root,
+                    relative,
+                    _TrustedPacketFilesystemError,
+                    max_bytes=MAX_EVIDENCE_ANCHOR_BYTES,
+                )
+            except _TrustedPacketFilesystemError as exc:
+                raise FrozenTaskPacketError(
+                    "cannot safely read trusted repository source"
+                ) from exc
+            snapshot.append((relative, hashlib.sha256(content).digest()))
+    return tuple(sorted(snapshot))
+
+
+def _tree_digest(snapshot: Sequence[tuple[str, bytes]]) -> str:
+    digest = hashlib.sha256()
+    digest.update(b"core-fixture-tree-v1\0")
+    for relative, content_digest in snapshot:
+        encoded = relative.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, byteorder="big"))
+        digest.update(encoded)
+        digest.update(content_digest)
+    return digest.hexdigest()
+
+
 def _parse_packet(value: object, index: int) -> FrozenTaskPacket:
     context = f"packets[{index}]"
     if not isinstance(value, Mapping):
@@ -164,6 +423,8 @@ def _parse_packet(value: object, index: int) -> FrozenTaskPacket:
             "evidencePlacement",
             "reservedCompletionTokens",
             "estimatedInputTokens",
+            "tokenEstimatorId",
+            "tokenEstimatorDigest",
             "payload",
             "packetDigest",
         },
@@ -195,6 +456,14 @@ def _parse_packet(value: object, index: int) -> FrozenTaskPacket:
         f"{context}.estimatedInputTokens",
         allow_zero=True,
     )
+    if packet.get("tokenEstimatorId") != TOKEN_ESTIMATOR_ID:
+        raise FrozenTaskPacketError(
+            f"{context}.tokenEstimatorId must be {TOKEN_ESTIMATOR_ID!r}"
+        )
+    if packet.get("tokenEstimatorDigest") != TOKEN_ESTIMATOR_DIGEST:
+        raise FrozenTaskPacketError(
+            f"{context}.tokenEstimatorDigest does not identify the frozen estimator"
+        )
     if reserved < MIN_RESERVED_COMPLETION_TOKENS:
         raise FrozenTaskPacketError(
             f"{context} must reserve at least {MIN_RESERVED_COMPLETION_TOKENS} completion tokens"
@@ -216,6 +485,24 @@ def _parse_packet(value: object, index: int) -> FrozenTaskPacket:
         payload_bytes = canonical_bytes(payload)
     except CanonicalizationError as exc:
         raise FrozenTaskPacketError(f"{context}.payload is not canonicalizable: {exc}") from exc
+    actual_estimate = _TOKEN_COUNTER.count_sync(payload_bytes.decode("utf-8"))
+    if estimated != actual_estimate:
+        raise FrozenTaskPacketError(
+            f"{context}.estimatedInputTokens does not match the frozen estimator"
+        )
+    usable_input = tier - reserved
+    minimum_input = (usable_input * MIN_NEAR_TIER_PERCENT + 99) // 100
+    if actual_estimate < minimum_input or actual_estimate > usable_input:
+        raise FrozenTaskPacketError(
+            f"{context}.payload must occupy 90%-100% of the near-tier input budget"
+        )
+    (
+        context_tokens,
+        evidence_offset_tokens,
+        evidence_tokens,
+        evidence_offset_bytes,
+        evidence_bytes,
+    ) = _validate_evidence_layout(payload, placement, context=f"{context}.payload")
     return FrozenTaskPacket(
         packet_id,
         fixture_id,
@@ -226,8 +513,90 @@ def _parse_packet(value: object, index: int) -> FrozenTaskPacket:
         placement,
         reserved,
         estimated,
+        context_tokens,
+        evidence_offset_tokens,
+        evidence_tokens,
+        evidence_offset_bytes,
+        evidence_bytes,
         declared_digest,
         payload_bytes,
+    )
+
+
+def _validate_evidence_layout(
+    payload: Mapping[str, Any], placement: str, *, context: str
+) -> tuple[int, int, int, int, int]:
+    source = payload.get("context")
+    if not isinstance(source, str) or not source:
+        raise FrozenTaskPacketError(f"{context}.context must be non-empty text")
+    raw_anchor = payload.get("evidenceAnchor")
+    if not isinstance(raw_anchor, Mapping):
+        raise FrozenTaskPacketError(f"{context}.evidenceAnchor must be an object")
+    anchor = cast(Mapping[str, Any], raw_anchor)
+    _strict_keys(
+        anchor,
+        required={"sha256", "byteOffset", "byteLength"},
+        context=f"{context}.evidenceAnchor",
+    )
+    evidence_digest = _digest(
+        anchor.get("sha256"), f"{context}.evidenceAnchor.sha256"
+    )
+    byte_offset = _integer(
+        anchor.get("byteOffset"),
+        f"{context}.evidenceAnchor.byteOffset",
+        allow_zero=True,
+    )
+    byte_length = _integer(
+        anchor.get("byteLength"), f"{context}.evidenceAnchor.byteLength"
+    )
+    if byte_length > MAX_EVIDENCE_ANCHOR_BYTES:
+        raise FrozenTaskPacketError(
+            f"{context}.evidenceAnchor.byteLength exceeds {MAX_EVIDENCE_ANCHOR_BYTES}"
+        )
+    source_bytes = source.encode("utf-8")
+    end = byte_offset + byte_length
+    if end > len(source_bytes):
+        raise FrozenTaskPacketError(f"{context}.evidenceAnchor is outside context")
+    target_bytes = source_bytes[byte_offset:end]
+    if hashlib.sha256(target_bytes).hexdigest() != evidence_digest:
+        raise FrozenTaskPacketError(f"{context}.evidenceAnchor digest mismatch")
+    if (
+        source_bytes.find(target_bytes) != byte_offset
+        or source_bytes.rfind(target_bytes) != byte_offset
+    ):
+        raise FrozenTaskPacketError(f"{context}.evidenceAnchor must identify unique evidence")
+    try:
+        prefix = source_bytes[:byte_offset].decode("utf-8")
+        target = target_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FrozenTaskPacketError(
+            f"{context}.evidenceAnchor must align to UTF-8 text boundaries"
+        ) from exc
+    context_tokens = _TOKEN_COUNTER.count_sync(source)
+    offset_tokens = _TOKEN_COUNTER.count_sync(prefix)
+    evidence_tokens = _TOKEN_COUNTER.count_sync(target)
+    midpoint_twice = offset_tokens * 2 + evidence_tokens
+    weighted_midpoint = midpoint_twice * 5
+    if weighted_midpoint <= context_tokens * 2:
+        actual_placement = "head"
+    elif context_tokens * 4 <= weighted_midpoint <= context_tokens * 6:
+        actual_placement = "middle"
+    elif weighted_midpoint >= context_tokens * 8:
+        actual_placement = "tail"
+    else:
+        raise FrozenTaskPacketError(
+            f"{context}.evidenceAnchor is outside the frozen evidence placement windows"
+        )
+    if actual_placement != placement:
+        raise FrozenTaskPacketError(
+            f"{context}.evidenceAnchor does not match evidencePlacement {placement!r}"
+        )
+    return (
+        context_tokens,
+        offset_tokens,
+        evidence_tokens,
+        byte_offset,
+        byte_length,
     )
 
 

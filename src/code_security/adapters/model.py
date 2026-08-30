@@ -70,9 +70,12 @@ class ConservativeTokenCounter:
     chars_per_token: float = 3.0
     safety_margin: float = 0.25
 
-    async def count(self, text: str) -> int:
+    def count_sync(self, text: str) -> int:
         effective = self.chars_per_token * (1.0 - self.safety_margin)
         return max(1, int((len(text) + effective - 1) // effective))
+
+    async def count(self, text: str) -> int:
+        return self.count_sync(text)
 
 
 class FileTokenCounter:

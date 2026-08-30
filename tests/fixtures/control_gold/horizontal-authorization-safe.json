@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-gold-v1",
-  "fixtureId": "horizontal-authorization-safe",
+  "fixtureId": "control-case-002",
   "fixtureDigest": "cadc4e7b96f2e69c0d5fac9c944b94d32a42c08860ea8e37d59bf82f72e652cb",
   "safe": true,
   "group": "authorization",

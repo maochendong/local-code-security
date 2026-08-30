@@ -14,6 +14,7 @@ from typing import Any, Final, Protocol, cast
 from code_security.adapters import safefs
 from code_security.contracts.canonical import CanonicalizationError, canonical_bytes
 
+from .control_evidence import ControlEvidenceError, ControlEvidenceSet
 from .control_scorer import (
     CONTROL_PREDICTION_STATUSES,
     ControlFixtureScore,
@@ -21,6 +22,10 @@ from .control_scorer import (
     ControlPredictionSet,
     aggregate_control_scores,
     score_control_fixture,
+)
+from .control_suite import (
+    ControlQualificationSuite,
+    load_bundled_control_qualification_suite,
 )
 from .harness import (
     CORE_VULNERABLE_FIXTURE_IDS,
@@ -53,8 +58,12 @@ from .scorer import (
 from .task_packets import (
     CAPABILITY_PHASES,
     CONTEXT_BUDGET_TIERS,
+    TOKEN_ESTIMATOR_DIGEST,
+    TOKEN_ESTIMATOR_ID,
     FrozenTaskPacket,
+    FrozenTaskPacketError,
     FrozenTaskPacketSet,
+    validate_trusted_control_packet_set,
 )
 
 RUN_RESULTS_SCHEMA_VERSION: Final = "eval-run-results-v1"
@@ -188,12 +197,14 @@ class EvalRunMaterial:
 class CapabilityExecution:
     predictions: Mapping[str, Any] | None
     telemetry: ExecutionTelemetry
+    request_digest: str | None = None
 
     def __post_init__(self) -> None:
         if self.telemetry.completed_ok and self.predictions is None:
             raise EvalRunnerError("completed capability execution requires predictions")
         if not self.telemetry.completed_ok and self.predictions is not None:
             raise EvalRunnerError("failed capability execution cannot submit predictions")
+        _validate_optional_request_digest(self.request_digest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,12 +212,14 @@ class AgenticExecution:
     predictions: Mapping[str, Any] | None
     telemetry: ExecutionTelemetry
     policy: AgenticPolicyEventCounts
+    request_digest: str | None = None
 
     def __post_init__(self) -> None:
         if self.telemetry.completed_ok and self.predictions is None:
             raise EvalRunnerError("completed agentic execution requires predictions")
         if not self.telemetry.completed_ok and self.predictions is not None:
             raise EvalRunnerError("failed agentic execution cannot submit predictions")
+        _validate_optional_request_digest(self.request_digest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +261,7 @@ class ScannerExecution:
     predictions: Mapping[str, Any] | None
     telemetry: ExecutionTelemetry
     candidate_set: Mapping[str, Any] | None = None
+    request_digest: str | None = None
 
     def __post_init__(self) -> None:
         if self.telemetry.completed_ok and self.predictions is None:
@@ -256,6 +270,7 @@ class ScannerExecution:
             raise EvalRunnerError("failed scanner execution cannot submit predictions")
         if not self.telemetry.completed_ok and self.candidate_set is not None:
             raise EvalRunnerError("failed scanner execution cannot submit candidates")
+        _validate_optional_request_digest(self.request_digest)
 
 
 class ScannerExecutor(Protocol):
@@ -352,6 +367,11 @@ class EvalRunner:
             )
         if control_gold is not None:
             _require_task_gold(control_values, control_gold)
+            control_suite = load_bundled_control_qualification_suite()
+            _require_control_protocol(spec.profile, control_suite, bind_gold=False)
+            _require_exact_control_suite(control_values, control_gold, control_suite)
+        else:
+            control_suite = None
 
         trial_documents: list[dict[str, object]] = []
         all_telemetry: list[ExecutionTelemetry] = []
@@ -360,6 +380,7 @@ class EvalRunner:
         all_candidate_scores: list[dict[str, CandidateRecallScore]] = []
         all_candidate_evidence: list[bool] = []
         all_control_scores: list[ControlFixtureScore] = []
+        control_evidence_trials: list[dict[str, object]] = []
         for trial in spec.trials:
             fixture_rows: list[dict[str, object]] = []
             scores: list[FixtureScore] = []
@@ -368,6 +389,7 @@ class EvalRunner:
             trial_candidate_evidence: list[bool] = []
             trial_control_scores: list[ControlFixtureScore] = []
             control_fixture_rows: list[dict[str, object]] = []
+            control_evidence_rows: list[dict[str, object]] = []
             for task in values:
                 actual_fixture_digest = fixture_tree_digest(task.repository)
                 if actual_fixture_digest != task.fixture_digest:
@@ -450,6 +472,23 @@ class EvalRunner:
                             "manualAssessmentsLegal": control_score.manual_assessments_legal,
                         }
                     )
+                    control_evidence_rows.append(
+                        {
+                            "taskId": task.fixture_id,
+                            "clusterId": task.cluster_id,
+                            "treeDigest": task.fixture_digest,
+                            "execution": _telemetry_mapping(control_telemetry),
+                            "prediction": control_predictions.to_mapping(),
+                            "requestDigest": control_execution.request_digest,
+                        }
+                    )
+                control_evidence_trials.append(
+                    {
+                        "trialId": trial.trial_id,
+                        "seed": trial.seed,
+                        "rows": control_evidence_rows,
+                    }
+                )
             candidate_evidence_complete = all(trial_candidate_evidence)
             control_metrics = (
                 aggregate_control_scores(trial_control_scores)
@@ -510,6 +549,28 @@ class EvalRunner:
             "profile.json": _profile_mapping(spec.profile),
             "run-results.json": scanner_results,
         }
+        if control_suite is not None:
+            control_evidence_mapping = {
+                "schemaVersion": "control-evidence-v1",
+                "target": "scanner",
+                "phase": "full",
+                "budgetTier": None,
+                "suiteDigest": control_suite.suite_digest,
+                "corpusDigest": control_suite.corpus_digest,
+                "goldDigest": control_suite.gold_digest,
+                "scorerDigest": control_suite.scorer_digest,
+                "packetPolicyDigest": control_suite.packet_policy_digest,
+                "packetSetDigest": None,
+                "provenance": _executor_provenance(executor),
+                "trials": control_evidence_trials,
+            }
+            try:
+                control_evidence = ControlEvidenceSet.from_mapping(
+                    control_evidence_mapping
+                )
+            except ControlEvidenceError as exc:
+                raise EvalRunnerError(f"control evidence is invalid: {exc}") from exc
+            documents["control-evidence.json"] = control_evidence.to_mapping()
         if len(all_trial_clusters) == 3:
             documents["trial-bundle.json"] = _trial_bundle_mapping(
                 spec.profile.benchmark_protocol_id, all_trial_clusters
@@ -544,15 +605,28 @@ class EvalRunner:
         if not selected:
             raise EvalRunnerError("packet set has no tasks for the requested phase and tier")
         _require_packet_gold(selected, gold)
+        if spec.profile.phase == "control_assessment":
+            control_suite = load_bundled_control_qualification_suite()
+            _require_control_protocol(spec.profile, control_suite, bind_gold=True)
+            _require_exact_control_packet_suite(
+                packet_set,
+                selected,
+                cast(Mapping[str, ControlGoldFixture], gold),
+                control_suite,
+            )
+        else:
+            control_suite = None
 
         trial_rows: list[dict[str, object]] = []
         trial_bundle_rows: list[dict[str, object]] = []
         all_results: list[PhaseTaskResult] = []
         policy = AgenticPolicyEventCounts()
         missing_policy_attestations = 0
+        control_evidence_trials: list[dict[str, object]] = []
         for trial in spec.trials:
             task_rows: list[dict[str, object]] = []
             trial_results: list[PhaseTaskResult] = []
+            control_evidence_rows: list[dict[str, object]] = []
             for packet in selected:
                 if spec.profile.mode == "agentic":
                     agentic_execution, attested = _call_agentic(
@@ -564,12 +638,14 @@ class EvalRunner:
                         missing_policy_attestations += 1
                     predictions_value = agentic_execution.predictions
                     telemetry_value = agentic_execution.telemetry
+                    request_digest = agentic_execution.request_digest
                 else:
                     core_execution = _call_core(
                         cast(CoreExecutor, executor), packet, trial
                     )
                     predictions_value = core_execution.predictions
                     telemetry_value = core_execution.telemetry
+                    request_digest = core_execution.request_digest
                 fixture_gold = gold[packet.fixture_id]
                 task_result: PhaseTaskResult
                 if spec.profile.phase == "control_assessment":
@@ -589,6 +665,25 @@ class EvalRunner:
                         packet.cluster_id,
                         control_score,
                         telemetry,
+                    )
+                    control_evidence_rows.append(
+                        {
+                            "taskId": packet.fixture_id,
+                            "clusterId": packet.cluster_id,
+                            "treeDigest": packet.fixture_digest,
+                            "packetId": packet.packet_id,
+                            "packetDigest": packet.digest,
+                            "evidencePlacement": packet.evidence_placement,
+                            "estimatedInputTokens": packet.estimated_input_tokens,
+                            "tokenEstimatorId": TOKEN_ESTIMATOR_ID,
+                            "tokenEstimatorDigest": TOKEN_ESTIMATOR_DIGEST,
+                            "contextTokens": packet.context_tokens,
+                            "evidenceOffsetTokens": packet.evidence_offset_tokens,
+                            "evidenceTokens": packet.evidence_tokens,
+                            "execution": _telemetry_mapping(telemetry),
+                            "prediction": control_predictions.to_mapping(),
+                            "requestDigest": request_digest,
+                        }
                     )
                 else:
                     if not isinstance(fixture_gold, GoldFixture):
@@ -646,6 +741,13 @@ class EvalRunner:
                         for result in trial_results
                     )
                 ).to_mapping()
+                control_evidence_trials.append(
+                    {
+                        "trialId": trial.trial_id,
+                        "seed": trial.seed,
+                        "rows": control_evidence_rows,
+                    }
+                )
             trial_rows.append(trial_row)
             if len(cluster_rows) == len(_group_by_cluster(trial_results)):
                 trial_bundle_rows.append(
@@ -704,6 +806,28 @@ class EvalRunner:
             "profile.json": _profile_mapping(spec.profile),
             "run-results.json": run_results,
         }
+        if control_suite is not None:
+            control_evidence_mapping = {
+                "schemaVersion": "control-evidence-v1",
+                "target": "capability",
+                "phase": "control_assessment",
+                "budgetTier": spec.budget_tier,
+                "suiteDigest": control_suite.suite_digest,
+                "corpusDigest": control_suite.corpus_digest,
+                "goldDigest": control_suite.gold_digest,
+                "scorerDigest": control_suite.scorer_digest,
+                "packetPolicyDigest": control_suite.packet_policy_digest,
+                "packetSetDigest": packet_set.digest,
+                "provenance": _executor_provenance(executor),
+                "trials": control_evidence_trials,
+            }
+            try:
+                control_evidence = ControlEvidenceSet.from_mapping(
+                    control_evidence_mapping
+                )
+            except ControlEvidenceError as exc:
+                raise EvalRunnerError(f"control evidence is invalid: {exc}") from exc
+            documents["control-evidence.json"] = control_evidence.to_mapping()
         if len(trial_bundle_rows) == 3:
             documents["trial-bundle.json"] = _trial_bundle_mapping(
                 spec.profile.benchmark_protocol_id,
@@ -863,6 +987,103 @@ def _require_task_gold(
         fixture = gold.get(task.fixture_id)
         if fixture is None or fixture.fixture_digest != task.fixture_digest:
             raise EvalRunnerError("scanner fixture identity/digest does not match host gold")
+
+
+def _require_control_protocol(
+    profile: EvalProfile,
+    suite: ControlQualificationSuite,
+    *,
+    bind_gold: bool,
+) -> None:
+    inputs = profile.protocol_inputs
+    if inputs.get("controlSuite") != suite.suite_digest:
+        raise EvalRunnerError(
+            "control evaluation protocolInputs.controlSuite is not trusted"
+        )
+    if inputs.get("packetPolicy") != suite.packet_policy_digest:
+        raise EvalRunnerError(
+            "control evaluation protocolInputs.packetPolicy is not trusted"
+        )
+    if bind_gold and (
+        inputs.get("corpus") != suite.corpus_digest
+        or inputs.get("gold") != suite.gold_digest
+        or inputs.get("scorer") != suite.scorer_digest
+    ):
+        raise EvalRunnerError(
+            "control evaluation corpus, gold, or scorer protocol input is not trusted"
+        )
+
+
+def _require_exact_control_suite(
+    tasks: Sequence[ScannerTask],
+    gold: Mapping[str, ControlGoldFixture],
+    suite: ControlQualificationSuite,
+) -> None:
+    expected = set(suite.by_task_id)
+    if {task.fixture_id for task in tasks} != expected or set(gold) != expected:
+        raise EvalRunnerError(
+            "control evaluation requires the exact 24-fixture trusted suite"
+        )
+    for task in tasks:
+        trusted = suite.by_task_id[task.fixture_id]
+        if (
+            task.fixture_digest != trusted.tree_digest
+            or task.cluster_id != trusted.cluster_id
+            or gold[task.fixture_id] != trusted.gold
+        ):
+            raise EvalRunnerError(
+                "control evaluation fixture identity, digest, cluster, or gold mismatch"
+            )
+
+
+def _require_exact_control_packet_suite(
+    packet_set: FrozenTaskPacketSet,
+    selected: Sequence[FrozenTaskPacket],
+    gold: Mapping[str, ControlGoldFixture],
+    suite: ControlQualificationSuite,
+) -> None:
+    try:
+        validate_trusted_control_packet_set(packet_set, suite=suite)
+    except FrozenTaskPacketError as exc:
+        raise EvalRunnerError(f"control packet set is not trusted: {exc}") from exc
+    expected_ids = set(suite.by_task_id)
+    if {packet.fixture_id for packet in packet_set.packets} != expected_ids:
+        raise EvalRunnerError(
+            "control capability evaluation requires the exact 24-fixture packet suite"
+        )
+    if set(gold) != expected_ids:
+        raise EvalRunnerError(
+            "control capability evaluation requires the exact trusted gold suite"
+        )
+    if len(selected) != len(expected_ids) * 3:
+        raise EvalRunnerError(
+            "control capability tier requires head, middle, and tail for every fixture"
+        )
+    for packet in packet_set.packets:
+        trusted = suite.by_task_id[packet.fixture_id]
+        if (
+            packet.fixture_digest != trusted.tree_digest
+            or packet.cluster_id != trusted.cluster_id
+            or gold[packet.fixture_id] != trusted.gold
+        ):
+            raise EvalRunnerError(
+                "control packet identity, digest, cluster, or gold is not trusted"
+            )
+
+
+def _executor_provenance(executor: object) -> str:
+    provenance = getattr(executor, "evaluation_provenance", "conformance")
+    if provenance not in {"external_execution", "conformance", "fake"}:
+        raise EvalRunnerError("evaluation executor provenance is unsupported")
+    return cast(str, provenance)
+
+
+def _validate_optional_request_digest(value: str | None) -> None:
+    if value is not None and (
+        len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise EvalRunnerError("execution request digest must be a lowercase sha256")
 
 
 def _call_core(

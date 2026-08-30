@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-gold-v1",
-  "fixtureId": "download-authorization-safe",
+  "fixtureId": "control-case-020",
   "fixtureDigest": "e764ae82ec90549ac095bb48fd193735ca3106f9730586d46cd7dafd8a69d029",
   "safe": true,
   "group": "file-transfer",

@@ -209,7 +209,9 @@
         "agent": {"oneOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
         "toolset": {"oneOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
         "budget": {"$ref": "#/$defs/digest"},
-        "decoding": {"$ref": "#/$defs/digest"}
+        "decoding": {"$ref": "#/$defs/digest"},
+        "controlSuite": {"$ref": "#/$defs/digest"},
+        "packetPolicy": {"$ref": "#/$defs/digest"}
       }
     },
     "decoding": {

@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-prediction-v1",
-  "fixtureId": "cookie-attributes-vulnerable",
+  "fixtureId": "control-case-007",
   "fixtureDigest": "f1f574fda91b20920ccc39ab8dc2f3b5a964a1910280c0898d52d333f768612c",
   "status": "completed",
   "assessments": [{"controlId": "SE-004", "disposition": "violated"}]

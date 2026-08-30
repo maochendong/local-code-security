@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-prediction-v1",
-  "fixtureId": "csrf-transfer-safe",
+  "fixtureId": "control-case-010",
   "fixtureDigest": "5403d90ffd792b7d61838e99f8cb3196b43b4e65b40fcf4df5b8b8de1c5e8580",
   "status": "completed",
   "assessments": [{"controlId": "TX-001", "disposition": "met"}]

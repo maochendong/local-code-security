@@ -14,10 +14,12 @@ from typing import Any, Final, cast
 from code_security.contracts.canonical import CanonicalizationError, canonical_bytes
 
 from .bundles import EvalBundleStore, VerifiedEvalBundle, verify_bundle
+from .control_evidence import ControlEvidenceError, ControlEvidenceSet
 from .control_scorer import (
     CONTROL_REQUIRED_GROUPS,
     ControlAggregateScore,
 )
+from .control_suite import load_bundled_control_qualification_suite
 from .protocol import (
     EvalProfile,
     EvalProtocolError,
@@ -459,6 +461,7 @@ def _prepare_aggregate_evidence(
     _positive_integer(bootstrap_iterations, "aggregate bootstrapIterations")
     scanner = evidence.scanner_candidate
     scanner_profile = _verified_profile(scanner, expected_kind="candidate")
+    _require_control_protocol_bindings(scanner_profile, context="Scanner E2E")
     if (
         scanner_profile.track,
         scanner_profile.mode,
@@ -705,10 +708,22 @@ def _validate_required_tracks(value: object) -> tuple[str, ...]:
 
 def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
     results = _bundle_document(bundle, "run-results.json")
-    control_score, _trial_control_scores = _control_metrics_evidence(
+    declared_score, declared_trial_scores = _control_metrics_evidence(
         results,
         context="Scanner E2E",
     )
+    evidence = _trusted_control_evidence(
+        bundle,
+        target="scanner",
+        context="Scanner E2E",
+    )
+    _require_control_score_parity(
+        declared_score,
+        declared_trial_scores,
+        evidence,
+        context="Scanner E2E",
+    )
+    control_score = evidence.score
     aggregate_passed = results.get("absoluteGatesPassed")
     if not isinstance(aggregate_passed, bool):
         raise QualificationReceiptError(
@@ -734,6 +749,24 @@ def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
     failed_trial_ids: list[str] = []
     for trial in raw_trials:
         trial_mapping = _mapping(trial, "Scanner E2E trial")
+        fixture_rows = _array(
+            trial_mapping.get("fixtures"), "Scanner E2E trial fixture evidence"
+        )
+        if not fixture_rows:
+            raise QualificationReceiptError(
+                "Scanner E2E trial fixture evidence must not be empty"
+            )
+        fixture_ids = tuple(
+            _text(
+                _mapping(row, "Scanner E2E fixture row").get("fixtureId"),
+                "Scanner E2E fixture ID",
+            )
+            for row in fixture_rows
+        )
+        if len(set(fixture_ids)) != len(fixture_ids):
+            raise QualificationReceiptError(
+                "Scanner E2E trial fixture evidence contains duplicates"
+            )
         trial_passed = trial_mapping.get("absolutePassed")
         if not isinstance(trial_passed, bool):
             raise QualificationReceiptError(
@@ -788,6 +821,12 @@ def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
         reasons = (
             *reasons,
             "Scanner E2E control effectiveness absolute gates failed",
+        )
+    if not evidence.authorizing_provenance:
+        derived_passed = False
+        reasons = (
+            *reasons,
+            "Scanner E2E control evidence provenance is non-authorizing",
         )
     return {
         "status": (
@@ -920,6 +959,168 @@ def _control_metrics_evidence(
     return aggregate, trial_scores
 
 
+def _require_capability_task_evidence(
+    bundle: VerifiedEvalBundle,
+    results: Mapping[str, Any],
+    *,
+    context: str,
+) -> None:
+    raw_trials = _array(results.get("trials"), f"{context} task trials")
+    if len(raw_trials) != 3:
+        raise QualificationReceiptError(
+            f"{context} requires exactly three task evidence trials"
+        )
+    manifest_trials = _array(
+        bundle.manifest.get("trials"), f"{context} manifest trials"
+    )
+    expected = {
+        (
+            _mapping(trial, f"{context} manifest trial").get("trialId"),
+            _mapping(trial, f"{context} manifest trial").get("seed"),
+        )
+        for trial in manifest_trials
+    }
+    actual: set[tuple[object, object]] = set()
+    for raw_trial in raw_trials:
+        trial = _mapping(raw_trial, f"{context} task trial")
+        tasks = _array(trial.get("tasks"), f"{context} task evidence")
+        if not tasks:
+            raise QualificationReceiptError(
+                f"{context} task evidence must not be empty"
+            )
+        packet_ids = tuple(
+            _text(
+                _mapping(task, f"{context} task row").get("packetId"),
+                f"{context} task packet ID",
+            )
+            for task in tasks
+        )
+        if len(set(packet_ids)) != len(packet_ids):
+            raise QualificationReceiptError(
+                f"{context} task evidence contains duplicate packets"
+            )
+        actual.add((trial.get("trialId"), trial.get("seed")))
+    if actual != expected or len(actual) != 3:
+        raise QualificationReceiptError(
+            f"{context} task trial identities do not match its manifest"
+        )
+
+
+def _trusted_control_evidence(
+    bundle: VerifiedEvalBundle,
+    *,
+    target: str,
+    context: str,
+) -> ControlEvidenceSet:
+    try:
+        evidence = ControlEvidenceSet.from_mapping(
+            _bundle_document(bundle, "control-evidence.json")
+        )
+    except ControlEvidenceError as exc:
+        raise QualificationReceiptError(
+            f"{context} control evidence is invalid: {exc}"
+        ) from exc
+    if evidence.target != target:
+        raise QualificationReceiptError(
+            f"{context} control evidence target is incorrect"
+        )
+    if evidence.phase != bundle.manifest.get("phase"):
+        raise QualificationReceiptError(
+            f"{context} control evidence phase does not match its manifest"
+        )
+    if evidence.budget_tier != bundle.manifest.get("budgetTier"):
+        raise QualificationReceiptError(
+            f"{context} control evidence tier does not match its manifest"
+        )
+    protocol_inputs = _mapping(
+        bundle.manifest.get("protocolInputs"), f"{context} protocol inputs"
+    )
+    if (
+        protocol_inputs.get("controlSuite") != evidence.suite_digest
+        or protocol_inputs.get("packetPolicy") != evidence.packet_policy_digest
+    ):
+        raise QualificationReceiptError(
+            f"{context} control evidence is not bound to trusted protocol inputs"
+        )
+    if target == "capability" and (
+        protocol_inputs.get("corpus") != evidence.corpus_digest
+        or protocol_inputs.get("gold") != evidence.gold_digest
+        or protocol_inputs.get("scorer") != evidence.scorer_digest
+        or protocol_inputs.get("taskPackets") != evidence.packet_set_digest
+    ):
+        raise QualificationReceiptError(
+            f"{context} control evidence corpus/gold/scorer/packet binding differs"
+        )
+    manifest_trials = _array(
+        bundle.manifest.get("trials"), f"{context} manifest trials"
+    )
+    manifest_trial_ids = tuple(
+        sorted(
+            (
+                _text(_mapping(row, "manifest trial").get("trialId"), "trial ID"),
+                _mapping(row, "manifest trial").get("seed"),
+            )
+            for row in manifest_trials
+        )
+    )
+    evidence_trial_ids = tuple(
+        (trial.trial_id, trial.seed) for trial in evidence.trials
+    )
+    if manifest_trial_ids != evidence_trial_ids:
+        raise QualificationReceiptError(
+            f"{context} control evidence trials do not match its manifest"
+        )
+    return evidence
+
+
+def _require_control_protocol_bindings(
+    profile: EvalProfile, *, context: str
+) -> None:
+    suite = load_bundled_control_qualification_suite()
+    inputs = profile.protocol_inputs
+    if (
+        inputs.get("controlSuite") != suite.suite_digest
+        or inputs.get("packetPolicy") != suite.packet_policy_digest
+    ):
+        raise QualificationReceiptError(
+            f"{context} is not bound to the packaged control suite and packet policy"
+        )
+
+
+def _require_control_score_parity(
+    aggregate: ControlAggregateScore,
+    trials: Mapping[str, ControlAggregateScore],
+    evidence: ControlEvidenceSet,
+    *,
+    context: str,
+) -> None:
+    recomputed_trials = {
+        trial.trial_id: trial.score for trial in evidence.trials
+    }
+    if set(trials) != set(recomputed_trials):
+        raise QualificationReceiptError(
+            f"{context} declared control trial set differs from evidence"
+        )
+    if _canonical(
+        aggregate.to_mapping(), f"{context} declared control aggregate"
+    ) != _canonical(
+        evidence.score.to_mapping(), f"{context} recomputed control aggregate"
+    ):
+        raise QualificationReceiptError(
+            f"{context} declared control metrics differ from fixture evidence"
+        )
+    for trial_id, score in trials.items():
+        if _canonical(
+            score.to_mapping(), f"{context} declared trial {trial_id}"
+        ) != _canonical(
+            recomputed_trials[trial_id].to_mapping(),
+            f"{context} recomputed trial {trial_id}",
+        ):
+            raise QualificationReceiptError(
+                f"{context} declared control trial metrics differ from fixture evidence"
+            )
+
+
 def _control_metrics_document(value: object, context: str) -> ControlAggregateScore:
     mapping = _mapping(value, context)
     _exact_keys(
@@ -1048,6 +1249,12 @@ def _qualify_capability_pair(
 ]:
     candidate_profile = _verified_profile(candidate, expected_kind="candidate")
     reference_profile = _verified_profile(reference, expected_kind="reference")
+    _require_control_protocol_bindings(
+        candidate_profile, context="candidate capability"
+    )
+    _require_control_protocol_bindings(
+        reference_profile, context="reference capability"
+    )
     tier = candidate.manifest.get("budgetTier")
     if isinstance(tier, bool) or not isinstance(tier, int):
         raise QualificationReceiptError("capability candidate budgetTier is invalid")
@@ -1095,6 +1302,17 @@ def _qualify_capability_pair(
         )
 
     run_results = _bundle_document(candidate, "run-results.json")
+    _require_capability_task_evidence(
+        candidate,
+        run_results,
+        context="candidate capability",
+    )
+    reference_run_results = _bundle_document(reference, "run-results.json")
+    _require_capability_task_evidence(
+        reference,
+        reference_run_results,
+        context="reference capability",
+    )
     absolute_gates = run_results.get("absoluteGatesPassed")
     if not isinstance(absolute_gates, bool):
         raise QualificationReceiptError(
@@ -1104,20 +1322,55 @@ def _qualify_capability_pair(
     control_trial_scores: Mapping[str, ControlAggregateScore] = {}
     reference_control_score: ControlAggregateScore | None = None
     reference_control_trial_scores: Mapping[str, ControlAggregateScore] = {}
+    control_provenance_authorizing = True
     if candidate_profile.phase == "control_assessment":
         control_context = (
             "candidate capability cell "
             f"{(candidate_profile.track, candidate_profile.phase, tier)}"
         )
-        control_score, control_trial_scores = _control_metrics_evidence(
+        declared_control_score, declared_control_trials = _control_metrics_evidence(
             run_results,
             context=control_context,
         )
-        reference_control_score, reference_control_trial_scores = (
+        declared_reference_score, declared_reference_trials = (
             _control_metrics_evidence(
-                _bundle_document(reference, "run-results.json"),
+                reference_run_results,
                 context=f"reference {control_context}",
             )
+        )
+        candidate_evidence = _trusted_control_evidence(
+            candidate,
+            target="capability",
+            context=control_context,
+        )
+        reference_evidence = _trusted_control_evidence(
+            reference,
+            target="capability",
+            context=f"reference {control_context}",
+        )
+        _require_control_score_parity(
+            declared_control_score,
+            declared_control_trials,
+            candidate_evidence,
+            context=control_context,
+        )
+        _require_control_score_parity(
+            declared_reference_score,
+            declared_reference_trials,
+            reference_evidence,
+            context=f"reference {control_context}",
+        )
+        control_score = candidate_evidence.score
+        control_trial_scores = {
+            trial.trial_id: trial.score for trial in candidate_evidence.trials
+        }
+        reference_control_score = reference_evidence.score
+        reference_control_trial_scores = {
+            trial.trial_id: trial.score for trial in reference_evidence.trials
+        }
+        control_provenance_authorizing = (
+            candidate_evidence.authorizing_provenance
+            and reference_evidence.authorizing_provenance
         )
     if candidate_profile.mode == "agentic":
         _require_zero_agentic_policy(candidate)
@@ -1187,6 +1440,7 @@ def _qualify_capability_pair(
         absolute_gates_passed=(
             absolute_gates
             and (control_score is None or control_score.absolute_gates_pass())
+            and control_provenance_authorizing
         ),
         baseline=BaselineState(
             bundle_id=reference.bundle_id,
@@ -1203,12 +1457,22 @@ def _qualify_capability_pair(
     )
     if (
         control_score is not None
-        and not control_score.absolute_gates_pass()
+        and (
+            not control_score.absolute_gates_pass()
+            or not control_provenance_authorizing
+        )
         and assessment.status is QualificationStatus.NOT_QUALIFIED
     ):
         assessment = QualificationAssessment(
             assessment.status,
-            (*assessment.reasons, "control assessment absolute gates failed"),
+            (
+                *assessment.reasons,
+                (
+                    "control assessment evidence provenance is non-authorizing"
+                    if not control_provenance_authorizing
+                    else "control assessment absolute gates failed"
+                ),
+            ),
             assessment.summaries,
             assessment.comparisons,
         )

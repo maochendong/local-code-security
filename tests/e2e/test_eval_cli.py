@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -12,6 +13,9 @@ from typing import Any
 import pytest
 
 from code_security.evaluation.bundles import EvalBundleStore
+from code_security.evaluation.control_suite import (
+    load_bundled_control_qualification_suite,
+)
 from code_security.evaluation.protocol import EvalProfile
 from code_security.evaluation.qualification_receipt import (
     verify_aggregate_qualification_receipt,
@@ -20,13 +24,13 @@ from code_security.evaluation.qualification_receipt import (
 from code_security.evaluation.runner import EvalRunSpec
 from tests.contract.test_eval_manifest_v2 import manifest
 from tests.integration.test_eval_runner_fake import (
-    FIXTURE_ID,
     GOLD_PATH,
     PREDICTION_PATH,
     REPOSITORY_PATH,
     _packet_set,
     _profile,
     _run_spec,
+    _trusted_control_packet_set,
 )
 from tests.support.qualification_suite import build_fake_qualification_suite
 
@@ -167,8 +171,8 @@ def _run_spec_document(spec: EvalRunSpec) -> dict[str, object]:
     }
 
 
-def _packet_set_document() -> dict[str, object]:
-    packet_set = _packet_set()
+def _packet_set_document(*, trusted_control: bool = False) -> dict[str, object]:
+    packet_set = _trusted_control_packet_set() if trusted_control else _packet_set()
     return {
         "schemaVersion": "frozen-task-packet-set-v1",
         "packetSetId": packet_set.packet_set_id,
@@ -183,11 +187,21 @@ def _write_external_adapter_inputs(
     *,
     scanner: bool = False,
     prediction_path: Path = PREDICTION_PATH,
+    control_prediction_paths: dict[str, str] | None = None,
+    control_prediction_task_ids: dict[str, str] | None = None,
+    evaluation_provenance: str = "conformance",
 ) -> dict[str, Path]:
     spec_path = tmp_path / "spec.json"
     spec_path.write_text(json.dumps(_run_spec_document(spec)), encoding="utf-8")
     packet_path = tmp_path / "packets.json"
-    packet_path.write_text(json.dumps(_packet_set_document()), encoding="utf-8")
+    packet_path.write_text(
+        json.dumps(
+            _packet_set_document(
+                trusted_control=spec.profile.phase == "control_assessment"
+            )
+        ),
+        encoding="utf-8",
+    )
     scanner_tasks = tmp_path / "scanner-tasks.json"
     scanner_tasks.write_text(
         json.dumps(
@@ -211,7 +225,7 @@ def _write_external_adapter_inputs(
     adapter_script.write_text(
         "\n".join(
             (
-                "import json, sys",
+                "import hashlib, json, pathlib, re, sys",
                 "request = json.loads(sys.stdin.readline())",
                 "assert sys.stdin.read() == ''",
                 "serialized = json.dumps(request).lower()",
@@ -223,9 +237,44 @@ def _write_external_adapter_inputs(
                 "assert len(request['run']['benchmarkProtocolId']) == 64",
                 "assert isinstance(request['run']['protocolInputs'], dict)",
                 "assert isinstance(request['run']['runtime'], dict)",
-                f"prediction = json.load(open({str(prediction_path)!r}, encoding='utf-8'))",
-                "candidate_set = None",
+                "assert re.fullmatch(r'eval-task-[0-9a-f]{32,64}', request['taskId'])",
+                "assert 'fixtureid' not in json.dumps(request['task']).lower()",
+                "assert 'fixturedigest' not in json.dumps(request['task']).lower()",
+                "assert 'clusterid' not in json.dumps(request['task']).lower()",
+                "assert '-vulnerable' not in json.dumps(request['task']).lower()",
+                "assert '-safe' not in json.dumps(request['task']).lower()",
+                "is_control = request['evaluationTarget'] == 'control-assessment'",
+                "assert request['resultSchemaVersion'] == (",
+                "  'control-prediction-v1' if is_control else 'prediction-v1'",
+                ")",
+                "repository = None",
                 "if request['kind'] == 'scanner':",
+                "  repository = pathlib.Path(request['task']['repository'])",
+                "  assert repository.name == 'repository'",
+                "  assert repository.is_dir()",
+                (
+                    f"control_predictions = {control_prediction_paths!r}"
+                    if control_prediction_paths is not None
+                    else "control_predictions = None"
+                ),
+                (
+                    f"control_prediction_tasks = {control_prediction_task_ids!r}"
+                    if control_prediction_task_ids is not None
+                    else "control_prediction_tasks = None"
+                ),
+                (
+                    "prediction_path = (control_prediction_tasks[request['taskId']] "
+                    "if control_prediction_tasks is not None else "
+                    "control_predictions[hashlib.sha256("
+                    "(repository / 'app.py').read_bytes()).hexdigest()]) "
+                    f"if is_control else {str(prediction_path)!r}"
+                    if control_prediction_paths is not None
+                    or control_prediction_task_ids is not None
+                    else f"prediction_path = {str(prediction_path)!r}"
+                ),
+                "prediction = json.load(open(prediction_path, encoding='utf-8'))",
+                "candidate_set = None",
+                "if request['kind'] == 'scanner' and not is_control:",
                 "  candidate_set = {",
                 "    'schemaVersion': 'scanner-candidates-v1',",
                 "    'fixtureId': prediction['fixtureId'],",
@@ -275,6 +324,7 @@ def _write_external_adapter_inputs(
                 "timeoutSeconds": 5,
                 "maxResponseBytes": 1_000_000,
                 "maxStderrBytes": 65_536,
+                "evaluationProvenance": evaluation_provenance,
             }
         ),
         encoding="utf-8",
@@ -375,48 +425,23 @@ def test_control_capability_adapter_receives_packets_but_never_gold_or_scores(
 ) -> None:
     profile = _profile(phase="control_assessment", **profile_changes)
     spec = _run_spec(profile)
-    control_gold = tmp_path / "control-gold"
-    control_gold.mkdir()
-    digest = json.loads(GOLD_PATH.read_text(encoding="utf-8"))["fixtureDigest"]
-    (control_gold / f"{FIXTURE_ID}.json").write_text(
-        json.dumps(
-            {
-                "schemaVersion": "control-gold-v1",
-                "fixtureId": FIXTURE_ID,
-                "fixtureDigest": digest,
-                "safe": False,
-                "group": "file-transfer",
-                "expectedViolatedControls": ["FS-008"],
-                "expectedAssessments": [
-                    {
-                        "controlId": "FS-008",
-                        "assessmentMode": "hybrid",
-                        "disposition": "violated",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    prediction = tmp_path / "control-prediction.json"
-    prediction.write_text(
-        json.dumps(
-            {
-                "schemaVersion": "control-prediction-v1",
-                "fixtureId": FIXTURE_ID,
-                "fixtureDigest": digest,
-                "status": "completed",
-                "assessments": [
-                    {"controlId": "FS-008", "disposition": "violated"}
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    fixture_root = GOLD_PATH.parents[2]
+    control_gold = fixture_root / "control_gold"
+    control_prediction_dir = fixture_root / "control_predictions/perfect"
+    prediction_by_fixture: dict[str, str] = {}
+    for prediction_path in control_prediction_dir.glob("*.json"):
+        prediction = json.loads(prediction_path.read_text(encoding="utf-8"))
+        prediction_by_fixture[prediction["fixtureId"]] = str(prediction_path)
+    prediction_by_task_id = {
+        f"eval-task-{packet.digest}": prediction_by_fixture[packet.fixture_id]
+        for packet in _trusted_control_packet_set().packets
+        if packet.phase == "control_assessment" and packet.budget_tier == 32_768
+    }
     inputs = _write_external_adapter_inputs(
         tmp_path,
         spec,
-        prediction_path=prediction,
+        control_prediction_task_ids=prediction_by_task_id,
+        evaluation_provenance="external_execution",
     )
 
     result = _run(
@@ -440,8 +465,14 @@ def test_control_capability_adapter_receives_packets_but_never_gold_or_scores(
         (Path(payload["path"]) / "run-results.json").read_text(encoding="utf-8")
     )
     assert run_results["controlMetrics"]["violationRecall"] == 1.0
-    assert run_results["controlMetrics"]["safeSpecificity"] is None
-    assert run_results["controlMetrics"]["absolutePassed"] is False
+    assert run_results["controlMetrics"]["safeSpecificity"] == 1.0
+    assert run_results["controlMetrics"]["absolutePassed"] is True
+    control_evidence = json.loads(
+        (Path(payload["path"]) / "control-evidence.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert control_evidence["provenance"] == "external_execution"
 
 
 def test_installed_scanner_eval_reports_host_scored_candidate_origins(
@@ -483,6 +514,95 @@ def test_installed_scanner_eval_reports_host_scored_candidate_origins(
         "modelOnly": {"tp": 3, "fn": 0, "recall": 1.0},
         "combined": {"tp": 3, "fn": 0, "recall": 1.0},
     }
+
+
+def test_installed_scanner_eval_executes_external_control_corpus_without_identity_leak(
+    tmp_path: Path,
+) -> None:
+    profile = _profile(
+        track="scanner-e2e",
+        mode="scanner",
+        phase="full",
+        backend="scan-engine",
+        analyzer_mode="frozen",
+    )
+    spec = _run_spec(profile, tier=None)
+    fixture_root = GOLD_PATH.parents[2]
+    control_gold_dir = fixture_root / "control_gold"
+    control_repository_dir = fixture_root / "control_repos"
+    control_prediction_dir = fixture_root / "control_predictions/perfect"
+    control_tasks: list[dict[str, str]] = []
+    control_predictions: dict[str, str] = {}
+    control_suite = load_bundled_control_qualification_suite()
+    for gold_path in sorted(control_gold_dir.glob("*.json")):
+        gold = json.loads(gold_path.read_text(encoding="utf-8"))
+        trusted = control_suite.by_task_id[gold["fixtureId"]]
+        repository = control_repository_dir / gold_path.stem
+        control_tasks.append(
+            {
+                "fixtureId": gold["fixtureId"],
+                "fixtureDigest": gold["fixtureDigest"],
+                "repository": str(repository),
+                "clusterId": trusted.cluster_id,
+            }
+        )
+        content_digest = hashlib.sha256(
+            (repository / "app.py").read_bytes()
+        ).hexdigest()
+        control_predictions[content_digest] = str(
+            control_prediction_dir / gold_path.name
+        )
+    control_task_path = tmp_path / "control-scanner-tasks.json"
+    control_task_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "scanner-task-set-v1",
+                "tasks": control_tasks,
+            }
+        ),
+        encoding="utf-8",
+    )
+    inputs = _write_external_adapter_inputs(
+        tmp_path,
+        spec,
+        scanner=True,
+        control_prediction_paths=control_predictions,
+        evaluation_provenance="external_execution",
+    )
+
+    result = _run(
+        "run",
+        "scanner-e2e",
+        "--spec",
+        str(inputs["spec"]),
+        "--adapter-config",
+        str(inputs["adapter"]),
+        "--gold-dir",
+        str(GOLD_PATH.parent),
+        "--scanner-tasks",
+        str(inputs["scanner_tasks"]),
+        "--control-gold-dir",
+        str(control_gold_dir),
+        "--control-scanner-tasks",
+        str(control_task_path),
+        "--store",
+        str(tmp_path / "bundles"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    run_results = json.loads(
+        (Path(payload["path"]) / "run-results.json").read_text(encoding="utf-8")
+    )
+    assert run_results["controlMetrics"]["absolutePassed"] is True
+    assert run_results["controlMetrics"]["violationRecall"] == 1.0
+    assert run_results["controlMetrics"]["safeSpecificity"] == 1.0
+    control_evidence = json.loads(
+        (Path(payload["path"]) / "control-evidence.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert control_evidence["provenance"] == "external_execution"
 
 
 def test_installed_baseline_refresh_executes_only_after_explicit_network_gate(

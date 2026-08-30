@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-prediction-v1",
-  "fixtureId": "api-overfetch-pii-vulnerable",
+  "fixtureId": "control-case-015",
   "fixtureDigest": "d2431602de4edb80453f5f111a98280e578a0aa2abd12654310c934196863558",
   "status": "completed",
   "assessments": [{"controlId": "API-012", "disposition": "violated"}]

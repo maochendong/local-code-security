@@ -1,6 +1,6 @@
 {
   "schemaVersion": "control-prediction-v1",
-  "fixtureId": "sensitive-data-logging-vulnerable",
+  "fixtureId": "control-case-023",
   "fixtureDigest": "5ee3d79517b3363040398e9647ad4edf9eb4921a194c4b491a981195bf66655a",
   "status": "completed",
   "assessments": [{"controlId": "DP-007", "disposition": "violated"}]

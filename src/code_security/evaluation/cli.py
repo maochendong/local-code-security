@@ -349,11 +349,19 @@ def _execute_external(
             if arguments.control_scanner_tasks is None
             else load_scanner_tasks(arguments.control_scanner_tasks)
         )
+        scanner_tasks = load_scanner_tasks(arguments.scanner_tasks)
         return EvalRunner(
-            scanner_executor=ExternalScannerExecutor(adapter, spec)
+            scanner_executor=ExternalScannerExecutor(
+                adapter,
+                spec,
+                control_task_keys=frozenset(
+                    (task.fixture_id, task.fixture_digest)
+                    for task in control_tasks
+                ),
+            )
         ).run_scanner(
             spec,
-            load_scanner_tasks(arguments.scanner_tasks),
+            scanner_tasks,
             cast(Mapping[str, GoldFixture], gold),
             control_tasks=control_tasks,
             control_gold=cast(Mapping[str, ControlGoldFixture] | None, control_gold),
