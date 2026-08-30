@@ -25,6 +25,7 @@ SCHEMA_FILES = {
     "scan-manifest-v1": "scan-manifest-v1.schema.json",
     "findings-v1": "findings-v1.schema.json",
     "coverage-v1": "coverage-v1.schema.json",
+    "control-coverage-v1": "control-coverage-v1.schema.json",
     "eval-manifest-v1": "eval-manifest-v1.schema.json",
 }
 
