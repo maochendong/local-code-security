@@ -16,14 +16,11 @@ from code_security.application.contracts import (
     build_contract_bundle,
     verify_contract_bundle,
 )
-from code_security.application.control_assessment import (
-    ControlEvidenceLocation,
-    ControlObservation,
-    ControlObservationKind,
-)
+from code_security.application.control_catalog import load_bundled_control_catalog
 from code_security.application.control_projection import project_control_coverage
 from code_security.contracts.canonical import canonical_bytes, canonical_sha256
 from code_security.contracts.registry import ContractError
+from code_security.contracts.resources import ResourceRegistry
 from code_security.domain import (
     BASELINE_RISK_SURFACES,
     CONTROL_PROFILES,
@@ -45,42 +42,24 @@ from code_security.domain.controls import ControlCatalog
 
 
 def _catalog() -> ControlCatalog:
-    return ControlCatalog.from_mapping(
-        {
-            "version": "security-controls-v1",
-            "controls": [
-                {
-                    "controlId": "AC-004",
-                    "title": "Server-side authorization",
-                    "objective": "Protected actions enforce authorization on the server.",
-                    "domain": "access-control",
-                    "profileIds": ["access-control"],
-                    "assessmentMode": "model",
-                    "evidenceRequirements": {
-                        "positive": ["A server-side authorization decision."],
-                        "violation": ["A protected action without authorization."],
-                    },
-                    "familyIds": ["broken-access-control"],
-                    "cwe": ["CWE-862"],
-                    "detectorRuleIds": [],
-                    "sourceReferences": ["IMG_0676.PNG:18-47"],
-                }
-            ],
-        }
-    )
+    return load_bundled_control_catalog(ResourceRegistry())
 
 
-def _applicability(catalog: ControlCatalog) -> ControlApplicabilitySnapshot:
+def _applicability(
+    catalog: ControlCatalog,
+    *,
+    applicable_profiles: frozenset[str] = frozenset(),
+) -> ControlApplicabilitySnapshot:
     return ControlApplicabilitySnapshot(
         catalog.digest,
         tuple(
             ControlProfileDecision(
                 profile_id=profile_id,
-                applicable=profile_id == "access-control",
+                applicable=profile_id in applicable_profiles,
                 source=(
                     "operator_enabled"
-                    if profile_id == "access-control"
-                    else "not_detected"
+                    if profile_id in applicable_profiles
+                    else "operator_disabled"
                 ),
                 evidence_reference=f"test:{profile_id}",
                 evidence_digest="a" * 64,
@@ -125,38 +104,33 @@ def _contract_arguments(tmp_path: Path) -> dict[str, Any]:
     }
 
 
-def _control_snapshot(*, complete: bool = False) -> ControlCoverageSnapshot:
+def _control_snapshot(
+    *,
+    applicable_profiles: frozenset[str] = frozenset(),
+) -> ControlCoverageSnapshot:
     catalog = _catalog()
-    observations = (
-        (
-            ControlObservation(
-                observation_id="control-observation:" + "b" * 64,
-                control_id="AC-004",
-                kind=ControlObservationKind.POSITIVE,
-                rationale="Server-side authorization guard verified.",
-                locations=(
-                    ControlEvidenceLocation(
-                        path="app.py",
-                        start_line=1,
-                        end_line=1,
-                        role="root_control",
-                        digest="c" * 64,
-                    ),
-                ),
-                task_id="control-pack:test",
-                candidate_id=None,
-                accepted=True,
-            ),
-        )
-        if complete
-        else ()
-    )
     return project_control_coverage(
         catalog,
-        _applicability(catalog),
-        observations,
+        _applicability(catalog, applicable_profiles=applicable_profiles),
+        (),
         CandidateLedger("scan-1"),
         scan_id="scan-1",
+    )
+
+
+def _replace_assessment(
+    snapshot: ControlCoverageSnapshot,
+    assessment: ControlAssessment,
+) -> ControlCoverageSnapshot:
+    assessments = tuple(
+        assessment if item.control_id == assessment.control_id else item
+        for item in snapshot.assessments
+    )
+    return ControlCoverageSnapshot(
+        snapshot.catalog,
+        snapshot.applicability,
+        assessments,
+        ControlCoverageSummary.from_assessments(assessments),
     )
 
 
@@ -189,32 +163,27 @@ def test_control_catalog_marker_and_contract_must_be_present_together(
     with pytest.raises(ContractError, match="requires a control-catalog recipe marker"):
         build_contract_bundle(
             **values,
-            control_coverage=_control_snapshot(complete=True),
+            control_coverage=_control_snapshot(),
         )
 
     values = _contract_arguments(tmp_path / "wrong-digest")
     values["recipe"] = {"resources": {"controlCatalog": "f" * 64}}
-    with pytest.raises(ContractError, match="digest disagrees"):
+    with pytest.raises(ContractError, match="bundled control catalog"):
         build_contract_bundle(
             **values,
-            control_coverage=_control_snapshot(complete=True),
+            control_coverage=_control_snapshot(),
         )
 
 
 def test_control_contract_rejects_unknown_finding_reference(tmp_path: Path) -> None:
     snapshot = _control_snapshot()
-    assessment = ControlAssessment(
-        control_id="AC-004",
+    assessment = replace(
+        snapshot.by_control["AC-004"],
         disposition=ControlDisposition.VIOLATED,
         reason="reportable_finding_cross_references_control",
-        finding_ids=("finding_missing",),
+        finding_ids=("finding_" + "f" * 24,),
     )
-    invalid = ControlCoverageSnapshot(
-        snapshot.catalog,
-        snapshot.applicability,
-        (assessment,),
-        ControlCoverageSummary.from_assessments((assessment,)),
-    )
+    invalid = _replace_assessment(snapshot, assessment)
 
     with pytest.raises(ContractError, match="unknown finding"):
         build_contract_bundle(
@@ -234,7 +203,7 @@ def test_new_bundle_contains_strict_control_identity_and_exact_counts(
 
     bundle = build_contract_bundle(
         **values,
-        control_coverage=_control_snapshot(complete=True),
+        control_coverage=_control_snapshot(),
     )
     verify_contract_bundle(bundle)
 
@@ -249,18 +218,32 @@ def test_new_bundle_contains_strict_control_identity_and_exact_counts(
     assert [item["profileId"] for item in payload["profiles"]] == list(
         CONTROL_PROFILES
     )
-    assert payload["assessments"][0]["controlId"] == "AC-004"
+    assert len(payload["assessments"]) == 110
+    assert payload["assessments"][0]["controlId"] == "AC-001"
     assert payload["counts"] == {
-        "total": 1,
+        "total": 110,
         "byDisposition": {
-            "met": 1,
+            "met": 0,
             "violated": 0,
-            "notApplicable": 0,
+            "notApplicable": 110,
             "needsFollowUp": 0,
             "notAssessed": 0,
         },
-        "byDomain": [{"domain": "access-control", "total": 1}],
-        "byMode": [{"assessmentMode": "model", "total": 1}],
+        "byDomain": [
+            {"domain": "access-control", "total": 20},
+            {"domain": "api-security", "total": 12},
+            {"domain": "data-protection", "total": 27},
+            {"domain": "file-transfer", "total": 11},
+            {"domain": "mobile-client", "total": 7},
+            {"domain": "session-security", "total": 18},
+            {"domain": "transaction-security", "total": 9},
+            {"domain": "transport-security", "total": 6},
+        ],
+        "byMode": [
+            {"assessmentMode": "hybrid", "total": 31},
+            {"assessmentMode": "manual_evidence", "total": 23},
+            {"assessmentMode": "model", "total": 56},
+        ],
     }
     assert tuple(document.name for document in bundle.documents)[-1] == (
         "control-coverage.json"
@@ -273,7 +256,9 @@ def test_complete_scan_rejects_incomplete_automatic_control_coverage(
     with pytest.raises(ContractError, match="automatic control coverage"):
         build_contract_bundle(
             **_contract_arguments(tmp_path),
-            control_coverage=_control_snapshot(),
+            control_coverage=_control_snapshot(
+                applicable_profiles=frozenset({"access-control"})
+            ),
         )
 
 
@@ -281,8 +266,8 @@ def test_control_contract_requires_every_catalog_control(tmp_path: Path) -> None
     snapshot = _control_snapshot()
     missing = replace(
         snapshot,
-        assessments=(),
-        summary=ControlCoverageSummary.from_assessments(()),
+        assessments=snapshot.assessments[:-1],
+        summary=ControlCoverageSummary.from_assessments(snapshot.assessments[:-1]),
     )
 
     with pytest.raises(ContractError, match="every catalog control"):
@@ -309,7 +294,7 @@ def test_control_contract_requires_every_catalog_control(tmp_path: Path) -> None
                 control_id="AC-004",
                 disposition=ControlDisposition.NEEDS_FOLLOW_UP,
                 reason="insufficient_or_conflicting_evidence",
-                candidate_ids=("candidate_missing",),
+                candidate_ids=("candidate_" + "f" * 24,),
             ),
             "unknown candidate",
         ),
@@ -321,11 +306,13 @@ def test_control_contract_rejects_unknown_observation_and_candidate_references(
     message: str,
 ) -> None:
     original = _control_snapshot()
-    invalid = ControlCoverageSnapshot(
-        original.catalog,
-        original.applicability,
-        (assessment,),
-        ControlCoverageSummary.from_assessments((assessment,)),
+    invalid = _replace_assessment(
+        original,
+        replace(
+            assessment,
+            disposition=ControlDisposition.NEEDS_FOLLOW_UP,
+            reason="insufficient_or_conflicting_evidence",
+        ),
     )
     values = _contract_arguments(tmp_path)
     values.update(
@@ -347,13 +334,186 @@ def _rebuild(document: ContractDocument, payload: dict[str, Any]) -> ContractDoc
     )
 
 
+def _valid_control_bundle(tmp_path: Path):
+    return build_contract_bundle(
+        **_contract_arguments(tmp_path),
+        control_coverage=_control_snapshot(),
+    )
+
+
+def test_builder_rejects_nonbundled_control_catalog(tmp_path: Path) -> None:
+    snapshot = _control_snapshot()
+    forged_catalog = replace(snapshot.catalog, digest="f" * 64)
+    forged_applicability = replace(snapshot.applicability, catalog_digest="f" * 64)
+    forged_snapshot = ControlCoverageSnapshot(
+        forged_catalog,
+        forged_applicability,
+        snapshot.assessments,
+        snapshot.summary,
+    )
+    values = _contract_arguments(tmp_path)
+    values["recipe"] = {"resources": {"controlCatalog": "f" * 64}}
+
+    with pytest.raises(ContractError, match="bundled control catalog"):
+        build_contract_bundle(**values, control_coverage=forged_snapshot)
+
+
+def test_verifier_rejects_bundled_digest_with_only_one_assessment(
+    tmp_path: Path,
+) -> None:
+    bundle = _valid_control_bundle(tmp_path)
+    assert bundle.control_coverage is not None
+    payload = deepcopy(bundle.control_coverage.payload)
+    payload["assessments"] = [payload["assessments"][0]]
+    payload["counts"] = {
+        "total": 1,
+        "byDisposition": {
+            "met": 0,
+            "violated": 0,
+            "notApplicable": 1,
+            "needsFollowUp": 0,
+            "notAssessed": 0,
+        },
+        "byDomain": [{"domain": "access-control", "total": 1}],
+        "byMode": [{"assessmentMode": "hybrid", "total": 1}],
+    }
+
+    with pytest.raises(ContractError, match="110 bundled controls"):
+        verify_contract_bundle(
+            replace(
+                bundle,
+                control_coverage=_rebuild(bundle.control_coverage, payload),
+            )
+        )
+
+
+def test_external_verifier_rejects_unknown_control_finding_reference(
+    tmp_path: Path,
+) -> None:
+    bundle = _valid_control_bundle(tmp_path)
+    assert bundle.control_coverage is not None
+    payload = deepcopy(bundle.control_coverage.payload)
+    assessment = next(
+        item for item in payload["assessments"] if item["controlId"] == "AC-004"
+    )
+    assessment["disposition"] = "violated"
+    assessment["reason"] = "reportable_finding_cross_references_control"
+    assessment["findingIds"] = ["finding_" + "f" * 24]
+    payload["counts"]["byDisposition"]["notApplicable"] -= 1
+    payload["counts"]["byDisposition"]["violated"] += 1
+
+    with pytest.raises(ContractError, match="unknown finding"):
+        verify_contract_bundle(
+            replace(
+                bundle,
+                control_coverage=_rebuild(bundle.control_coverage, payload),
+            )
+        )
+
+
+def test_external_verifier_restricts_not_assessed_to_manual_controls(
+    tmp_path: Path,
+) -> None:
+    bundle = _valid_control_bundle(tmp_path)
+    assert bundle.control_coverage is not None
+    payload = deepcopy(bundle.control_coverage.payload)
+    assessment = next(
+        item for item in payload["assessments"] if item["controlId"] == "AC-001"
+    )
+    assessment["disposition"] = "not_assessed"
+    assessment["reason"] = "manual_evidence_required"
+    payload["counts"]["byDisposition"]["notApplicable"] -= 1
+    payload["counts"]["byDisposition"]["notAssessed"] += 1
+
+    with pytest.raises(ContractError, match=r"not_assessed.*manual"):
+        verify_contract_bundle(
+            replace(
+                bundle,
+                control_coverage=_rebuild(bundle.control_coverage, payload),
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("domain", "api-security"), ("assessmentMode", "model")],
+)
+def test_external_verifier_rejects_control_metadata_drift(
+    tmp_path: Path,
+    field: str,
+    value: str,
+) -> None:
+    bundle = _valid_control_bundle(tmp_path)
+    assert bundle.control_coverage is not None
+    payload = deepcopy(bundle.control_coverage.payload)
+    assessment = next(
+        item for item in payload["assessments"] if item["controlId"] == "AC-001"
+    )
+    assessment[field] = value
+
+    with pytest.raises(ContractError, match="metadata disagrees"):
+        verify_contract_bundle(
+            replace(
+                bundle,
+                control_coverage=_rebuild(bundle.control_coverage, payload),
+            )
+        )
+
+
+def test_external_verifier_allows_shared_and_unrelated_findings(tmp_path: Path) -> None:
+    bundle = _valid_control_bundle(tmp_path)
+    assert bundle.control_coverage is not None
+    linked_id = "finding_" + "a" * 24
+    unrelated_id = "finding_" + "b" * 24
+    findings_payload = deepcopy(bundle.findings.payload)
+    findings_payload["findings"] = [
+        _external_finding(linked_id, "a"),
+        _external_finding(unrelated_id, "b"),
+    ]
+    control_payload = deepcopy(bundle.control_coverage.payload)
+    for control_id in ("AC-001", "AC-002"):
+        assessment = next(
+            item
+            for item in control_payload["assessments"]
+            if item["controlId"] == control_id
+        )
+        assessment["disposition"] = "violated"
+        assessment["reason"] = "reportable_finding_cross_references_control"
+        assessment["findingIds"] = [linked_id]
+    control_payload["counts"]["byDisposition"]["notApplicable"] -= 2
+    control_payload["counts"]["byDisposition"]["violated"] += 2
+
+    verify_contract_bundle(
+        replace(
+            bundle,
+            findings=_rebuild(bundle.findings, findings_payload),
+            control_coverage=_rebuild(bundle.control_coverage, control_payload),
+        )
+    )
+
+
+def _external_finding(finding_id: str, suffix: str) -> dict[str, Any]:
+    return {
+        "findingId": finding_id,
+        "occurrenceId": "occurrence_" + suffix * 24,
+        "fingerprint": "finding:v1:" + suffix * 64,
+        "title": f"External finding {suffix}",
+        "familyId": "broken-access-control",
+        "severity": "high",
+        "confidence": 0.9,
+        "summary": "Evidence-backed external finding.",
+        "locations": [{"path": "app.py"}],
+        "attackPath": {},
+    }
+
+
 def test_verifier_rejects_unknown_profile_even_with_matching_digest(
     tmp_path: Path,
 ) -> None:
     values = _contract_arguments(tmp_path)
     bundle = build_contract_bundle(
         **values,
-        control_coverage=_control_snapshot(complete=True),
+        control_coverage=_control_snapshot(),
     )
     assert bundle.control_coverage is not None
     payload = deepcopy(bundle.control_coverage.payload)
@@ -386,7 +546,7 @@ def test_verifier_enforces_control_recipe_marker_cross_document_invariant(
     values = _contract_arguments(tmp_path)
     new_bundle = build_contract_bundle(
         **values,
-        control_coverage=_control_snapshot(complete=True),
+        control_coverage=_control_snapshot(),
     )
 
     with pytest.raises(ContractError, match="present together"):

@@ -5,6 +5,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any, Literal
 
 from code_security.adapters.inventory import Inventory
@@ -15,9 +16,12 @@ from code_security.application.candidates import (
 )
 from code_security.contracts.canonical import canonical_bytes, canonical_sha256
 from code_security.contracts.registry import ContractError, SchemaRegistry
+from code_security.contracts.resources import ResourceError, ResourceRegistry
 from code_security.domain import (
     BASELINE_RISK_SURFACES,
     CONTROL_PROFILES,
+    ControlCatalog,
+    ControlCatalogError,
     ControlCoverageSnapshot,
     CoverageSnapshot,
     FileCoverageSnapshot,
@@ -26,6 +30,10 @@ from code_security.domain import (
     ScanStatus,
     SurfaceCoverage,
 )
+
+_CONTROL_OBSERVATION_ID_PATTERN = re.compile(r"^control-observation:[0-9a-f]{64}$")
+_CANDIDATE_ID_PATTERN = re.compile(r"^candidate_[0-9a-f]{24}$")
+_FINDING_ID_PATTERN = re.compile(r"^finding_[0-9a-f]{24}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,9 +178,18 @@ def build_contract_bundle(
         raise ContractError(
             "a control-coverage contract requires a control-catalog recipe marker"
         )
+    trusted_catalog: ControlCatalog | None = None
+    if recipe_catalog_digest is not None or control_coverage is not None:
+        trusted_catalog = _bundled_control_catalog()
+        if recipe_catalog_digest != trusted_catalog.digest:
+            raise ContractError(
+                "control-catalog recipe marker does not match the bundled control catalog"
+            )
     if control_coverage is not None:
+        assert trusted_catalog is not None
         control_payload = _control_coverage_payload(
             control_coverage,
+            trusted_catalog=trusted_catalog,
             scan_id=scan_id,
             status=status,
             terminal_reason=terminal_reason,
@@ -186,8 +203,6 @@ def build_contract_bundle(
             raise ContractError(
                 "a complete scan requires complete automatic control coverage"
             )
-        if recipe_catalog_digest != control_coverage.catalog.digest:
-            raise ContractError("control catalog digest disagrees with the scan recipe")
 
     schema_registry = registry or SchemaRegistry()
     schema_registry.validate("scan-manifest-v1", manifest_payload)
@@ -238,7 +253,11 @@ def verify_contract_bundle(
             raise ContractError(f"{document.name} digest mismatch")
         schema_registry.validate(schema_name, document.payload)
         if document.name == "control-coverage.json":
-            _verify_control_document(document.payload)
+            _verify_control_document(
+                document.payload,
+                trusted_catalog=_bundled_control_catalog(),
+                findings=bundle.findings.payload,
+            )
     scan_ids = {document.payload["scanId"] for document in bundle.documents}
     statuses = {document.payload["scanStatus"] for document in bundle.documents}
     reasons = {document.payload.get("terminalReason") for document in bundle.documents}
@@ -269,16 +288,28 @@ def verify_contract_bundle(
         assert bundle.control_coverage is not None
         if catalog_marker != bundle.control_coverage.payload["catalogDigest"]:
             raise ContractError("control catalog digest disagrees with the scan recipe")
+        if catalog_marker != _bundled_control_catalog().digest:
+            raise ContractError(
+                "control-catalog recipe marker does not match the bundled control catalog"
+            )
 
 
 def _control_coverage_payload(
     snapshot: ControlCoverageSnapshot,
     *,
+    trusted_catalog: ControlCatalog,
     scan_id: str,
     status: ScanStatus,
     terminal_reason: str | None,
 ) -> dict[str, Any]:
-    expected_control_ids = tuple(snapshot.catalog.by_id)
+    if (
+        snapshot.catalog.version != trusted_catalog.version
+        or snapshot.catalog.digest != trusted_catalog.digest
+        or canonical_bytes(snapshot.catalog.to_mapping())
+        != canonical_bytes(trusted_catalog.to_mapping())
+    ):
+        raise ContractError("control coverage does not use the bundled control catalog")
+    expected_control_ids = tuple(trusted_catalog.by_id)
     actual_control_ids = tuple(item.control_id for item in snapshot.assessments)
     if actual_control_ids != expected_control_ids:
         raise ContractError("control coverage must assess every catalog control exactly once")
@@ -297,8 +328,8 @@ def _control_coverage_payload(
     assessments = [
         {
             "controlId": item.control_id,
-            "domain": snapshot.catalog.by_id[item.control_id].domain,
-            "assessmentMode": snapshot.catalog.by_id[
+            "domain": trusted_catalog.by_id[item.control_id].domain,
+            "assessmentMode": trusted_catalog.by_id[
                 item.control_id
             ].assessment_mode.value,
             "disposition": item.disposition.value,
@@ -314,8 +345,8 @@ def _control_coverage_payload(
         "scanId": scan_id,
         "scanStatus": status.value,
         "terminalReason": terminal_reason,
-        "catalogVersion": snapshot.catalog.version,
-        "catalogDigest": snapshot.catalog.digest,
+        "catalogVersion": trusted_catalog.version,
+        "catalogDigest": trusted_catalog.digest,
         "applicabilityDigest": canonical_sha256(profiles),
         "controlCoverageComplete": snapshot.automatic_complete,
         "profiles": profiles,
@@ -364,10 +395,9 @@ def _verify_control_cross_references(
     known_candidates = {item.candidate_id: item for item in ledger.candidates}
     known_finding_ids = {item["findingId"] for item in findings["findings"]}
     seen_observation_ids: set[str] = set()
-    observation_id_pattern = re.compile(r"^control-observation:[0-9a-f]{64}$")
     for assessment in snapshot.assessments:
         if any(
-            observation_id_pattern.fullmatch(observation_id) is None
+            _CONTROL_OBSERVATION_ID_PATTERN.fullmatch(observation_id) is None
             for observation_id in assessment.observation_ids
         ):
             raise ContractError("control coverage references an unknown observation")
@@ -392,8 +422,8 @@ def _verify_control_cross_references(
             raise ContractError(
                 "control coverage finding references do not match final candidates"
             )
-        if (assessment.disposition.value == "violated") is not bool(
-            assessment.finding_ids
+        if not _violated_matches_findings(
+            assessment.disposition.value, assessment.finding_ids
         ):
             raise ContractError("violated controls must exactly reference final Findings")
 
@@ -405,7 +435,17 @@ def _recipe_control_catalog_digest(recipe: Mapping[str, Any]) -> object | None:
     return resources.get("controlCatalog")
 
 
-def _verify_control_document(payload: Mapping[str, Any]) -> None:
+def _verify_control_document(
+    payload: Mapping[str, Any],
+    *,
+    trusted_catalog: ControlCatalog,
+    findings: Mapping[str, Any],
+) -> None:
+    if (
+        payload["catalogVersion"] != trusted_catalog.version
+        or payload["catalogDigest"] != trusted_catalog.digest
+    ):
+        raise ContractError("control contract does not use the bundled control catalog")
     profiles = payload["profiles"]
     profile_ids = tuple(item["profileId"] for item in profiles)
     if profile_ids != CONTROL_PROFILES:
@@ -414,10 +454,8 @@ def _verify_control_document(payload: Mapping[str, Any]) -> None:
         raise ContractError("control applicability digest mismatch")
     assessments = payload["assessments"]
     control_ids = tuple(item["controlId"] for item in assessments)
-    if control_ids != tuple(sorted(control_ids)) or len(control_ids) != len(set(control_ids)):
-        raise ContractError("control assessments must be sorted and unique")
-    if payload["counts"] != _control_counts(list(assessments)):
-        raise ContractError("control coverage counts do not match assessments")
+    if control_ids != tuple(trusted_catalog.by_id):
+        raise ContractError("control contract must assess all 110 bundled controls exactly once")
     expected_complete = all(
         item["assessmentMode"] == "manual_evidence"
         or item["disposition"] != "needs_follow_up"
@@ -427,9 +465,53 @@ def _verify_control_document(payload: Mapping[str, Any]) -> None:
         raise ContractError("control coverage completeness does not match assessments")
     if payload["scanStatus"] == "completed" and not expected_complete:
         raise ContractError("completed scan has incomplete automatic control coverage")
+    known_finding_ids = {item["findingId"] for item in findings["findings"]}
     for item in assessments:
-        if (item["disposition"] == "violated") is not bool(item["findingIds"]):
+        definition = trusted_catalog.by_id[item["controlId"]]
+        if (
+            item["domain"] != definition.domain
+            or item["assessmentMode"] != definition.assessment_mode.value
+        ):
+            raise ContractError(
+                "control assessment metadata disagrees with the bundled control catalog"
+            )
+        if (
+            item["disposition"] == "not_assessed"
+            and definition.assessment_mode.value != "manual_evidence"
+        ):
+            raise ContractError("not_assessed is restricted to manual controls")
+        if any(
+            _CONTROL_OBSERVATION_ID_PATTERN.fullmatch(value) is None
+            for value in item["observationIds"]
+        ):
+            raise ContractError("control contract has a non-canonical observation ID")
+        if any(
+            _CANDIDATE_ID_PATTERN.fullmatch(value) is None
+            for value in item["candidateIds"]
+        ):
+            raise ContractError("control contract has a non-canonical Candidate ID")
+        if any(
+            _FINDING_ID_PATTERN.fullmatch(value) is None for value in item["findingIds"]
+        ):
+            raise ContractError("control contract has a non-canonical Finding ID")
+        if set(item["findingIds"]) - known_finding_ids:
+            raise ContractError("control coverage references an unknown finding")
+        if not _violated_matches_findings(item["disposition"], item["findingIds"]):
             raise ContractError("violated controls must exactly reference final Findings")
+    if payload["counts"] != _control_counts(list(assessments)):
+        raise ContractError("control coverage counts do not match assessments")
+
+
+def _violated_matches_findings(disposition: str, finding_ids: object) -> bool:
+    return (disposition == "violated") is bool(finding_ids)
+
+
+@lru_cache(maxsize=1)
+def _bundled_control_catalog() -> ControlCatalog:
+    try:
+        return ControlCatalog.from_mapping(ResourceRegistry().control_catalog())
+    except (ControlCatalogError, ResourceError, TypeError, ValueError) as exc:
+        raise ContractError("bundled control catalog is invalid") from exc
 
 
 def _verify_cross_references(

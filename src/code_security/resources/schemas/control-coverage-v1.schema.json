@@ -3,6 +3,34 @@
   "$id": "urn:code-security:control-coverage-v1",
   "type": "object",
   "additionalProperties": false,
+  "$defs": {
+    "profileId": {
+      "enum": [
+        "access-control",
+        "browser-session",
+        "data-privacy",
+        "file-exchange",
+        "high-risk-transaction",
+        "mobile-client",
+        "transport-security",
+        "web-api"
+      ]
+    },
+    "domain": {
+      "enum": [
+        "access-control",
+        "api-security",
+        "data-protection",
+        "file-transfer",
+        "mobile-client",
+        "session-security",
+        "transaction-security",
+        "transport-security"
+      ]
+    },
+    "assessmentMode": {"enum": ["static", "model", "hybrid", "manual_evidence"]},
+    "disposition": {"enum": ["met", "violated", "not_applicable", "needs_follow_up", "not_assessed"]}
+  },
   "required": [
     "schemaVersion",
     "scanId",
@@ -41,18 +69,7 @@
           "mayProveNotApplicable"
         ],
         "properties": {
-          "profileId": {
-            "enum": [
-              "access-control",
-              "browser-session",
-              "data-privacy",
-              "file-exchange",
-              "high-risk-transaction",
-              "mobile-client",
-              "transport-security",
-              "web-api"
-            ]
-          },
+          "profileId": {"$ref": "#/$defs/profileId"},
           "applicable": {"type": "boolean"},
           "source": {
             "enum": [
@@ -88,20 +105,9 @@
         ],
         "properties": {
           "controlId": {"type": "string", "pattern": "^(AC|SE|API|TX|DP|FS|TR|MB)-[0-9]{3}$"},
-          "domain": {
-            "enum": [
-              "access-control",
-              "api-security",
-              "data-protection",
-              "file-transfer",
-              "mobile-client",
-              "session-security",
-              "transaction-security",
-              "transport-security"
-            ]
-          },
-          "assessmentMode": {"enum": ["static", "model", "hybrid", "manual_evidence"]},
-          "disposition": {"enum": ["met", "violated", "not_applicable", "needs_follow_up", "not_assessed"]},
+          "domain": {"$ref": "#/$defs/domain"},
+          "assessmentMode": {"$ref": "#/$defs/assessmentMode"},
+          "disposition": {"$ref": "#/$defs/disposition"},
           "reason": {"type": "string", "minLength": 1, "maxLength": 512},
           "observationIds": {
             "type": "array",
@@ -113,13 +119,13 @@
             "type": "array",
             "maxItems": 1000,
             "uniqueItems": true,
-            "items": {"type": "string", "minLength": 1, "maxLength": 512}
+            "items": {"type": "string", "pattern": "^candidate_[0-9a-f]{24}$"}
           },
           "findingIds": {
             "type": "array",
             "maxItems": 1000,
             "uniqueItems": true,
-            "items": {"type": "string", "minLength": 1, "maxLength": 512}
+            "items": {"type": "string", "pattern": "^finding_[0-9a-f]{24}$"}
           }
         }
       }
@@ -151,18 +157,7 @@
             "additionalProperties": false,
             "required": ["domain", "total"],
             "properties": {
-              "domain": {
-                "enum": [
-                  "access-control",
-                  "api-security",
-                  "data-protection",
-                  "file-transfer",
-                  "mobile-client",
-                  "session-security",
-                  "transaction-security",
-                  "transport-security"
-                ]
-              },
+              "domain": {"$ref": "#/$defs/domain"},
               "total": {"type": "integer", "minimum": 1}
             }
           }
@@ -176,7 +171,7 @@
             "additionalProperties": false,
             "required": ["assessmentMode", "total"],
             "properties": {
-              "assessmentMode": {"enum": ["static", "model", "hybrid", "manual_evidence"]},
+              "assessmentMode": {"$ref": "#/$defs/assessmentMode"},
               "total": {"type": "integer", "minimum": 1}
             }
           }
