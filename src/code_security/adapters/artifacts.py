@@ -13,6 +13,11 @@ from typing import Any
 
 from code_security.adapters import safefs
 from code_security.adapters.inventory import InventoryError, ensure_path_outside_repository
+from code_security.application.contracts import (
+    ContractBundle,
+    ContractDocument,
+    verify_contract_bundle,
+)
 from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.registry import ContractError, SchemaRegistry
 from code_security.domain.errors import DomainError
@@ -62,6 +67,7 @@ _ARTIFACT_MEDIA_TYPES = {
     "scan-manifest.json": "application/json",
     "findings.json": "application/json",
     "coverage.json": "application/json",
+    "control-coverage.json": "application/json",
     "report.md": "text/markdown; charset=utf-8",
     "exports/results.sarif": "application/sarif+json",
 }
@@ -123,20 +129,25 @@ class ArtifactStore:
         manifest: Mapping[str, Any],
         findings: Mapping[str, Any],
         coverage: Mapping[str, Any],
+        control_coverage: Mapping[str, Any] | None = None,
     ) -> PreparedArtifactSet:
         """Validate, render, durably stage, and make a generation read-only."""
 
-        self._validate_contract_set(manifest, findings, coverage)
+        self._validate_contract_set(manifest, findings, coverage, control_coverage)
         try:
             contents = {
                 "scan-manifest.json": canonical_bytes(manifest),
                 "findings.json": canonical_bytes(findings),
                 "coverage.json": canonical_bytes(coverage),
-                "report.md": render_markdown(manifest, findings, coverage).encode("utf-8"),
+                "report.md": render_markdown(
+                    manifest, findings, coverage, control_coverage
+                ).encode("utf-8"),
                 "exports/results.sarif": canonical_bytes(
-                    render_sarif(manifest, findings, coverage)
+                    render_sarif(manifest, findings, coverage, control_coverage)
                 ),
             }
+            if control_coverage is not None:
+                contents["control-coverage.json"] = canonical_bytes(control_coverage)
         except (TypeError, ValueError) as exc:
             raise ArtifactError(f"cannot project canonical artifacts: {exc}") from exc
 
@@ -239,22 +250,28 @@ class ArtifactStore:
         manifest: Mapping[str, Any],
         findings: Mapping[str, Any],
         coverage: Mapping[str, Any],
+        control_coverage: Mapping[str, Any] | None,
     ) -> None:
         try:
             self._registry.validate("scan-manifest-v1", manifest)
             self._registry.validate("findings-v1", findings)
             self._registry.validate("coverage-v1", coverage)
+            if control_coverage is not None:
+                self._registry.validate("control-coverage-v1", control_coverage)
         except ContractError as exc:
             raise ArtifactError(f"invalid contract document: {exc}") from exc
 
         scan_id = manifest.get("scanId")
         status = manifest.get("scanStatus")
         reason = manifest.get("terminalReason")
-        if findings.get("scanId") != scan_id or coverage.get("scanId") != scan_id:
+        documents = (findings, coverage) + (
+            (control_coverage,) if control_coverage is not None else ()
+        )
+        if any(document.get("scanId") != scan_id for document in documents):
             raise ArtifactError("contract documents have different scan IDs")
-        if findings.get("scanStatus") != status or coverage.get("scanStatus") != status:
+        if any(document.get("scanStatus") != status for document in documents):
             raise ArtifactError("contract documents have different scan statuses")
-        if findings.get("terminalReason") != reason or coverage.get("terminalReason") != reason:
+        if any(document.get("terminalReason") != reason for document in documents):
             raise ArtifactError("contract documents have different terminal reasons")
 
         manifest_complete = manifest.get("coverageComplete") is True
@@ -272,6 +289,23 @@ class ArtifactStore:
                 raise ArtifactError("partial exports must carry their terminal reason")
             if "unreviewedSummary" not in manifest:
                 raise ArtifactError("partial manifest must carry an unreviewed summary")
+
+        try:
+            verify_contract_bundle(
+                ContractBundle(
+                    _contract_document("manifest.json", manifest),
+                    _contract_document("findings.json", findings),
+                    _contract_document("coverage.json", coverage),
+                    (
+                        _contract_document("control-coverage.json", control_coverage)
+                        if control_coverage is not None
+                        else None
+                    ),
+                ),
+                self._registry,
+            )
+        except ContractError as exc:
+            raise ArtifactError(f"invalid contract bundle: {exc}") from exc
 
     def _safe_directory(self, relative_path: str) -> Path:
         try:
@@ -354,6 +388,11 @@ def _generation_digest(contents: Mapping[str, bytes]) -> str:
         digest.update(name)
         digest.update(content_digest)
     return digest.hexdigest()
+
+
+def _contract_document(name: str, payload: Mapping[str, Any]) -> ContractDocument:
+    content = canonical_bytes(payload)
+    return ContractDocument(name, payload, content, hashlib.sha256(content).hexdigest())
 
 
 def _require_contained(path: Path, root: Path) -> None:

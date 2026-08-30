@@ -351,6 +351,7 @@ def _artifacts_to_seal(outcome: StandardScanOutcome) -> tuple[ArtifactToSeal, ..
         "scan-manifest.json": "manifest",
         "findings.json": "findings",
         "coverage.json": "coverage",
+        "control-coverage.json": "control_coverage",
         "report.md": "report",
         "exports/results.sarif": "sarif",
     }

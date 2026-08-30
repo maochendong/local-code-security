@@ -134,6 +134,10 @@ def _public_progress() -> dict[str, int | float]:
         "candidatesTotal": 1,
         "validationsTotal": 1,
         "findingsTotal": 1,
+        "controlsTotal": 0,
+        "controlsAssessed": 0,
+        "controlsViolated": 0,
+        "controlsFollowUp": 0,
         "currentPass": 0,
         "noNewStreak": 0,
         "modelCalls": 4,
@@ -435,8 +439,22 @@ def test_query_result_projects_only_sealed_artifact_references(
         ArtifactToSeal(item["kind"], item["path"], item["mediaType"], item["sha256"])
         for item in _artifact_payloads()
     )
+    context = ScanContext(
+        "scan-1",
+        "target-1",
+        "/repositories/scan-1",
+        "/scan-output/scan-1",
+        "standard",
+        ".",
+        {},
+        {},
+    )
     query = ScanQueryService(
-        QueryRepository(_record(status, reason=reason), artifacts=artifacts)  # type: ignore[arg-type]
+        QueryRepository(
+            _record(status, reason=reason),
+            context=context,
+            artifacts=artifacts,
+        )  # type: ignore[arg-type]
     )
 
     result = query.result("scan-1")

@@ -204,6 +204,29 @@ def _artifact_set() -> tuple[ArtifactToSeal, ...]:
     )
 
 
+def test_control_coverage_is_a_persistable_artifact_kind() -> None:
+    artifact = ArtifactToSeal(
+        "control_coverage",
+        "control-coverage.json",
+        "application/json",
+        sha256_text("control_coverage"),
+    )
+
+    assert artifact.kind == "control_coverage"
+
+
+def _control_artifact_set() -> tuple[ArtifactToSeal, ...]:
+    return (
+        *_artifact_set(),
+        ArtifactToSeal(
+            "control_coverage",
+            "control-coverage.json",
+            "application/json",
+            sha256_text("control_coverage"),
+        ),
+    )
+
+
 def _close_for_seal(repository: SQLiteScanRepository, lease: Lease) -> None:
     assert repository.record_file_dispositions(
         scan_id=lease.scan_id,
@@ -252,7 +275,7 @@ def test_migration_v7_adds_authoritative_control_tables_and_progress(
     monkeypatch.setattr(sqlite_adapter, "_MIGRATIONS", migrations)
     repository.initialize(now=2.0)
 
-    assert repository.schema_version() == 7
+    assert repository.schema_version() == 8
     connection = sqlite3.connect(database_path)
     try:
         tables = {
@@ -285,6 +308,44 @@ def test_migration_v7_adds_authoritative_control_tables_and_progress(
     assert progress["controls_violated"] == 0
     assert progress["controls_follow_up"] == 0
     assert progress["control_projection_recorded"] == 0
+
+
+def test_migration_v8_preserves_v7_checksum_and_replaces_terminal_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_path = tmp_path / "ledger.sqlite3"
+    repository = SQLiteScanRepository(database_path)
+    migrations = sqlite_adapter._MIGRATIONS
+    monkeypatch.setattr(sqlite_adapter, "_MIGRATIONS", migrations[:7])
+    repository.initialize(now=1.0)
+    assert repository.schema_version() == 7
+    connection = repository._connect()
+    try:
+        before = connection.execute(
+            "SELECT checksum FROM schema_migrations WHERE version=7"
+        ).fetchone()["checksum"]
+    finally:
+        connection.close()
+    assert before == sha256_text("\n".join(sqlite_adapter._MIGRATION_7))
+
+    monkeypatch.setattr(sqlite_adapter, "_MIGRATIONS", migrations)
+    repository.initialize(now=2.0)
+
+    assert repository.schema_version() == 8
+    connection = repository._connect()
+    try:
+        after = connection.execute(
+            "SELECT checksum FROM schema_migrations WHERE version=7"
+        ).fetchone()["checksum"]
+        trigger_sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='scan_contract_terminal_guard'"
+        ).fetchone()["sql"]
+    finally:
+        connection.close()
+    assert after == before
+    assert "$.resources.controlCatalog" in trigger_sql
+    assert "THEN 6 ELSE 5" in trigger_sql
 
 
 def test_control_profiles_are_fenced_exact_and_queryable(tmp_path: Path) -> None:
@@ -1074,7 +1135,7 @@ def test_control_catalog_scan_terminal_guard_requires_exact_projection(
             lease_id=lease.lease_id,
             generation=lease.generation,
             status=ScanStatus.COMPLETED,
-            artifacts=_artifact_set(),
+            artifacts=_control_artifact_set(),
             coverage_complete=True,
             now=230.0,
         )
@@ -1133,7 +1194,7 @@ def test_completed_rejects_follow_up_and_partial_seal_is_terminal_immutable(
             lease_id=lease.lease_id,
             generation=lease.generation,
             status=ScanStatus.COMPLETED,
-            artifacts=_artifact_set(),
+            artifacts=_control_artifact_set(),
             coverage_complete=True,
             now=230.0,
         )
@@ -1142,7 +1203,7 @@ def test_completed_rejects_follow_up_and_partial_seal_is_terminal_immutable(
         lease_id=lease.lease_id,
         generation=lease.generation,
         status=ScanStatus.COMPLETED_PARTIAL,
-        artifacts=_artifact_set(),
+        artifacts=_control_artifact_set(),
         coverage_complete=False,
         terminal_reason="control_follow_up_required",
         now=231.0,
@@ -1205,12 +1266,22 @@ def test_manual_follow_up_does_not_make_automatic_coverage_partial(
     )
     assert repository.scan_progress(lease.scan_id)["controls_follow_up"] == 1
 
+    with pytest.raises(ValueError, match="complete canonical artifact set"):
+        repository.seal(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            status=ScanStatus.COMPLETED,
+            artifacts=_artifact_set(),
+            coverage_complete=True,
+            now=229.0,
+        )
     assert repository.seal(
         scan_id=lease.scan_id,
         lease_id=lease.lease_id,
         generation=lease.generation,
         status=ScanStatus.COMPLETED,
-        artifacts=_artifact_set(),
+        artifacts=_control_artifact_set(),
         coverage_complete=True,
         now=230.0,
     )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -10,16 +11,31 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol
 
-from code_security.adapters.artifacts import ArtifactError, ArtifactRef, ArtifactStore
+from code_security.adapters.artifacts import (
+    ArtifactError,
+    ArtifactRef,
+    ArtifactStore,
+    PreparedArtifactSet,
+)
 from code_security.adapters.sqlite import (
     ArtifactToSeal,
+    ControlAssessmentEntry,
+    ControlProfileEntry,
     FindingOccurrenceRecord,
+    RepositoryError,
     ScanEvent,
     ScanEventPage,
     ScanRecord,
 )
+from code_security.application.contracts import (
+    ContractBundle,
+    ContractDocument,
+    verify_contract_bundle,
+)
+from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.registry import ContractError, SchemaRegistry
-from code_security.domain import Redactor, ScanStatus
+from code_security.domain import DomainError, Redactor, ScanStatus, canonical_relative_path
+from code_security.reports import render_markdown, render_sarif
 
 
 class ScanQueryError(RuntimeError):
@@ -57,6 +73,10 @@ class ScanQueryRepository(Protocol):
 
     def finding_occurrences(self, scan_id: str) -> Sequence[FindingOccurrenceRecord]: ...
 
+    def control_profiles(self, scan_id: str) -> Sequence[ControlProfileEntry]: ...
+
+    def control_assessments(self, scan_id: str) -> Sequence[ControlAssessmentEntry]: ...
+
 
 _PROGRESS_NAMES = {
     "files_total": "filesTotal",
@@ -65,6 +85,10 @@ _PROGRESS_NAMES = {
     "candidates_total": "candidatesTotal",
     "validations_total": "validationsTotal",
     "findings_total": "findingsTotal",
+    "controls_total": "controlsTotal",
+    "controls_assessed": "controlsAssessed",
+    "controls_violated": "controlsViolated",
+    "controls_follow_up": "controlsFollowUp",
     "current_pass": "currentPass",
     "current_focus": "currentFocus",
     "no_new_streak": "noNewStreak",
@@ -75,6 +99,25 @@ _PROGRESS_NAMES = {
     "measured_input_tokens": "measuredInputTokens",
     "input_usage_unavailable_calls": "inputUsageUnavailableCalls",
     "wall_clock_seconds": "wallClockSeconds",
+}
+
+_ARTIFACT_LOGICAL_NAMES = {
+    "manifest": "scan-manifest.json",
+    "findings": "findings.json",
+    "coverage": "coverage.json",
+    "control_coverage": "control-coverage.json",
+    "report": "report.md",
+    "sarif": "exports/results.sarif",
+}
+_LEGACY_ARTIFACT_KINDS = frozenset(_ARTIFACT_LOGICAL_NAMES) - {"control_coverage"}
+_CONTROL_ARTIFACT_KINDS = frozenset(_ARTIFACT_LOGICAL_NAMES)
+_ARTIFACT_MEDIA_TYPES = {
+    "manifest": "application/json",
+    "findings": "application/json",
+    "coverage": "application/json",
+    "control_coverage": "application/json",
+    "report": "text/markdown; charset=utf-8",
+    "sarif": "application/sarif+json",
 }
 
 
@@ -162,7 +205,22 @@ class ScanQueryService:
     def result(self, scan_id: str) -> dict[str, Any]:
         record = self._record(scan_id)
         self._require_formal_contract(record)
-        artifacts = [self._artifact_payload(item) for item in self._repository.artifacts(scan_id)]
+        try:
+            references = tuple(self._repository.artifacts(scan_id))
+            context = self._repository.get_scan_context(scan_id)
+        except (KeyError, RepositoryError, TypeError, ValueError) as exc:
+            raise self._unavailable(record, "sealed artifact ledger is unavailable") from exc
+        control_catalog_scan = _recipe_has_control_catalog(context.recipe)
+        expected_kinds = (
+            _CONTROL_ARTIFACT_KINDS if control_catalog_scan else _LEGACY_ARTIFACT_KINDS
+        )
+        kinds = tuple(item.kind for item in references)
+        if len(kinds) != len(set(kinds)) or set(kinds) != expected_kinds:
+            label = "sealed control artifact set" if control_catalog_scan else "sealed artifact set"
+            raise self._unavailable(record, f"{label} is incomplete or inconsistent")
+        if control_catalog_scan:
+            self._verify_control_generation(record, context, references)
+        artifacts = [self._artifact_payload(item) for item in references]
         return {
             "scanId": scan_id,
             "status": record.status.value,
@@ -170,6 +228,207 @@ class ScanQueryService:
             "terminalReason": record.terminal_reason,
             "artifacts": artifacts,
         }
+
+    def _verify_control_generation(
+        self,
+        record: ScanRecord,
+        context: Any,
+        references: Sequence[ArtifactToSeal],
+    ) -> None:
+        try:
+            output_root = Path(str(context.output_dir))
+            store = ArtifactStore(
+                repository_root=Path(str(context.target_path)),
+                scan_root=output_root,
+                schema_registry=self._schemas,
+            )
+            artifact_refs: list[ArtifactRef] = []
+            generation_ids: set[str] = set()
+            refs_by_kind: dict[str, ArtifactRef] = {}
+            for reference in references:
+                logical_name = _ARTIFACT_LOGICAL_NAMES[reference.kind]
+                if reference.media_type != _ARTIFACT_MEDIA_TYPES[reference.kind]:
+                    raise ArtifactError("sealed artifact media type does not match its kind")
+                relative_path = canonical_relative_path(reference.relative_path)
+                parts = relative_path.split("/")
+                if len(parts) < 3 or parts[0] != "generations":
+                    raise ArtifactError("sealed artifact is outside a canonical generation")
+                generation_id = parts[1]
+                if relative_path != f"generations/{generation_id}/{logical_name}":
+                    raise ArtifactError("sealed artifact path does not match its kind")
+                generation_ids.add(generation_id)
+                candidate = store.root.joinpath(*parts)
+                size = candidate.lstat().st_size
+                if size > self._max_artifact_bytes:
+                    raise ArtifactError("sealed control artifact exceeds the read limit")
+                artifact_ref = ArtifactRef(
+                    logical_name,
+                    relative_path,
+                    reference.media_type,
+                    reference.sha256,
+                    size,
+                )
+                artifact_refs.append(artifact_ref)
+                refs_by_kind[reference.kind] = artifact_ref
+            if len(generation_ids) != 1:
+                raise ArtifactError("sealed artifacts do not share one generation")
+            generation_id = next(iter(generation_ids))
+            prepared = PreparedArtifactSet(
+                generation_id=generation_id,
+                relative_path=f"generations/{generation_id}",
+                scan_id=record.scan_id,
+                scan_status=record.status.value,
+                artifacts=tuple(artifact_refs),
+            )
+            store.verify(prepared)
+            payloads: dict[str, Mapping[str, Any]] = {}
+            documents: dict[str, ContractDocument] = {}
+            contract_names = {
+                "manifest": "manifest.json",
+                "findings": "findings.json",
+                "coverage": "coverage.json",
+                "control_coverage": "control-coverage.json",
+            }
+            for kind, name in contract_names.items():
+                contract_reference = refs_by_kind[kind]
+                content = store.path_for(contract_reference).read_bytes()
+                payload = json.loads(content)
+                if not isinstance(payload, Mapping):
+                    raise ContractError("sealed contract document is not an object")
+                payloads[kind] = payload
+                documents[kind] = ContractDocument(
+                    name,
+                    payload,
+                    content,
+                    hashlib.sha256(content).hexdigest(),
+                )
+            verify_contract_bundle(
+                ContractBundle(
+                    documents["manifest"],
+                    documents["findings"],
+                    documents["coverage"],
+                    documents["control_coverage"],
+                ),
+                self._schemas,
+            )
+            manifest = payloads["manifest"]
+            if (
+                manifest.get("scanId") != record.scan_id
+                or manifest.get("targetId") != record.target_id
+                or manifest.get("scanStatus") != record.status.value
+                or manifest.get("terminalReason") != record.terminal_reason
+            ):
+                raise ContractError("sealed contract disagrees with the terminal scan ledger")
+            if _recipe_control_catalog_value(
+                context.recipe
+            ) != _recipe_control_catalog_value(manifest.get("recipe")):
+                raise ContractError(
+                    "sealed control catalog marker disagrees with the scan ledger"
+                )
+            findings = payloads["findings"].get("findings")
+            if not isinstance(findings, list):
+                raise ContractError("sealed findings contract is not an array")
+            self._require_authoritative_occurrences(record, tuple(findings))
+            self._require_authoritative_control_ledger(
+                record, payloads["control_coverage"]
+            )
+            expected_report = render_markdown(
+                payloads["manifest"],
+                payloads["findings"],
+                payloads["coverage"],
+                payloads["control_coverage"],
+            ).encode("utf-8")
+            if store.path_for(refs_by_kind["report"]).read_bytes() != expected_report:
+                raise ContractError("sealed report disagrees with canonical control contracts")
+            expected_sarif = canonical_bytes(
+                render_sarif(
+                    payloads["manifest"],
+                    payloads["findings"],
+                    payloads["coverage"],
+                    payloads["control_coverage"],
+                )
+            )
+            if store.path_for(refs_by_kind["sarif"]).read_bytes() != expected_sarif:
+                raise ContractError("sealed SARIF disagrees with canonical control contracts")
+        except (
+            ArtifactError,
+            ContractError,
+            DomainError,
+            json.JSONDecodeError,
+            KeyError,
+            OSError,
+            RepositoryError,
+            TypeError,
+            UnicodeDecodeError,
+            ValueError,
+        ) as exc:
+            raise self._unavailable(
+                record, "sealed control artifact failed authoritative control ledger verification"
+            ) from exc
+
+    def _require_authoritative_control_ledger(
+        self, record: ScanRecord, control: Mapping[str, Any]
+    ) -> None:
+        profiles = tuple(self._repository.control_profiles(record.scan_id))
+        assessments = tuple(self._repository.control_assessments(record.scan_id))
+        expected_profiles = tuple(
+            {
+                "profileId": item.profile_id,
+                "applicable": item.applicable,
+                "source": item.source_kind,
+                "evidenceReference": item.evidence_reference,
+                "evidenceDigest": item.evidence_digest,
+                "mayProveNotApplicable": item.source_kind != "model_advisory",
+            }
+            for item in profiles
+        )
+        expected_assessments = tuple(
+            {
+                "controlId": item.control_id,
+                "disposition": item.disposition,
+                "reason": item.reason,
+                "observationIds": list(item.observation_ids),
+                "candidateIds": list(item.candidate_ids),
+                "findingIds": list(item.finding_ids),
+            }
+            for item in assessments
+        )
+        actual_profiles = tuple(control.get("profiles", ()))
+        actual_assessments = tuple(
+            {
+                key: item.get(key)
+                for key in (
+                    "controlId",
+                    "disposition",
+                    "reason",
+                    "observationIds",
+                    "candidateIds",
+                    "findingIds",
+                )
+            }
+            for item in _mapping_items(control.get("assessments"))
+        )
+        if actual_profiles != expected_profiles or actual_assessments != expected_assessments:
+            raise ContractError("control artifact disagrees with the authoritative control ledger")
+        counts = control.get("counts")
+        if not isinstance(counts, Mapping):
+            raise ContractError("control artifact counts are missing")
+        dispositions = counts.get("byDisposition")
+        if not isinstance(dispositions, Mapping):
+            raise ContractError("control artifact disposition counts are missing")
+        progress = self._repository.scan_progress(record.scan_id)
+        expected_progress = {
+            "controls_total": counts.get("total"),
+            "controls_assessed": sum(
+                _required_count(dispositions, key)
+                for key in ("met", "violated", "notApplicable", "needsFollowUp")
+            ),
+            "controls_violated": _required_count(dispositions, "violated"),
+            "controls_follow_up": _required_count(dispositions, "needsFollowUp"),
+            "control_projection_recorded": 1,
+        }
+        if any(progress.get(key) != value for key, value in expected_progress.items()):
+            raise ContractError("control artifact counts disagree with durable progress")
 
     def finding(self, scan_id: str, finding_id: str) -> dict[str, Any]:
         record = self._record(scan_id)
@@ -388,3 +647,32 @@ class ScanQueryService:
                 }
             },
         )
+
+
+def _recipe_has_control_catalog(recipe: object) -> bool:
+    if not isinstance(recipe, Mapping):
+        return False
+    resources = recipe.get("resources")
+    return isinstance(resources, Mapping) and "controlCatalog" in resources
+
+
+def _recipe_control_catalog_value(recipe: object) -> object | None:
+    if not isinstance(recipe, Mapping):
+        return None
+    resources = recipe.get("resources")
+    if not isinstance(resources, Mapping):
+        return None
+    return resources.get("controlCatalog")
+
+
+def _mapping_items(value: Any) -> tuple[Mapping[str, Any], ...]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        return ()
+    return tuple(item for item in value if isinstance(item, Mapping))
+
+
+def _required_count(counts: Mapping[str, Any], key: str) -> int:
+    value = counts.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ContractError(f"control artifact count {key} is invalid")
+    return value

@@ -385,7 +385,7 @@ def test_migration_is_idempotent_and_creates_all_m1_active_tables(
     repository: SQLiteScanRepository,
 ) -> None:
     repository.initialize(now=2.0)
-    assert repository.schema_version() == 7
+    assert repository.schema_version() == 8
     expected = {
         "schema_migrations",
         "security_targets",

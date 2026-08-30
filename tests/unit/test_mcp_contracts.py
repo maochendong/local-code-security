@@ -36,6 +36,26 @@ def test_wait_contract_exposes_the_bounded_page_continuation_flag() -> None:
     assert "hasMore" in wait.output_schema["required"]
 
 
+def test_status_and_wait_contracts_require_control_progress() -> None:
+    definitions = {item.name: item for item in public_tool_definitions()}
+    status_progress = definitions["security_scan_status"].output_schema["properties"][
+        "progress"
+    ]
+    wait_progress = definitions["security_scan_wait"].output_schema["properties"][
+        "progress"
+    ]
+
+    expected = {
+        "controlsTotal",
+        "controlsAssessed",
+        "controlsViolated",
+        "controlsFollowUp",
+    }
+    assert expected <= set(status_progress["properties"])
+    assert expected <= set(status_progress["required"])
+    assert wait_progress == status_progress
+
+
 def test_public_tool_input_validation_rejects_extra_fields_and_wrong_types() -> None:
     with pytest.raises(PublicToolContractError, match="additional properties"):
         validate_tool_input(

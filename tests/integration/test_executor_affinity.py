@@ -140,7 +140,7 @@ def test_v3_upgrade_keeps_legacy_queue_visible_but_unclaimable(
     repository = SQLiteScanRepository(path)
     repository.initialize(now=2.0)
 
-    assert repository.schema_version() == 7
+    assert repository.schema_version() == 8
     legacy = repository.get_scan("legacy-scan")
     assert legacy.status is ScanStatus.QUEUED
     assert legacy.executor_affinity_digest is None

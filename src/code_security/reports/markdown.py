@@ -10,8 +10,9 @@ def render_markdown(
     manifest: Mapping[str, Any],
     findings_document: Mapping[str, Any],
     coverage: Mapping[str, Any],
+    control_coverage: Mapping[str, Any] | None = None,
 ) -> str:
-    """Project the three authoritative contract documents to Markdown.
+    """Project authoritative contract documents to deterministic Markdown.
 
     The projection deliberately accepts no database, model, or source-code
     object.  Re-rendering the same canonical documents therefore produces the
@@ -128,7 +129,11 @@ def render_markdown(
     surface_counts = Counter(_text(item.get("disposition")) for item in surfaces)
     lines.extend(
         [
-            "## Coverage",
+            (
+                "## Vulnerability review coverage"
+                if control_coverage is not None
+                else "## Coverage"
+            ),
             "",
             f"- Files recorded: `{len(files)}`",
             f"- Files reviewed: `{file_counts.get('reviewed', 0)}`",
@@ -160,7 +165,102 @@ def render_markdown(
             lines.extend(f"- {question}" for question in questions)
             lines.append("")
 
+    if control_coverage is not None:
+        _append_control_coverage(lines, control_coverage)
+
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _append_control_coverage(
+    lines: list[str], control_coverage: Mapping[str, Any]
+) -> None:
+    assessments = _mapping_items(control_coverage.get("assessments"))
+    counts = control_coverage.get("counts")
+    by_disposition = counts.get("byDisposition") if isinstance(counts, Mapping) else {}
+    domains = _mapping_items(counts.get("byDomain")) if isinstance(counts, Mapping) else []
+    lines.extend(
+        [
+            "## Security control coverage",
+            "",
+            "This section is independent from vulnerability review coverage.",
+            "",
+            "- Automatic control coverage complete: "
+            f"`{'yes' if control_coverage.get('controlCoverageComplete') is True else 'no'}`",
+            f"- Controls recorded: `{len(assessments)}`",
+            f"- Met: `{_count(by_disposition, 'met')}`",
+            f"- Violated: `{_count(by_disposition, 'violated')}`",
+            f"- Automated follow-up: `{_count(by_disposition, 'needsFollowUp')}`",
+            f"- Not assessed (manual evidence): `{_count(by_disposition, 'notAssessed')}`",
+            f"- Not applicable: `{_count(by_disposition, 'notApplicable')}`",
+            "",
+            "### Counts by domain",
+            "",
+            "| Domain | Controls |",
+            "|---|---:|",
+        ]
+    )
+    if domains:
+        for item in sorted(domains, key=lambda value: _text(value.get("domain"))):
+            lines.append(
+                f"| {_inline(item.get('domain')) or 'unknown'} | "
+                f"{_nonnegative_int(item.get('total'))} |"
+            )
+    else:
+        lines.append("| None | 0 |")
+    lines.append("")
+
+    for disposition, heading in (
+        ("violated", "Violated controls"),
+        ("met", "Met controls"),
+        ("needs_follow_up", "Automated follow-up requirements"),
+        ("not_assessed", "Manual evidence requirements"),
+        ("not_applicable", "Not applicable"),
+    ):
+        lines.extend([f"### {heading}", ""])
+        matching = sorted(
+            (
+                item
+                for item in assessments
+                if _text(item.get("disposition")) == disposition
+            ),
+            key=lambda item: _text(item.get("controlId")),
+        )
+        if not matching:
+            lines.extend(["None.", ""])
+            continue
+        for item in matching:
+            control_id = _code(_text(item.get("controlId")))
+            domain = _code(_text(item.get("domain")))
+            mode = _code(_text(item.get("assessmentMode")))
+            reason = _inline(item.get("reason")) or "unspecified"
+            references = _text_items(item.get("findingIds"))
+            finding_text = (
+                "; Findings: " + ", ".join(f"`{_code(value)}`" for value in references)
+                if references
+                else ""
+            )
+            lines.append(
+                f"- `{control_id}` (`{domain}`, `{mode}`) — {reason}{finding_text}"
+            )
+        lines.append("")
+
+
+def _text_items(value: Any) -> list[str]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        return []
+    return [_text(item) for item in value]
+
+
+def _count(value: Any, key: str) -> int:
+    if not isinstance(value, Mapping):
+        return 0
+    return _nonnegative_int(value.get(key))
+
+
+def _nonnegative_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return int(value)
 
 
 def _mapping_items(value: Any) -> list[Mapping[str, Any]]:

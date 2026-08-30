@@ -36,8 +36,14 @@ from code_security.domain.states import (
     require_phase_transition,
 )
 
-MIGRATION_VERSION: Final = 7
-REQUIRED_ARTIFACT_KINDS: Final = frozenset({"manifest", "findings", "coverage", "report", "sarif"})
+MIGRATION_VERSION: Final = 8
+REQUIRED_ARTIFACT_KINDS: Final = frozenset(
+    {"manifest", "findings", "coverage", "report", "sarif"}
+)
+CONTROL_REQUIRED_ARTIFACT_KINDS: Final = frozenset(
+    {*REQUIRED_ARTIFACT_KINDS, "control_coverage"}
+)
+ALLOWED_ARTIFACT_KINDS: Final = CONTROL_REQUIRED_ARTIFACT_KINDS
 _CONTROL_REJECTION_REASON_PATTERN: Final = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
 _CONTROL_OBSERVATION_ID_PATTERN: Final = re.compile(
     r"^control-observation:[0-9a-f]{64}$"
@@ -155,7 +161,7 @@ class ArtifactToSeal:
     sha256: str
 
     def __post_init__(self) -> None:
-        if self.kind not in REQUIRED_ARTIFACT_KINDS:
+        if self.kind not in ALLOWED_ARTIFACT_KINDS:
             raise ValueError(f"unknown artifact kind: {self.kind}")
         object.__setattr__(self, "relative_path", canonical_relative_path(self.relative_path))
         if not self.media_type.strip():
@@ -1371,6 +1377,62 @@ _MIGRATION_7: tuple[str, ...] = (
     """,
 )
 
+_MIGRATION_8: tuple[str, ...] = (
+    "DROP TRIGGER scan_contract_terminal_guard",
+    """
+    CREATE TRIGGER scan_contract_terminal_guard
+    BEFORE UPDATE OF status ON scans
+    WHEN NEW.status IN ('completed','completed_partial') AND (
+      (SELECT COUNT(*) FROM scan_artifacts
+       WHERE scan_id=NEW.scan_id AND sealed=1) <>
+        CASE WHEN json_type(NEW.recipe_json,'$.resources.controlCatalog') IS NOT NULL
+             THEN 6 ELSE 5 END
+      OR (SELECT COUNT(*) FROM coverage_surfaces
+          WHERE scan_id=NEW.scan_id AND is_baseline=1) <> 13
+      OR EXISTS(SELECT 1 FROM coverage_surfaces
+                WHERE scan_id=NEW.scan_id AND is_baseline=1 AND disposition IS NULL)
+      OR (NEW.status='completed' AND EXISTS(
+           SELECT 1 FROM coverage_surfaces
+           WHERE scan_id=NEW.scan_id AND is_baseline=1 AND disposition='needs_follow_up'
+         ))
+      OR EXISTS(
+           SELECT 1 FROM scan_files
+           WHERE scan_id=NEW.scan_id AND disposition='pending'
+         )
+      OR EXISTS(
+           SELECT 1 FROM scan_files
+           WHERE scan_id=NEW.scan_id AND disposition IN ('failed','not_reviewed')
+             AND (machine_reason IS NULL OR last_attempt_phase IS NULL)
+         )
+      OR (NEW.status='completed' AND EXISTS(
+           SELECT 1 FROM scan_files
+           WHERE scan_id=NEW.scan_id AND disposition IN ('failed','not_reviewed')
+         ))
+      OR EXISTS(
+           SELECT 1 FROM candidates AS candidate
+           LEFT JOIN candidate_validations AS validation
+             ON validation.scan_id=candidate.scan_id
+            AND validation.candidate_id=candidate.candidate_id
+           WHERE candidate.scan_id=NEW.scan_id AND validation.candidate_id IS NULL
+         )
+      OR EXISTS(
+           SELECT 1 FROM candidate_validations AS validation
+           LEFT JOIN candidate_attack_paths AS attack_path
+             ON attack_path.scan_id=validation.scan_id
+            AND attack_path.candidate_id=validation.candidate_id
+           WHERE validation.scan_id=NEW.scan_id
+             AND validation.disposition='reportable'
+             AND attack_path.candidate_id IS NULL
+         )
+      OR (NEW.status='completed_partial'
+          AND TRIM(COALESCE(NEW.terminal_reason,''))='')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'contract terminal state invariants are not satisfied');
+    END
+    """,
+)
+
 _MIGRATIONS: Final = (
     ("m1-active-ledger", _MIGRATION_1),
     ("m2-agent-ledger", _MIGRATION_2),
@@ -1379,6 +1441,7 @@ _MIGRATIONS: Final = (
     ("m5-authoritative-findings", _MIGRATION_5),
     ("m6-authoritative-model-usage", _MIGRATION_6),
     ("m7-authoritative-control-coverage", _MIGRATION_7),
+    ("m8-marker-aware-control-artifacts", _MIGRATION_8),
 )
 
 
@@ -4689,9 +4752,22 @@ class SQLiteScanRepository:
         ):
             raise ValueError("partial seal requires a terminal reason")
         kinds = [artifact.kind for artifact in artifacts]
-        if len(kinds) != len(set(kinds)) or set(kinds) != REQUIRED_ARTIFACT_KINDS:
+        if len(kinds) != len(set(kinds)):
             raise ValueError("seal requires exactly one complete canonical artifact set")
         with self._transaction(durable=True) as connection:
+            recipe_row = connection.execute(
+                "SELECT recipe_json FROM scans WHERE scan_id=?", (scan_id,)
+            ).fetchone()
+            expected_artifact_kinds = REQUIRED_ARTIFACT_KINDS
+            if recipe_row is not None:
+                recipe = json.loads(recipe_row["recipe_json"])
+                if not isinstance(recipe, dict):
+                    raise RepositoryError("persisted scan recipe is not an object")
+                resources = recipe.get("resources")
+                if isinstance(resources, dict) and "controlCatalog" in resources:
+                    expected_artifact_kinds = CONTROL_REQUIRED_ARTIFACT_KINDS
+            if set(kinds) != expected_artifact_kinds:
+                raise ValueError("seal requires exactly one complete canonical artifact set")
             scan = connection.execute(
                 """
                 SELECT phase FROM scans

@@ -16,6 +16,7 @@ def render_sarif(
     manifest: Mapping[str, Any],
     findings_document: Mapping[str, Any],
     coverage: Mapping[str, Any],
+    control_coverage: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Project authoritative contract JSON to a deterministic SARIF 2.1.0 value."""
 
@@ -54,9 +55,19 @@ def render_sarif(
         "unreviewedSummary": unreviewed_summary,
         "failedReviewItems": failed_review_items,
     }
+    invocation_properties = dict(properties)
+    if control_coverage is not None:
+        invocation_properties.update(
+            {
+                "controlCoveragePresent": True,
+                "controlCoverageComplete": (
+                    control_coverage.get("controlCoverageComplete") is True
+                ),
+            }
+        )
     invocation: dict[str, Any] = {
         "executionSuccessful": not partial,
-        "properties": dict(properties),
+        "properties": invocation_properties,
     }
     if partial:
         invocation["toolExecutionNotifications"] = [

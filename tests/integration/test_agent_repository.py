@@ -15,6 +15,7 @@ from code_security.adapters.sqlite import (
     _MIGRATION_5,
     _MIGRATION_6,
     _MIGRATION_7,
+    _MIGRATION_8,
     AgentSubmissionEntry,
     AgentSubmissionRecord,
     AgentSubmissionStatus,
@@ -213,7 +214,7 @@ def table_names(path: Path) -> set[str]:
 def test_migration_chain_applies_all_versions_on_a_new_database(tmp_path: Path) -> None:
     repository = SQLiteScanRepository(tmp_path / "ledger.sqlite3")
     repository.initialize(now=1.0)
-    assert repository.schema_version() == 7
+    assert repository.schema_version() == 8
     rows = migration_rows(repository.database_path)
     assert [(row["version"], row["name"]) for row in rows] == [
         (1, "m1-active-ledger"),
@@ -223,6 +224,7 @@ def test_migration_chain_applies_all_versions_on_a_new_database(tmp_path: Path) 
         (5, "m5-authoritative-findings"),
         (6, "m6-authoritative-model-usage"),
         (7, "m7-authoritative-control-coverage"),
+        (8, "m8-marker-aware-control-artifacts"),
     ]
     assert rows[0]["checksum"] == sha256_text("\n".join(_MIGRATION_1))
     assert rows[1]["checksum"] == sha256_text("\n".join(_MIGRATION_2))
@@ -231,6 +233,7 @@ def test_migration_chain_applies_all_versions_on_a_new_database(tmp_path: Path) 
     assert rows[4]["checksum"] == sha256_text("\n".join(_MIGRATION_5))
     assert rows[5]["checksum"] == sha256_text("\n".join(_MIGRATION_6))
     assert rows[6]["checksum"] == sha256_text("\n".join(_MIGRATION_7))
+    assert rows[7]["checksum"] == sha256_text("\n".join(_MIGRATION_8))
     assert {"agent_tasks", "agent_submissions"} <= table_names(repository.database_path)
     repository.initialize(now=2.0)
     rows = migration_rows(repository.database_path)
@@ -242,6 +245,7 @@ def test_migration_chain_applies_all_versions_on_a_new_database(tmp_path: Path) 
         (5, 1.0),
         (6, 1.0),
         (7, 1.0),
+        (8, 1.0),
     ]
 
 
@@ -271,7 +275,7 @@ def test_migration_upgrades_a_v1_database_without_touching_its_checksum(tmp_path
 
     repository = SQLiteScanRepository(path)
     repository.initialize(now=1.0)
-    assert repository.schema_version() == 7
+    assert repository.schema_version() == 8
     rows = migration_rows(path)
     assert [(row["version"], row["name"]) for row in rows] == [
         (1, "m1-active-ledger"),
@@ -281,6 +285,7 @@ def test_migration_upgrades_a_v1_database_without_touching_its_checksum(tmp_path
         (5, "m5-authoritative-findings"),
         (6, "m6-authoritative-model-usage"),
         (7, "m7-authoritative-control-coverage"),
+        (8, "m8-marker-aware-control-artifacts"),
     ]
     assert rows[0]["checksum"] == sha256_text("\n".join(_MIGRATION_1))
     assert rows[0]["applied_at"] == 0.5
@@ -290,9 +295,10 @@ def test_migration_upgrades_a_v1_database_without_touching_its_checksum(tmp_path
     assert rows[4]["checksum"] == sha256_text("\n".join(_MIGRATION_5))
     assert rows[5]["checksum"] == sha256_text("\n".join(_MIGRATION_6))
     assert rows[6]["checksum"] == sha256_text("\n".join(_MIGRATION_7))
+    assert rows[7]["checksum"] == sha256_text("\n".join(_MIGRATION_8))
     assert {"agent_tasks", "agent_submissions"} <= table_names(path)
     repository.initialize(now=2.0)
-    assert repository.schema_version() == 7
+    assert repository.schema_version() == 8
     repository.submit(
         scan_id="upgraded",
         executor_affinity_digest="f" * 64,
