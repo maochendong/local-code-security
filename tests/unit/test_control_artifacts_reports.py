@@ -24,6 +24,7 @@ from code_security.application.queries import ScanQueryError, ScanQueryService
 from code_security.contracts.canonical import canonical_bytes, canonical_sha256
 from code_security.contracts.resources import ResourceRegistry
 from code_security.domain import CONTROL_PROFILES, ControlCatalog, ScanPhase, ScanStatus
+from code_security.mcp.tools import PublicMcpTools
 
 
 def _control_document(
@@ -425,6 +426,50 @@ def test_new_scan_query_returns_verified_six_file_generation(tmp_path: Path) -> 
         "report",
         "sarif",
     }
+
+
+@pytest.mark.asyncio
+async def test_public_mcp_result_returns_real_control_marker_six_file_generation(
+    tmp_path: Path,
+) -> None:
+    repository, _ = _control_query_repository(tmp_path)
+    tools = PublicMcpTools(
+        submission=SimpleNamespace(),  # type: ignore[arg-type]
+        query=ScanQueryService(repository),  # type: ignore[arg-type]
+        repository=SimpleNamespace(),  # type: ignore[arg-type]
+        submission_session_id="control-contract-test",
+        allowed_repository_roots=(tmp_path,),
+    )
+
+    result = await tools.call(
+        "security_scan_result", {"scanId": repository.record.scan_id}
+    )
+
+    assert not result.is_error
+    assert len(result.structured_content["artifacts"]) == 6
+    assert {item["kind"] for item in result.structured_content["artifacts"]} == {
+        "manifest",
+        "findings",
+        "coverage",
+        "control_coverage",
+        "report",
+        "sarif",
+    }
+
+
+def test_new_scan_query_consumes_verified_generation_bytes_without_path_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, _ = _control_query_repository(tmp_path)
+
+    def reject_path_reopen(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("query reopened a verified artifact path")
+
+    monkeypatch.setattr(ArtifactStore, "path_for", reject_path_reopen)
+
+    result = ScanQueryService(repository).result(repository.record.scan_id)  # type: ignore[arg-type]
+
+    assert len(result["artifacts"]) == 6
 
 
 def test_partial_control_query_counts_follow_up_as_assessed_work(tmp_path: Path) -> None:

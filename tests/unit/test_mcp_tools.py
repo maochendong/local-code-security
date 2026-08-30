@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from code_security.adapters.artifacts import ArtifactStore
 from code_security.adapters.sqlite import (
     ArtifactToSeal,
     CancelOutcome,
@@ -470,6 +471,7 @@ def test_query_result_projects_only_sealed_artifact_references(
 
 def test_query_finding_reads_only_digest_verified_schema_valid_sealed_artifact(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repository_root = tmp_path / "repo"
     scan_root = tmp_path / "state" / "scan-1"
@@ -485,6 +487,8 @@ def test_query_finding_reads_only_digest_verified_schema_valid_sealed_artifact(
     }
     content = json.dumps(document, sort_keys=True).encode()
     artifact_path.write_bytes(content)
+    artifact_path.chmod(0o444)
+    artifact_path.parent.chmod(0o555)
     reference = ArtifactToSeal(
         "findings",
         "generations/generation-1/findings.json",
@@ -510,6 +514,11 @@ def test_query_finding_reads_only_digest_verified_schema_valid_sealed_artifact(
         )  # type: ignore[arg-type]
     )
 
+    def reject_path_reopen(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("query reopened a verified artifact path")
+
+    monkeypatch.setattr(ArtifactStore, "path_for", reject_path_reopen)
+
     result = query.finding("scan-1", "finding-1")
 
     assert result["finding"] == _finding()
@@ -519,7 +528,9 @@ def test_query_finding_reads_only_digest_verified_schema_valid_sealed_artifact(
         query.finding("scan-1", "finding-missing")
     assert missing.value.code == "FINDING_NOT_FOUND"
 
+    artifact_path.chmod(0o644)
     artifact_path.write_text('{"findings": []}', encoding="utf-8")
+    artifact_path.chmod(0o444)
     with pytest.raises(ScanQueryError) as raised:
         query.finding("scan-1", "finding-1")
     assert raised.value.code == "SCAN_RESULT_UNAVAILABLE"
@@ -579,6 +590,8 @@ def test_query_finding_fails_closed_when_sealed_artifact_disagrees_with_ledger(
     }
     content = json.dumps(document, sort_keys=True).encode()
     artifact_path.write_bytes(content)
+    artifact_path.chmod(0o444)
+    artifact_path.parent.chmod(0o555)
     reference = ArtifactToSeal(
         "findings",
         "generations/generation-1/findings.json",

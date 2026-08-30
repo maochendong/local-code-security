@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from code_security.adapters import safefs
 from code_security.adapters.artifacts import (
     ArtifactError,
     ArtifactRef,
@@ -284,3 +286,67 @@ def test_rejects_symlink_generation_and_escaping_ref(tmp_path: Path) -> None:
     )
     with pytest.raises(ArtifactError, match="symbolic link"):
         store.path_for(parent_symlink_ref)
+
+
+def test_verified_artifact_read_is_pinned_across_path_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    manifest, findings, coverage = _documents()
+    prepared = store.prepare_contract(manifest=manifest, findings=findings, coverage=coverage)
+    reference = prepared.artifact("findings.json")
+    target = store.root / reference.relative_path
+    original = target.read_bytes()
+    replacement = tmp_path / "replacement.json"
+    replacement.write_bytes(b'{"forged":true}')
+    replacement.chmod(0o444)
+    real_read = os.read
+    swapped = False
+
+    def racing_read(descriptor: int, count: int) -> bytes:
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            target.parent.chmod(0o755)
+            target.rename(tmp_path / "opened-findings.json")
+            replacement.rename(target)
+            target.parent.chmod(0o555)
+        return real_read(descriptor, count)
+
+    monkeypatch.setattr(safefs.os, "read", racing_read)
+
+    with pytest.raises(ArtifactError, match="changed while it was read"):
+        store.read_verified(reference, max_bytes=len(original))
+
+    assert swapped
+
+
+def test_verified_artifact_read_rejects_growth_beyond_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    manifest, findings, coverage = _documents()
+    prepared = store.prepare_contract(manifest=manifest, findings=findings, coverage=coverage)
+    reference = prepared.artifact("findings.json")
+    target = store.root / reference.relative_path
+    real_read = os.read
+    real_open = os.open
+    grew = False
+
+    def growing_read(descriptor: int, count: int) -> bytes:
+        nonlocal grew
+        if not grew:
+            grew = True
+            target.chmod(0o644)
+            writer = real_open(target, os.O_WRONLY | os.O_APPEND)
+            try:
+                os.write(writer, b"x")
+            finally:
+                os.close(writer)
+                target.chmod(0o444)
+        return real_read(descriptor, count)
+
+    monkeypatch.setattr(safefs.os, "read", growing_read)
+
+    with pytest.raises(ArtifactError, match="read limit"):
+        store.read_verified(reference, max_bytes=reference.size_bytes)

@@ -84,6 +84,7 @@ def read_regular_file_beneath(
     error_type: type[RuntimeError],
     *,
     max_bytes: int | None = None,
+    read_only_after_parts: int | None = None,
 ) -> bytes:
     """Read a regular file through a pinned directory-descriptor walk.
 
@@ -99,6 +100,8 @@ def read_regular_file_beneath(
 
     if max_bytes is not None and max_bytes < 0:
         raise ValueError("max_bytes must be non-negative")
+    if read_only_after_parts is not None and read_only_after_parts < 0:
+        raise ValueError("read_only_after_parts must be non-negative")
     path = PurePosixPath(relative_path)
     if (
         path.is_absolute()
@@ -126,9 +129,17 @@ def read_regular_file_beneath(
     try:
         descriptor = os.open(root, directory_flags)
         descriptors.append(descriptor)
-        for component in path.parts[:-1]:
+        for index, component in enumerate(path.parts[:-1]):
             descriptor = os.open(component, directory_flags, dir_fd=descriptor)
             descriptors.append(descriptor)
+            opened_directory = os.fstat(descriptor)
+            if (
+                read_only_after_parts is not None
+                and index >= read_only_after_parts
+                and opened_directory.st_mode
+                & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+            ):
+                raise error_type("path traverses a writable sealed directory")
 
         name = path.parts[-1]
         before = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
@@ -144,6 +155,10 @@ def read_regular_file_beneath(
             or opened.st_ino != before.st_ino
         ):
             raise error_type("repository path is not a unique regular file")
+        if read_only_after_parts is not None and opened.st_mode & (
+            stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+        ):
+            raise error_type("sealed file is writable")
 
         content = bytearray()
         while True:
@@ -166,6 +181,8 @@ def read_regular_file_beneath(
             or after.st_ctime_ns != opened.st_ctime_ns
         ):
             raise error_type("repository file changed while it was read")
+        if len(content) != opened.st_size:
+            raise error_type("repository file size changed while it was read")
         return bytes(content)
     except OSError as exc:
         raise error_type("path does not resolve safely beneath the repository root") from exc

@@ -321,7 +321,7 @@ _CONTRACTS: Final = (
                 "artifacts": {
                     "type": "array",
                     "minItems": 5,
-                    "maxItems": 5,
+                    "maxItems": 6,
                     "items": _ARTIFACT_SCHEMA,
                 },
             },

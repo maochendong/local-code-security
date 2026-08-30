@@ -86,6 +86,32 @@ def test_public_tool_output_validation_is_strict() -> None:
         )
 
 
+def test_scan_result_contract_accepts_only_legacy_five_or_control_six_artifacts() -> None:
+    def result_with(count: int) -> dict[str, object]:
+        return {
+            "scanId": "scan-1",
+            "status": "completed",
+            "partial": False,
+            "terminalReason": None,
+            "artifacts": [
+                {
+                    "kind": f"kind-{index}",
+                    "path": f"generations/g/artifact-{index}.json",
+                    "mediaType": "application/json",
+                    "sha256": f"{index:x}" * 64,
+                }
+                for index in range(count)
+            ],
+        }
+
+    validate_tool_output("security_scan_result", result_with(5))
+    validate_tool_output("security_scan_result", result_with(6))
+
+    for count in (4, 7):
+        with pytest.raises(PublicToolContractError, match="artifacts"):
+            validate_tool_output("security_scan_result", result_with(count))
+
+
 def test_unknown_tool_has_a_stable_contract_error() -> None:
     with pytest.raises(PublicToolContractError, match="unknown public MCP tool"):
         validate_tool_input("security_scan_delete", {})

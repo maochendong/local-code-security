@@ -806,6 +806,8 @@ def _seal_formal_scan(
         terminal_reason=reason,
         now=100.0,
     )
+    findings_path.chmod(0o444)
+    findings_path.parent.chmod(0o555)
     return findings_path
 
 
@@ -913,7 +915,9 @@ async def test_finding_is_read_only_from_schema_valid_digest_verified_sealed_out
     assert result.structured_content["dataClassification"] == "untrusted_scan_output"
     assert result.structured_content["finding"]["findingId"] == occurrence.finding_id
 
+    findings_path.chmod(0o644)
     findings_path.write_text('{"findings": []}', encoding="utf-8")
+    findings_path.chmod(0o444)
     tampered = await tools.call(
         "security_finding_get",
         {"scanId": scan_id, "findingId": occurrence.finding_id},

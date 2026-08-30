@@ -196,6 +196,16 @@ class ArtifactStore:
     def verify(self, prepared: PreparedArtifactSet) -> None:
         """Verify containment, exact contents, digests, and read-only state."""
 
+        self.read_verified_generation(prepared)
+
+    def read_verified_generation(
+        self,
+        prepared: PreparedArtifactSet,
+        *,
+        max_bytes: int | None = None,
+    ) -> dict[str, bytes]:
+        """Verify a generation and return the exact descriptor-pinned bytes read."""
+
         if prepared.relative_path != f"generations/{prepared.generation_id}":
             raise ArtifactError("prepared generation path does not match its generation ID")
         directory = self._generation_directory(prepared.generation_id)
@@ -225,15 +235,39 @@ class ArtifactStore:
 
         generation_contents: dict[str, bytes] = {}
         for reference in prepared.artifacts:
-            path = self._artifact_path(reference.relative_path)
-            _require_no_symlink_components(path, self._root)
-            content = _read_regular_file(path)
-            if len(content) != reference.size_bytes or sha256_bytes(content) != reference.sha256:
-                raise ArtifactError(f"artifact digest mismatch: {reference.logical_name}")
-            generation_contents[reference.logical_name] = content
+            generation_contents[reference.logical_name] = self.read_verified(
+                reference, max_bytes=max_bytes
+            )
 
         if _generation_digest(generation_contents) != prepared.generation_id:
             raise ArtifactError("artifact generation digest mismatch")
+        return generation_contents
+
+    def read_verified(
+        self,
+        reference: ArtifactRef,
+        *,
+        max_bytes: int | None = None,
+    ) -> bytes:
+        """Return one ref's bounded bytes from a single securely opened descriptor."""
+
+        if max_bytes is not None and reference.size_bytes > max_bytes:
+            raise ArtifactError("artifact exceeds the configured read limit")
+        path = self._artifact_path(reference.relative_path)
+        _require_no_symlink_components(path, self._root)
+        content = safefs.read_regular_file_beneath(
+            self._root,
+            reference.relative_path,
+            ArtifactError,
+            max_bytes=max_bytes,
+            # The root and ``generations`` directory remain writable so new
+            # immutable generations can be staged.  A generation and every
+            # descendant carrying sealed content must be read-only.
+            read_only_after_parts=1,
+        )
+        if len(content) != reference.size_bytes or sha256_bytes(content) != reference.sha256:
+            raise ArtifactError("artifact ref digest mismatch")
+        return content
 
     def path_for(self, reference: ArtifactRef) -> Path:
         """Resolve a verified ref without accepting caller-controlled absolute paths."""

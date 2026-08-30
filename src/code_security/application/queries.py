@@ -280,7 +280,9 @@ class ScanQueryService:
                 scan_status=record.status.value,
                 artifacts=tuple(artifact_refs),
             )
-            store.verify(prepared)
+            generation_contents = store.read_verified_generation(
+                prepared, max_bytes=self._max_artifact_bytes
+            )
             payloads: dict[str, Mapping[str, Any]] = {}
             documents: dict[str, ContractDocument] = {}
             contract_names = {
@@ -291,7 +293,7 @@ class ScanQueryService:
             }
             for kind, name in contract_names.items():
                 contract_reference = refs_by_kind[kind]
-                content = store.path_for(contract_reference).read_bytes()
+                content = generation_contents[contract_reference.logical_name]
                 payload = json.loads(content)
                 if not isinstance(payload, Mapping):
                     raise ContractError("sealed contract document is not an object")
@@ -338,7 +340,7 @@ class ScanQueryService:
                 payloads["coverage"],
                 payloads["control_coverage"],
             ).encode("utf-8")
-            if store.path_for(refs_by_kind["report"]).read_bytes() != expected_report:
+            if generation_contents[refs_by_kind["report"].logical_name] != expected_report:
                 raise ContractError("sealed report disagrees with canonical control contracts")
             expected_sarif = canonical_bytes(
                 render_sarif(
@@ -348,7 +350,7 @@ class ScanQueryService:
                     payloads["control_coverage"],
                 )
             )
-            if store.path_for(refs_by_kind["sarif"]).read_bytes() != expected_sarif:
+            if generation_contents[refs_by_kind["sarif"].logical_name] != expected_sarif:
                 raise ContractError("sealed SARIF disagrees with canonical control contracts")
         except (
             ArtifactError,
@@ -458,7 +460,9 @@ class ScanQueryService:
                 scan_root=output_root,
                 schema_registry=self._schemas,
             )
-            payload = json.loads(store.path_for(artifact).read_bytes())
+            payload = json.loads(
+                store.read_verified(artifact, max_bytes=self._max_artifact_bytes)
+            )
             self._schemas.validate("findings-v1", payload)
             findings = payload["findings"]
         except (
