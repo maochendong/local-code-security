@@ -19,6 +19,15 @@ def test_resource_registry_produces_stable_complete_recipe_digests() -> None:
     assert re.fullmatch(r"[0-9a-f]{64}", first["promptBundle"])
     assert re.fullmatch(r"[0-9a-f]{64}", first["taxonomy"])
     assert re.fullmatch(r"[0-9a-f]{64}", first["semgrepRules"])
+    assert re.fullmatch(r"[0-9a-f]{64}", first["controlCatalog"])
+    assert first["controlCatalog"] == registry.control_catalog_digest()
+
+
+def test_control_catalog_resource_is_canonical_json() -> None:
+    registry = ResourceRegistry()
+
+    assert registry.control_catalog()["version"] == "security-controls-v1"
+    assert registry.control_catalog_digest() == registry.recipe_digests()["controlCatalog"]
 
 
 def test_prompt_system_policy_treats_repository_as_untrusted_data() -> None:

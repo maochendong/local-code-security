@@ -82,6 +82,21 @@ class ResourceRegistry:
     def taxonomy_digest(self) -> str:
         return hashlib.sha256(canonical_bytes(self.taxonomy())).hexdigest()
 
+    def control_catalog(self) -> Mapping[str, Any]:
+        resource = self._read(
+            "controls", "security-controls-v1.json", name="controls:security-controls-v1"
+        )
+        try:
+            value = json.loads(resource.content)
+        except json.JSONDecodeError as exc:
+            raise ResourceError("bundled control catalog is invalid JSON") from exc
+        if not isinstance(value, dict):
+            raise ResourceError("bundled control catalog must be a JSON object")
+        return value
+
+    def control_catalog_digest(self) -> str:
+        return hashlib.sha256(canonical_bytes(self.control_catalog())).hexdigest()
+
     def semgrep_rules(self) -> BundledResource:
         return self._read(
             "semgrep", "python-security.yml", name="semgrep:python-security-v1"
@@ -100,6 +115,7 @@ class ResourceRegistry:
             "promptBundle": self.prompt_bundle_digest(),
             "prompts": {name: self.prompt(name).sha256 for name in PROMPT_NAMES},
             "taxonomy": self.taxonomy_digest(),
+            "controlCatalog": self.control_catalog_digest(),
             "semgrepRules": self.semgrep_rules().sha256,
         }
 

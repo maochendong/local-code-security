@@ -105,6 +105,7 @@ def _executor_affinity_digest(
             "promptBundle": resource_digests["promptBundle"],
             "prompts": resource_digests["prompts"],
             "taxonomy": resource_digests["taxonomy"],
+            "controlCatalog": resource_digests["controlCatalog"],
             "agentPolicyBundle": resources.policy_bundle_digest(),
             "schemas": {
                 name: schemas.digest(name) for name in _EXECUTION_SCHEMA_NAMES

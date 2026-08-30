@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+from code_security.domain.controls import CONTROL_PROFILES
 from code_security.domain.deep import DeepScanPolicy
 
 
@@ -377,6 +378,69 @@ class SecurityConfig:
 
 
 @dataclass(frozen=True)
+class ControlConfig:
+    enabled_profiles: tuple[str, ...] = ()
+    disabled_profiles: tuple[str, ...] = ()
+    max_controls_per_pack: int = 12
+    max_candidate_proposals_per_pack: int = 10
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "enabled_profiles", tuple(sorted(self.enabled_profiles)))
+        object.__setattr__(self, "disabled_profiles", tuple(sorted(self.disabled_profiles)))
+        self.validate()
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> ControlConfig:
+        enabled = value.get("enabled_profiles", ())
+        disabled = value.get("disabled_profiles", ())
+        if not isinstance(enabled, (list, tuple)) or isinstance(enabled, (str, bytes)):
+            raise ConfigError("controls.enabled_profiles must be an array")
+        if not isinstance(disabled, (list, tuple)) or isinstance(disabled, (str, bytes)):
+            raise ConfigError("controls.disabled_profiles must be an array")
+        return cls(
+            enabled_profiles=tuple(str(item) for item in enabled),
+            disabled_profiles=tuple(str(item) for item in disabled),
+            max_controls_per_pack=value.get("max_controls_per_pack", 12),
+            max_candidate_proposals_per_pack=value.get(
+                "max_candidate_proposals_per_pack", 10
+            ),
+        )
+
+    def validate(self) -> None:
+        for label, values in (
+            ("enabled", self.enabled_profiles),
+            ("disabled", self.disabled_profiles),
+        ):
+            if len(values) != len(set(values)):
+                raise ConfigError(f"controls.{label}_profiles must be unique")
+            unknown = sorted(set(values) - set(CONTROL_PROFILES))
+            if unknown:
+                raise ConfigError(f"controls.{label}_profiles contains unknown profile: {unknown}")
+        if set(self.enabled_profiles) & set(self.disabled_profiles):
+            raise ConfigError("control profiles cannot be both enabled and disabled")
+        if (
+            type(self.max_controls_per_pack) is not int
+            or not 8 <= self.max_controls_per_pack <= 12
+        ):
+            raise ConfigError("controls.max_controls_per_pack must be between 8 and 12")
+        if (
+            type(self.max_candidate_proposals_per_pack) is not int
+            or not 1 <= self.max_candidate_proposals_per_pack <= 20
+        ):
+            raise ConfigError(
+                "controls.max_candidate_proposals_per_pack must be between 1 and 20"
+            )
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabledProfiles": list(self.enabled_profiles),
+            "disabledProfiles": list(self.disabled_profiles),
+            "maxControlsPerPack": self.max_controls_per_pack,
+            "maxCandidateProposalsPerPack": self.max_candidate_proposals_per_pack,
+        }
+
+
+@dataclass(frozen=True)
 class McpConfig:
     allowed_repository_roots: tuple[Path, ...] = ()
     max_wait_timeout_ms: int = 30_000
@@ -503,6 +567,7 @@ class AppConfig:
     deep_scan: DeepScanPolicy = field(default_factory=DeepScanPolicy)
     semgrep: SemgrepConfig = field(default_factory=SemgrepConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
+    controls: ControlConfig = field(default_factory=ControlConfig)
     mcp: McpConfig = field(default_factory=McpConfig)
 
     @property
@@ -551,6 +616,7 @@ class AppConfig:
                     self.security.allowed_tokenizer_hosts
                 ),
             },
+            "controls": self.controls.public_dict(),
         }
 
     def executor_capability_recipe(self) -> dict[str, Any]:
@@ -601,6 +667,7 @@ class AppConfig:
                     self.security.allowed_tokenizer_hosts
                 ),
             },
+            "controls": self.controls.public_dict(),
         }
 
     def limits_for(self, mode: str) -> ResourceLimits:
@@ -675,6 +742,7 @@ def load_config(path: Path | None) -> AppConfig:
     deep_scan_raw = _mapping(raw.get("deep_scan"))
     semgrep_raw = _mapping(raw.get("semgrep"))
     security_raw = _mapping(raw.get("security"))
+    controls_raw = _mapping(raw.get("controls"))
     mcp_raw = _mapping(raw.get("mcp"))
     allowed_roots_raw = mcp_raw.get("allowed_repository_roots", ())
     if not isinstance(allowed_roots_raw, (list, tuple)):
@@ -738,6 +806,7 @@ def load_config(path: Path | None) -> AppConfig:
                 )
             ),
         ),
+        controls=ControlConfig.from_mapping(controls_raw),
         mcp=McpConfig(
             allowed_repository_roots=tuple(Path(str(root)) for root in allowed_roots_raw),
             max_wait_timeout_ms=int(mcp_raw.get("max_wait_timeout_ms", 30_000)),
@@ -757,6 +826,7 @@ def _parse_execution_backend(value: str, label: str) -> tuple[str, str]:
 
 def _validate_app_config(config: AppConfig) -> None:
     _ = config.model
+    config.controls.validate()
     config.mcp.validate()
     if config.scheduler.max_active_scans < 1 or config.scheduler.per_target_limit < 1:
         raise ConfigError("scheduler concurrency limits must be positive")

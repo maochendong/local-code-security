@@ -10,6 +10,22 @@ from .budget import (
     TokenUsage,
     UsageAvailability,
 )
+from .controls import (
+    AUTOMATED_CONTROL_PROFILES,
+    CONTROL_DOMAINS,
+    CONTROL_PROFILES,
+    ControlApplicabilitySnapshot,
+    ControlAssessment,
+    ControlAssessmentMode,
+    ControlCatalog,
+    ControlCatalogError,
+    ControlCoverageSnapshot,
+    ControlCoverageSummary,
+    ControlDefinition,
+    ControlDisposition,
+    ControlInvariantError,
+    ControlProfileDecision,
+)
 from .coverage import (
     BASELINE_RISK_SURFACES,
     CoverageDisposition,
@@ -78,7 +94,10 @@ from .states import (
 )
 
 __all__ = [
+    "AUTOMATED_CONTROL_PROFILES",
     "BASELINE_RISK_SURFACES",
+    "CONTROL_DOMAINS",
+    "CONTROL_PROFILES",
     "FIXED_DEEP_FOCUSES",
     "REDACTED",
     "STANDARD_PHASE_ORDER",
@@ -87,6 +106,17 @@ __all__ = [
     "BudgetDimension",
     "CandidateIdentity",
     "CandidateObservation",
+    "ControlApplicabilitySnapshot",
+    "ControlAssessment",
+    "ControlAssessmentMode",
+    "ControlCatalog",
+    "ControlCatalogError",
+    "ControlCoverageSnapshot",
+    "ControlCoverageSummary",
+    "ControlDefinition",
+    "ControlDisposition",
+    "ControlInvariantError",
+    "ControlProfileDecision",
     "CoverageDisposition",
     "CoverageEvidence",
     "CoverageEvidenceKind",

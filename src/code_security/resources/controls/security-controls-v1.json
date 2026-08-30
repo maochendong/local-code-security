@@ -1,0 +1,3021 @@
+{
+  "version": "security-controls-v1",
+  "controls": [
+    {
+      "controlId": "AC-001",
+      "title": "Internal systems enforce a permission-control mechanism",
+      "objective": "Internal systems enforce a permission-control mechanism.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0676.PNG:18-47"
+      ]
+    },
+    {
+      "controlId": "AC-002",
+      "title": "Delegated or transferred authorization remains bounded",
+      "objective": "Delegated or transferred authorization remains bounded.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0676.PNG:18-47"
+      ]
+    },
+    {
+      "controlId": "AC-003",
+      "title": "Vertical privilege escalation is prevented",
+      "objective": "Vertical privilege escalation is prevented.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0676.PNG:18-47"
+      ]
+    },
+    {
+      "controlId": "AC-004",
+      "title": "Horizontal privilege escalation is prevented",
+      "objective": "Horizontal privilege escalation is prevented.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0676.PNG:18-47"
+      ]
+    },
+    {
+      "controlId": "AC-005",
+      "title": "Sensitive interfaces resist vertical permission bypass",
+      "objective": "Sensitive interfaces resist vertical permission bypass.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0676.PNG:18-47"
+      ]
+    },
+    {
+      "controlId": "AC-006",
+      "title": "Sensitive interfaces resist horizontal permission bypass",
+      "objective": "Sensitive interfaces resist horizontal permission bypass.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0676.PNG:18-47"
+      ]
+    },
+    {
+      "controlId": "AC-007",
+      "title": "Approval participants are permission checked",
+      "objective": "Approval participants are permission checked.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0676.PNG:18-47"
+      ]
+    },
+    {
+      "controlId": "AC-008",
+      "title": "Important requests and approvals are separated",
+      "objective": "Important requests and approvals are separated.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0676.PNG:18-47"
+      ]
+    },
+    {
+      "controlId": "AC-009",
+      "title": "Default users receive minimum permissions",
+      "objective": "Default users receive minimum permissions.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0676.PNG:18-47"
+      ]
+    },
+    {
+      "controlId": "AC-010",
+      "title": "Access decisions default to deny",
+      "objective": "Access decisions default to deny.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0676.PNG:18-47"
+      ]
+    },
+    {
+      "controlId": "AC-011",
+      "title": "Important roles maintain separation of duties",
+      "objective": "Important roles maintain separation of duties.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0677.PNG:47-64"
+      ]
+    },
+    {
+      "controlId": "AC-012",
+      "title": "Security subjects carry stable identifiers",
+      "objective": "Security subjects carry stable identifiers.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0677.PNG:47-64"
+      ]
+    },
+    {
+      "controlId": "AC-013",
+      "title": "An explicit access-control model is enforced",
+      "objective": "An explicit access-control model is enforced.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0677.PNG:47-64"
+      ]
+    },
+    {
+      "controlId": "AC-014",
+      "title": "Authorization is validated on the server",
+      "objective": "Authorization is validated on the server.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0677.PNG:47-64"
+      ]
+    },
+    {
+      "controlId": "AC-015",
+      "title": "Access-control policy cannot be bypassed by client input",
+      "objective": "Access-control policy cannot be bypassed by client input.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0677.PNG:47-64"
+      ]
+    },
+    {
+      "controlId": "AC-016",
+      "title": "Permission granularity matches protected operations and data",
+      "objective": "Permission granularity matches protected operations and data.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0677.PNG:47-64"
+      ]
+    },
+    {
+      "controlId": "AC-017",
+      "title": "Offboarding revokes roles and permissions",
+      "objective": "Offboarding revokes roles and permissions.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0677.PNG:47-64"
+      ]
+    },
+    {
+      "controlId": "AC-018",
+      "title": "Important-data access requires approval",
+      "objective": "Important-data access requires approval.",
+      "domain": "access-control",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0677.PNG:47-64"
+      ]
+    },
+    {
+      "controlId": "AC-019",
+      "title": "Preconfigured and default accounts are reset or disabled",
+      "objective": "Preconfigured and default accounts are reset or disabled.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0678.PNG:58-79"
+      ]
+    },
+    {
+      "controlId": "AC-020",
+      "title": "Account policy rejects insecure default behavior",
+      "objective": "Account policy rejects insecure default behavior.",
+      "domain": "access-control",
+      "profileIds": [
+        "access-control"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0678.PNG:58-79"
+      ]
+    },
+    {
+      "controlId": "API-001",
+      "title": "APIs expose least privilege",
+      "objective": "APIs expose least privilege.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0680.PNG:107-129"
+      ]
+    },
+    {
+      "controlId": "API-002",
+      "title": "API security-relevant actions are auditable",
+      "objective": "API security-relevant actions are auditable.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0680.PNG:107-129"
+      ]
+    },
+    {
+      "controlId": "API-003",
+      "title": "API input types are validated",
+      "objective": "API input types are validated.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0681.PNG:131-149"
+      ]
+    },
+    {
+      "controlId": "API-004",
+      "title": "API input legality and bounds are validated",
+      "objective": "API input legality and bounds are validated.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0681.PNG:131-149"
+      ]
+    },
+    {
+      "controlId": "API-005",
+      "title": "Abnormal API input is rejected safely",
+      "objective": "Abnormal API input is rejected safely.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0681.PNG:131-149"
+      ]
+    },
+    {
+      "controlId": "API-006",
+      "title": "XML/JSON output is contextually encoded",
+      "objective": "XML/JSON output is contextually encoded.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "template-injection"
+      ],
+      "cwe": [
+        "CWE-116"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0681.PNG:131-149"
+      ]
+    },
+    {
+      "controlId": "API-007",
+      "title": "API failures are isolated from unrelated services",
+      "objective": "API failures are isolated from unrelated services.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0681.PNG:131-149"
+      ]
+    },
+    {
+      "controlId": "API-008",
+      "title": "API abuse and security failures have alerting hooks",
+      "objective": "API abuse and security failures have alerting hooks.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0681.PNG:131-149"
+      ]
+    },
+    {
+      "controlId": "API-009",
+      "title": "API runtime health failures are observable",
+      "objective": "API runtime health failures are observable.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0681.PNG:131-149"
+      ]
+    },
+    {
+      "controlId": "API-010",
+      "title": "Major-risk functions and interfaces are not exposed",
+      "objective": "Major-risk functions and interfaces are not exposed.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "API-011",
+      "title": "Sensitive-data APIs require server-side authorization",
+      "objective": "Sensitive-data APIs require server-side authorization.",
+      "domain": "api-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "API-012",
+      "title": "API personal information is minimized and masked",
+      "objective": "API personal information is minimized and masked.",
+      "domain": "api-security",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "DP-001",
+      "title": "Data access follows least-necessary scope",
+      "objective": "Data access follows least-necessary scope.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0686.PNG:340-356"
+      ]
+    },
+    {
+      "controlId": "DP-002",
+      "title": "Frontends do not receive non-business-required fields",
+      "objective": "Frontends do not receive non-business-required fields.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0686.PNG:340-356"
+      ]
+    },
+    {
+      "controlId": "DP-003",
+      "title": "Responses do not leak server filesystem paths",
+      "objective": "Responses do not leak server filesystem paths.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0686.PNG:340-356"
+      ]
+    },
+    {
+      "controlId": "DP-004",
+      "title": "Employee access to classified data requires approval",
+      "objective": "Employee access to classified data requires approval.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0686.PNG:340-356"
+      ]
+    },
+    {
+      "controlId": "DP-005",
+      "title": "Personal data is not displayed before authentication",
+      "objective": "Personal data is not displayed before authentication.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-006",
+      "title": "Customer information display is authorization scoped",
+      "objective": "Customer information display is authorization scoped.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-007",
+      "title": "Sensitive information does not remain in temporary output or logs",
+      "objective": "Sensitive information does not remain in temporary output or logs.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-008",
+      "title": "Employee personal data copy and print are restricted",
+      "objective": "Employee personal data copy and print are restricted.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-009",
+      "title": "Sensitive employee-data views carry a traceable watermark",
+      "objective": "Sensitive employee-data views carry a traceable watermark.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-010",
+      "title": "Batch personal-data display is bounded",
+      "objective": "Batch personal-data display is bounded.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-011",
+      "title": "Customer-service views minimize customer information",
+      "objective": "Customer-service views minimize customer information.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-012",
+      "title": "Personal-data create/read/update/delete/print actions are authorized",
+      "objective": "Personal-data create/read/update/delete/print actions are authorized.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-013",
+      "title": "Email addresses are masked in ordinary display",
+      "objective": "Email addresses are masked in ordinary display.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-014",
+      "title": "Account and identity identifiers are masked in ordinary display",
+      "objective": "Account and identity identifiers are masked in ordinary display.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-015",
+      "title": "Financial information is masked in ordinary display",
+      "objective": "Financial information is masked in ordinary display.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-016",
+      "title": "Personal names are masked where full display is unnecessary",
+      "objective": "Personal names are masked where full display is unnecessary.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-017",
+      "title": "Mobile numbers are masked in ordinary display",
+      "objective": "Mobile numbers are masked in ordinary display.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-018",
+      "title": "Government identity numbers are masked in ordinary display",
+      "objective": "Government identity numbers are masked in ordinary display.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-019",
+      "title": "Customer-facing screens apply consistent masking",
+      "objective": "Customer-facing screens apply consistent masking.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-020",
+      "title": "Business logic does not indirectly disclose sensitive information",
+      "objective": "Business logic does not indirectly disclose sensitive information.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0685.PNG:389-420"
+      ]
+    },
+    {
+      "controlId": "DP-021",
+      "title": "External data export is authorized and classified",
+      "objective": "External data export is authorized and classified.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "DP-022",
+      "title": "Prohibited high-classification processing is blocked",
+      "objective": "Prohibited high-classification processing is blocked.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "DP-023",
+      "title": "Medium-or-higher data processing uses encryption or masking",
+      "objective": "Medium-or-higher data processing uses encryption or masking.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "DP-024",
+      "title": "High-classification data is never displayed in plaintext",
+      "objective": "High-classification data is never displayed in plaintext.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "DP-025",
+      "title": "Identity data is not stored or displayed in plaintext unnecessarily",
+      "objective": "Identity data is not stored or displayed in plaintext unnecessarily.",
+      "domain": "data-protection",
+      "profileIds": [
+        "data-privacy"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "cryptographic-failure"
+      ],
+      "cwe": [
+        "CWE-312"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "DP-026",
+      "title": "Refusing a privacy permission does not block unrelated functions",
+      "objective": "Refusing a privacy permission does not block unrelated functions.",
+      "domain": "data-protection",
+      "profileIds": [
+        "mobile-client"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "DP-027",
+      "title": "Sensitive pages receive explicit privacy protection",
+      "objective": "Sensitive pages receive explicit privacy protection.",
+      "domain": "data-protection",
+      "profileIds": [
+        "mobile-client"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "FS-001",
+      "title": "Upload frequency is enforced server-side",
+      "objective": "Upload frequency is enforced server-side.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "path-traversal"
+      ],
+      "cwe": [
+        "CWE-22"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "FS-002",
+      "title": "Upload size is enforced server-side",
+      "objective": "Upload size is enforced server-side.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "path-traversal"
+      ],
+      "cwe": [
+        "CWE-22"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "FS-003",
+      "title": "Upload authorization is enforced server-side",
+      "objective": "Upload authorization is enforced server-side.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "FS-004",
+      "title": "Upload content type is validated server-side",
+      "objective": "Upload content type is validated server-side.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "path-traversal"
+      ],
+      "cwe": [
+        "CWE-22"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "FS-005",
+      "title": "Upload extensions are allowlisted",
+      "objective": "Upload extensions are allowlisted.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "path-traversal"
+      ],
+      "cwe": [
+        "CWE-22"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "FS-006",
+      "title": "Renamed-extension and content-sniffing bypasses are rejected",
+      "objective": "Renamed-extension and content-sniffing bypasses are rejected.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "path-traversal"
+      ],
+      "cwe": [
+        "CWE-22"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "FS-007",
+      "title": "Unauthenticated upload is rejected",
+      "objective": "Unauthenticated upload is rejected.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "FS-008",
+      "title": "Download paths resist relative-path traversal",
+      "objective": "Download paths resist relative-path traversal.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "path-traversal"
+      ],
+      "cwe": [
+        "CWE-22"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "FS-009",
+      "title": "Download authorization is object scoped",
+      "objective": "Download authorization is object scoped.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-862"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "FS-010",
+      "title": "Download filenames are canonicalized and encoded safely",
+      "objective": "Download filenames are canonicalized and encoded safely.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "path-traversal"
+      ],
+      "cwe": [
+        "CWE-22"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "FS-011",
+      "title": "Upload/download transport is confidential and integrity protected",
+      "objective": "Upload/download transport is confidential and integrity protected.",
+      "domain": "file-transfer",
+      "profileIds": [
+        "file-exchange"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "cryptographic-failure"
+      ],
+      "cwe": [
+        "CWE-319"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0684.PNG:480-502"
+      ]
+    },
+    {
+      "controlId": "MB-001",
+      "title": "Face-recognition failure locks or warns according to policy",
+      "objective": "Face-recognition failure locks or warns according to policy.",
+      "domain": "mobile-client",
+      "profileIds": [
+        "mobile-client"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "MB-002",
+      "title": "Face-recognition errors disclose minimum information",
+      "objective": "Face-recognition errors disclose minimum information.",
+      "domain": "mobile-client",
+      "profileIds": [
+        "mobile-client"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "MB-003",
+      "title": "Mobile personal-data display follows authentication and masking policy",
+      "objective": "Mobile personal-data display follows authentication and masking policy.",
+      "domain": "mobile-client",
+      "profileIds": [
+        "mobile-client"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "MB-004",
+      "title": "Screen sharing/recording is controlled on sensitive views",
+      "objective": "Screen sharing/recording is controlled on sensitive views.",
+      "domain": "mobile-client",
+      "profileIds": [
+        "mobile-client"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "MB-005",
+      "title": "Client digital signatures are verified by a trusted boundary",
+      "objective": "Client digital signatures are verified by a trusted boundary.",
+      "domain": "mobile-client",
+      "profileIds": [
+        "mobile-client"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "MB-006",
+      "title": "Privacy permission refusal preserves unrelated functionality",
+      "objective": "Privacy permission refusal preserves unrelated functionality.",
+      "domain": "mobile-client",
+      "profileIds": [
+        "mobile-client"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "MB-007",
+      "title": "Sensitive mobile pages prevent unintended exposure",
+      "objective": "Sensitive mobile pages prevent unintended exposure.",
+      "domain": "mobile-client",
+      "profileIds": [
+        "mobile-client"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [],
+      "cwe": [],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "SE-001",
+      "title": "Authentication errors return minimum safe information",
+      "objective": "Authentication errors return minimum safe information.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0678.PNG:58-79"
+      ]
+    },
+    {
+      "controlId": "SE-002",
+      "title": "Error responses do not leak stack, account, or system details",
+      "objective": "Error responses do not leak stack, account, or system details.",
+      "domain": "session-security",
+      "profileIds": [
+        "web-api"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0678.PNG:58-79"
+      ]
+    },
+    {
+      "controlId": "SE-003",
+      "title": "Cookies do not contain unnecessary sensitive information",
+      "objective": "Cookies do not contain unnecessary sensitive information.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0678.PNG:58-79"
+      ]
+    },
+    {
+      "controlId": "SE-004",
+      "title": "Sensitive cookies set Secure, HttpOnly, and SameSite explicitly",
+      "objective": "Sensitive cookies set Secure, HttpOnly, and SameSite explicitly.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0679.PNG:78-111"
+      ]
+    },
+    {
+      "controlId": "SE-005",
+      "title": "Session tokens have bounded short validity",
+      "objective": "Session tokens have bounded short validity.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0679.PNG:78-111"
+      ]
+    },
+    {
+      "controlId": "SE-006",
+      "title": "Session/JWT tokens are generated and verified securely",
+      "objective": "Session/JWT tokens are generated and verified securely.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "cryptographic-failure"
+      ],
+      "cwe": [
+        "CWE-347"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0679.PNG:78-111"
+      ]
+    },
+    {
+      "controlId": "SE-007",
+      "title": "Session identifiers use unpredictable randomness",
+      "objective": "Session identifiers use unpredictable randomness.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0679.PNG:78-111"
+      ]
+    },
+    {
+      "controlId": "SE-008",
+      "title": "Logout invalidates replay and browser-history access",
+      "objective": "Logout invalidates replay and browser-history access.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0679.PNG:78-111"
+      ]
+    },
+    {
+      "controlId": "SE-009",
+      "title": "Password changes invalidate prior sessions",
+      "objective": "Password changes invalidate prior sessions.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0679.PNG:78-111"
+      ]
+    },
+    {
+      "controlId": "SE-010",
+      "title": "Successful login rotates the session identifier or JWT",
+      "objective": "Successful login rotates the session identifier or JWT.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0679.PNG:78-111"
+      ]
+    },
+    {
+      "controlId": "SE-011",
+      "title": "Sessions enforce idle and absolute timeouts",
+      "objective": "Sessions enforce idle and absolute timeouts.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0680.PNG:107-129"
+      ]
+    },
+    {
+      "controlId": "SE-012",
+      "title": "Session identifiers are not transported in URLs",
+      "objective": "Session identifiers are not transported in URLs.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "secret-exposure"
+      ],
+      "cwe": [
+        "CWE-200"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0680.PNG:107-129"
+      ]
+    },
+    {
+      "controlId": "SE-013",
+      "title": "Protected queries require a valid session",
+      "objective": "Protected queries require a valid session.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0680.PNG:107-129"
+      ]
+    },
+    {
+      "controlId": "SE-014",
+      "title": "Concurrent login count follows explicit policy",
+      "objective": "Concurrent login count follows explicit policy.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0680.PNG:107-129"
+      ]
+    },
+    {
+      "controlId": "SE-015",
+      "title": "Stateless session verification validates every request",
+      "objective": "Stateless session verification validates every request.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0680.PNG:107-129"
+      ]
+    },
+    {
+      "controlId": "SE-016",
+      "title": "Password recovery does not enumerate accounts",
+      "objective": "Password recovery does not enumerate accounts.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-204"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "SE-017",
+      "title": "Authentication failure handling is bounded and auditable",
+      "objective": "Authentication failure handling is bounded and auditable.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "SE-018",
+      "title": "Login and payment credentials receive protected input handling",
+      "objective": "Login and payment credentials receive protected input handling.",
+      "domain": "session-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "authentication-bypass"
+      ],
+      "cwe": [
+        "CWE-287"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "TR-001",
+      "title": "Server-to-server important-data transfer is confidential",
+      "objective": "Server-to-server important-data transfer is confidential.",
+      "domain": "transport-security",
+      "profileIds": [
+        "transport-security"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "cryptographic-failure"
+      ],
+      "cwe": [
+        "CWE-327"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0686.PNG:340-356"
+      ]
+    },
+    {
+      "controlId": "TR-002",
+      "title": "Client/server transfer integrity is protected",
+      "objective": "Client/server transfer integrity is protected.",
+      "domain": "transport-security",
+      "profileIds": [
+        "transport-security"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "cryptographic-failure"
+      ],
+      "cwe": [
+        "CWE-327"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0686.PNG:340-356"
+      ]
+    },
+    {
+      "controlId": "TR-003",
+      "title": "Server-to-server transfer integrity is protected",
+      "objective": "Server-to-server transfer integrity is protected.",
+      "domain": "transport-security",
+      "profileIds": [
+        "transport-security"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "cryptographic-failure"
+      ],
+      "cwe": [
+        "CWE-327"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0686.PNG:340-356"
+      ]
+    },
+    {
+      "controlId": "TR-004",
+      "title": "Server-to-server actions provide non-repudiation evidence",
+      "objective": "Server-to-server actions provide non-repudiation evidence.",
+      "domain": "transport-security",
+      "profileIds": [
+        "transport-security"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "cryptographic-failure"
+      ],
+      "cwe": [
+        "CWE-327"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0686.PNG:340-356"
+      ]
+    },
+    {
+      "controlId": "TR-005",
+      "title": "Certificate public keys meet the 2048-bit minimum",
+      "objective": "Certificate public keys meet the 2048-bit minimum.",
+      "domain": "transport-security",
+      "profileIds": [
+        "transport-security"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "cryptographic-failure"
+      ],
+      "cwe": [
+        "CWE-327"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "TR-006",
+      "title": "TLS versions and certificate verification reject insecure modes",
+      "objective": "TLS versions and certificate verification reject insecure modes.",
+      "domain": "transport-security",
+      "profileIds": [
+        "transport-security"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "cryptographic-failure"
+      ],
+      "cwe": [
+        "CWE-327"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0682.PNG:540-569"
+      ]
+    },
+    {
+      "controlId": "TX-001",
+      "title": "State-changing browser requests enforce CSRF validation",
+      "objective": "State-changing browser requests enforce CSRF validation.",
+      "domain": "transaction-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "hybrid",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-352"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0680.PNG:107-129"
+      ]
+    },
+    {
+      "controlId": "TX-002",
+      "title": "Critical operations use an unpredictable one-time confirmation token",
+      "objective": "Critical operations use an unpredictable one-time confirmation token.",
+      "domain": "transaction-security",
+      "profileIds": [
+        "browser-session"
+      ],
+      "assessmentMode": "model",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-352"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0680.PNG:107-129"
+      ]
+    },
+    {
+      "controlId": "TX-003",
+      "title": "Medium/high-risk operations select appropriate MFA",
+      "objective": "Medium/high-risk operations select appropriate MFA.",
+      "domain": "transaction-security",
+      "profileIds": [
+        "high-risk-transaction"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-352"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "TX-004",
+      "title": "Password reset requires appropriate secondary verification",
+      "objective": "Password reset requires appropriate secondary verification.",
+      "domain": "transaction-security",
+      "profileIds": [
+        "high-risk-transaction"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-352"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "TX-005",
+      "title": "Large payment or transfer requires secondary verification",
+      "objective": "Large payment or transfer requires secondary verification.",
+      "domain": "transaction-security",
+      "profileIds": [
+        "high-risk-transaction"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-352"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "TX-006",
+      "title": "Contract or instruction signing requires secondary verification",
+      "objective": "Contract or instruction signing requires secondary verification.",
+      "domain": "transaction-security",
+      "profileIds": [
+        "high-risk-transaction"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-352"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "TX-007",
+      "title": "Transfer-limit changes require secondary verification",
+      "objective": "Transfer-limit changes require secondary verification.",
+      "domain": "transaction-security",
+      "profileIds": [
+        "high-risk-transaction"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-352"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "TX-008",
+      "title": "Initial or replacement password setting requires secondary verification",
+      "objective": "Initial or replacement password setting requires secondary verification.",
+      "domain": "transaction-security",
+      "profileIds": [
+        "high-risk-transaction"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-352"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    },
+    {
+      "controlId": "TX-009",
+      "title": "Medium-or-higher classified data deletion requires review",
+      "objective": "Medium-or-higher classified data deletion requires review.",
+      "domain": "transaction-security",
+      "profileIds": [
+        "high-risk-transaction"
+      ],
+      "assessmentMode": "manual_evidence",
+      "evidenceRequirements": {
+        "positive": [
+          "Host-verifiable implementation evidence satisfying the control objective."
+        ],
+        "violation": [
+          "Code, configuration, or reachable behavior contradicting the control objective."
+        ]
+      },
+      "familyIds": [
+        "broken-access-control"
+      ],
+      "cwe": [
+        "CWE-352"
+      ],
+      "detectorRuleIds": [],
+      "sourceReferences": [
+        "IMG_0683.PNG:516-536"
+      ]
+    }
+  ]
+}

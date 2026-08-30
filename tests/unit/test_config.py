@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from code_security.config import ConfigError, default_config, load_config
+from code_security.config import ConfigError, ControlConfig, default_config, load_config
 
 
 def test_default_config_is_explicit_and_experimental(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -14,6 +14,7 @@ def test_default_config_is_explicit_and_experimental(monkeypatch: pytest.MonkeyP
     assert config.model.qualification == "experimental"
     assert config.model.working_context == 65_536
     assert config.model.max_output_tokens == 16_384
+    assert config.controls == ControlConfig()
 
 
 def test_load_config_rejects_bare_tokenizer(tmp_path: Path) -> None:
@@ -154,3 +155,71 @@ max_output_bytes = 34567
     assert recipe["security"]["maxFileBytes"] == 12345
     assert recipe["security"]["maxResponseBytes"] == 23456
     assert recipe["semgrep"]["maxOutputBytes"] == 34567
+
+
+def test_controls_config_is_validated_and_frozen_in_recipes(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        """
+selected_model = "local"
+[models.local]
+base_url = "http://127.0.0.1:8000/v1"
+model = "qwen"
+tokenizer = { type = "conservative" }
+
+[controls]
+enabled_profiles = ["web-api", "access-control"]
+disabled_profiles = ["mobile-client"]
+max_controls_per_pack = 8
+max_candidate_proposals_per_pack = 20
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert config.controls.enabled_profiles == ("access-control", "web-api")
+    assert config.controls.disabled_profiles == ("mobile-client",)
+    assert config.public_recipe()["controls"] == {
+        "enabledProfiles": ["access-control", "web-api"],
+        "disabledProfiles": ["mobile-client"],
+        "maxControlsPerPack": 8,
+        "maxCandidateProposalsPerPack": 20,
+    }
+    assert config.executor_capability_recipe()["controls"] == config.public_recipe()[
+        "controls"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    (
+        (
+            'enabled_profiles = ["web-api"]\ndisabled_profiles = ["web-api"]',
+            "both enabled and disabled",
+        ),
+        ('enabled_profiles = ["unknown"]', "unknown profile"),
+        ("max_controls_per_pack = 7", "between 8 and 12"),
+        ("max_candidate_proposals_per_pack = 21", "between 1 and 20"),
+    ),
+)
+def test_controls_config_rejects_invalid_values(
+    tmp_path: Path, body: str, message: str
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f"""
+selected_model = "local"
+[models.local]
+base_url = "http://127.0.0.1:8000/v1"
+model = "qwen"
+tokenizer = {{ type = "conservative" }}
+
+[controls]
+{body}
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match=message):
+        load_config(path)
