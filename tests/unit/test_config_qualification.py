@@ -16,7 +16,6 @@ from code_security.config import (
     load_config,
 )
 from code_security.evaluation.bundles import EvalBundleStore, verify_bundle
-from code_security.evaluation.execution_attestation import initialize_authority
 from code_security.evaluation.protocol import (
     BootstrapResult,
     EvalProfile,
@@ -33,6 +32,7 @@ from code_security.evaluation.qualification_receipt import (
     seal_qualification_receipt,
 )
 from tests.contract.test_eval_manifest_v2 import manifest
+from tests.support.eval_authority import initialize_test_authority
 from tests.support.qualification_suite import build_fake_qualification_suite
 
 TOKENIZER_BYTES = b'{"version":"test-tokenizer-v1"}\n'
@@ -234,7 +234,7 @@ def _write_config(
     )
     if not (inferred_authority / "public.key").exists():
         inferred_authority.parent.mkdir(parents=True, exist_ok=True)
-        initialize_authority(inferred_authority)
+        initialize_test_authority(inferred_authority)
     authority_public = inferred_authority / "public.key"
     authority_digest = hashlib.sha256(authority_public.read_bytes()).hexdigest()
     relative = (
@@ -313,7 +313,7 @@ def test_installation_authority_is_required_and_rotation_invalidates_receipt(
     )
     rotated_dir = tmp_path / "rotated-authority"
     rotated_dir.parent.mkdir(parents=True, exist_ok=True)
-    initialize_authority(rotated_dir)
+    initialize_test_authority(rotated_dir)
     rotated = _write_config(
         tmp_path / "rotated",
         bundle=receipt,

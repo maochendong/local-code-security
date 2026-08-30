@@ -15,6 +15,7 @@ from code_security.evaluation.control_suite import (
 from code_security.evaluation.external_adapter import (
     ExternalAdapterConfig,
     ExternalAdapterProtocolError,
+    ExternalCoreExecutor,
     ExternalExecutionTranscript,
     ExternalJsonAdapter,
     ExternalScannerExecutor,
@@ -30,6 +31,7 @@ from code_security.evaluation.runner import (
     ScannerTask,
     fixture_tree_digest,
 )
+from tests.integration.test_eval_runner_fake import _packet_set
 
 pytestmark = pytest.mark.integration
 
@@ -42,6 +44,7 @@ def _adapter_script(
     stderr_bytes: int = 0,
     sleep_seconds: float = 0,
     spawn_child: bool = False,
+    detached_child_marker: Path | None = None,
 ) -> None:
     path.write_text(
         "\n".join(
@@ -63,6 +66,15 @@ def _adapter_script(
                 (
                     "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])"
                     if spawn_child
+                    else ""
+                ),
+                (
+                    "subprocess.Popen([sys.executable, '-c', "
+                    "\"import time, pathlib; time.sleep(0.4); "
+                    f"pathlib.Path({str(detached_child_marker)!r}).write_text('escaped')\""
+                    "], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+                    "stderr=subprocess.DEVNULL)"
+                    if detached_child_marker is not None
                     else ""
                 ),
                 f"time.sleep({sleep_seconds!r})",
@@ -538,6 +550,22 @@ def test_external_adapter_timeout_kills_descendants_inheriting_pipes(
     assert time.monotonic() - started < 2
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group contract")
+def test_external_adapter_reaps_descendants_after_clean_parent_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = tmp_path / "escaped-child.txt"
+    script = tmp_path / "adapter.py"
+    _adapter_script(script, detached_child_marker=marker)
+    monkeypatch.setenv("EVAL_ALLOWED_MARKER", "visible")
+
+    _invoke(ExternalJsonAdapter(_config(tmp_path, script)))
+    time.sleep(0.7)
+
+    assert not marker.exists()
+
+
 def test_external_adapter_timeout_applies_while_adapter_refuses_to_read_stdin(
     tmp_path: Path,
 ) -> None:
@@ -659,6 +687,50 @@ def test_external_adapter_generates_fresh_unlinkable_task_id_for_every_invocatio
         assert set(task_id) <= set("0123456789abcdef")
         assert all(task_id not in digest and digest not in task_id for digest in stable_digests)
     assert len(first.response_digest) == 64
+
+
+def test_capability_executor_replaces_every_stable_identity_with_fresh_host_bindings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EVAL_ALLOWED_MARKER", "visible")
+    capture = tmp_path / "request.json"
+    script = tmp_path / "adapter.py"
+    _adapter_script(script, capture_path=capture)
+    packet = _packet_set().packets[0]
+    executor = ExternalCoreExecutor(
+        ExternalJsonAdapter(_config(tmp_path, script)),
+        _scanner_spec(),
+    )
+    stable_values = {
+        packet.packet_id,
+        packet.digest,
+        packet.fixture_id,
+        packet.fixture_digest,
+        packet.cluster_id,
+        packet.payload["evidenceAnchor"]["sha256"],
+    }
+
+    executor.execute(packet, trial=EvalTrialSpec("trial-1", 101))
+    first = json.loads(capture.read_text(encoding="utf-8"))
+    executor.execute(packet, trial=EvalTrialSpec("trial-1", 101))
+    second = json.loads(capture.read_text(encoding="utf-8"))
+
+    first_packet = first["task"]["packet"]
+    second_packet = second["task"]["packet"]
+    assert set(first_packet["payload"]["evidenceAnchor"]) == {
+        "anchorId",
+        "byteLength",
+        "byteOffset",
+    }
+    assert first_packet["payload"]["evidenceAnchor"]["anchorId"] != second_packet[
+        "payload"
+    ]["evidenceAnchor"]["anchorId"]
+    assert first["taskId"] != second["taskId"]
+    assert "taskPackets" not in first["run"]["protocolInputs"]
+    assert "controlSuite" not in first["run"]["protocolInputs"]
+    serialized = json.dumps(first, sort_keys=True)
+    assert {value for value in stable_values if value in serialized} == set()
 
 
 def test_scanner_executor_finalizes_digest_only_strict_transcript(

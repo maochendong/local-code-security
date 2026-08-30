@@ -1,24 +1,42 @@
 from __future__ import annotations
 
+import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from code_security.contracts.canonical import canonical_bytes
 from code_security.evaluation.bundle_attestation import (
     BundleAttestationError,
+    ExecutionPurpose,
+    attest_execution_bundle,
     attest_reference_approval,
     attest_run_material,
     verify_execution_attestation,
 )
-from code_security.evaluation.bundles import EvalBundleStore, verify_bundle
+from code_security.evaluation.bundles import (
+    EvalBundleStore,
+    VerifiedEvalBundle,
+    verify_bundle,
+)
 from code_security.evaluation.execution_attestation import (
-    initialize_authority,
-    load_private_authority,
+    PrivateExecutionAuthority,
     load_trusted_authority,
 )
 from code_security.evaluation.runner import EvalRunMaterial
+from code_security.evaluation.runner_identity import (
+    RunnerIdentity,
+    SandboxProof,
+    VerifiedRunnerApproval,
+    approve_runner,
+)
 from tests.contract.test_eval_manifest_v2 import manifest
+from tests.support.eval_authority import (
+    initialize_test_authority,
+    load_test_private_authority,
+)
 
 
 def _material() -> EvalRunMaterial:
@@ -64,23 +82,120 @@ def _transcript() -> dict[str, object]:
 
 
 def _authorities(tmp_path: Path):
-    paths = initialize_authority(tmp_path / "authority")
+    paths = initialize_test_authority(tmp_path / "authority")
     return (
-        load_private_authority(paths.private_key),
+        load_test_private_authority(paths.private_key),
         load_trusted_authority(paths.public_key, paths.public_key_digest),
     )
+
+
+def _diagnostic(
+    tmp_path: Path,
+    material: EvalRunMaterial,
+    authority: PrivateExecutionAuthority,
+) -> tuple[VerifiedEvalBundle, VerifiedRunnerApproval, dict[str, object]]:
+    identity = RunnerIdentity(
+        executable_sha256="1" * 64,
+        executable_size=1,
+        command_digest="2" * 64,
+        adapter_tree_digest="3" * 64,
+        adapter_config_digest="4" * 64,
+        dependency_roots=(),
+        model_profile_digest=hashlib.sha256(
+            canonical_bytes(material.manifest["modelProfile"])
+        ).hexdigest(),
+        execution_profile_digest=hashlib.sha256(
+            canonical_bytes(
+                {
+                    key: material.manifest[key]
+                    for key in (
+                        "bundleKind",
+                        "track",
+                        "mode",
+                        "phase",
+                        "backend",
+                        "budgetTier",
+                        "decoding",
+                        "budgets",
+                        "runtime",
+                    )
+                }
+            )
+        ).hexdigest(),
+        environment_names=(),
+        sandbox_proof=SandboxProof(
+            "macos-seatbelt", "b" * 64, "c" * 64, True
+        ),
+        digest="0" * 64,
+    )
+    identity = replace(
+        identity,
+        digest=hashlib.sha256(canonical_bytes(identity.to_mapping())).hexdigest(),
+    )
+    signed_approval = approve_runner(identity, authority)
+    approval = VerifiedRunnerApproval(
+        signed_approval.approval_id,
+        signed_approval.approval_digest,
+        signed_approval.identity_digest,
+        authority.public_key_digest,
+    )
+    documents = dict(material.documents)
+    documents["execution-transcript.json"] = _transcript()
+    documents["execution-boundary.json"] = {
+        "schemaVersion": "external-execution-boundary-v1",
+        "authorizing": True,
+        "sandboxBackend": "macos-seatbelt",
+        "sandboxProfileDigest": "b" * 64,
+        "sandboxProbeVersionDigest": "c" * 64,
+        "sandboxProofDigest": "d" * 64,
+        "runnerApprovalId": approval.approval_id,
+        "runnerApprovalDigest": approval.approval_digest,
+        "runnerIdentityDigest": approval.identity_digest,
+        "authorityDigest": authority.public_key_digest,
+        "processIsolation": "posix-process-group-v1",
+    }
+    sealed = EvalBundleStore(tmp_path).seal(material.manifest, documents)
+    return verify_bundle(sealed.path), approval, signed_approval.to_mapping()
+
+
+def _attest(
+    tmp_path: Path,
+    material: EvalRunMaterial,
+    private: PrivateExecutionAuthority,
+    *,
+    purpose: ExecutionPurpose = "candidate_execution",
+) -> EvalRunMaterial:
+    source, approval, approval_document = _diagnostic(
+        tmp_path / "diagnostic",
+        material,
+        private,
+    )
+    return attest_execution_bundle(
+        source,
+        private,
+        approval,
+        approval_document,
+        purpose=purpose,
+    )
+
+
+def test_legacy_in_process_signing_is_forbidden(tmp_path: Path) -> None:
+    private, _trusted = _authorities(tmp_path)
+
+    with pytest.raises(BundleAttestationError, match="in-process"):
+        attest_run_material(
+            _material(),
+            _transcript(),
+            private,
+            purpose="candidate_execution",
+        )
 
 
 def test_attested_material_binds_manifest_documents_and_transcript(
     tmp_path: Path,
 ) -> None:
     private, trusted = _authorities(tmp_path)
-    material = attest_run_material(
-        _material(),
-        _transcript(),
-        private,
-        purpose="candidate_execution",
-    )
+    material = _attest(tmp_path, _material(), private)
     sealed = EvalBundleStore(tmp_path / "bundles").seal(material.manifest, material.documents)
 
     verified = verify_execution_attestation(
@@ -101,12 +216,7 @@ def test_attested_material_binds_manifest_documents_and_transcript(
 
 def test_verifier_rejects_content_resealed_with_copied_signature(tmp_path: Path) -> None:
     private, trusted = _authorities(tmp_path)
-    material = attest_run_material(
-        _material(),
-        _transcript(),
-        private,
-        purpose="candidate_execution",
-    )
+    material = _attest(tmp_path, _material(), private)
     documents = material.documents
     documents["run-results.json"] = {
         "schemaVersion": "eval-run-results-v1",
@@ -124,14 +234,9 @@ def test_verifier_rejects_content_resealed_with_copied_signature(tmp_path: Path)
 
 def test_verifier_rejects_wrong_purpose_and_wrong_authority(tmp_path: Path) -> None:
     private, trusted = _authorities(tmp_path)
-    material = attest_run_material(
-        _material(),
-        _transcript(),
-        private,
-        purpose="candidate_execution",
-    )
+    material = _attest(tmp_path, _material(), private)
     sealed = EvalBundleStore(tmp_path / "bundles").seal(material.manifest, material.documents)
-    other_paths = initialize_authority(tmp_path / "other")
+    other_paths = initialize_test_authority(tmp_path / "other")
     other = load_trusted_authority(other_paths.public_key, other_paths.public_key_digest)
 
     with pytest.raises(BundleAttestationError, match="purpose"):
@@ -167,9 +272,9 @@ def test_reference_approval_requires_a_fresh_approval_attestation(
         "maxBaselineAgeDays": 30,
     }
     source_material = EvalRunMaterial.build(source_manifest, source_material.documents)
-    executed = attest_run_material(
+    executed = _attest(
+        tmp_path,
         source_material,
-        _transcript(),
         private,
         purpose="reference_execution",
     )

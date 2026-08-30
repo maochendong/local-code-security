@@ -18,7 +18,6 @@ from code_security.evaluation.bundles import (
     verify_bundle,
 )
 from code_security.evaluation.execution_attestation import (
-    initialize_authority,
     load_trusted_authority,
 )
 from code_security.evaluation.protocol import (
@@ -40,6 +39,7 @@ from code_security.evaluation.qualification_receipt import (
     verify_qualification_receipt,
 )
 from tests.contract.test_eval_manifest_v2 import manifest
+from tests.support.eval_authority import initialize_test_authority
 from tests.support.qualification_suite import build_fake_qualification_suite
 
 pytestmark = pytest.mark.integration
@@ -305,7 +305,31 @@ def test_complete_aggregate_receipt_is_the_only_model_authorization(
     )
     assert len(verified.capability_cells) == 24
     assert len(verified.evidence_bundle_ids) == 49
+    assert len(verified.runner_approvals) == 49
+    assert {
+        row["bundleId"] for row in verified.runner_approvals
+    } == set(verified.evidence_bundle_ids)
     assert len(verified.matrix_digest) == 64
+
+    sealed_receipt = verify_bundle(receipt.path)
+    forged_document = deepcopy(
+        sealed_receipt.documents["aggregate-qualification.json"]
+    )
+    forged_document["runnerApprovals"][0]["runnerApprovalId"] = "0" * 64
+    forged_manifest = {
+        key: value
+        for key, value in sealed_receipt.manifest.items()
+        if key not in {"bundleId", "artifacts"}
+    }
+    forged = EvalBundleStore(tmp_path / "forged-qualification").seal(
+        forged_manifest,
+        {"aggregate-qualification.json": forged_document},
+    )
+    with pytest.raises(QualificationReceiptError, match="reverified evidence"):
+        verify_aggregate_qualification_receipt(
+            forged.path,
+            trusted_authority=suite.trusted_authority,
+        )
 
 
 def test_perfect_fake_matrix_cannot_choose_its_own_authority_or_survive_rotation(
@@ -327,7 +351,7 @@ def test_perfect_fake_matrix_cannot_choose_its_own_authority_or_survive_rotation
         control_provenance="conformance",
     )
 
-    installation = initialize_authority(tmp_path / "installation-authority")
+    installation = initialize_test_authority(tmp_path / "installation-authority")
     rotated = load_trusted_authority(installation.public_key, installation.public_key_digest)
 
     with pytest.raises(QualificationReceiptError, match=r"authority|signature"):

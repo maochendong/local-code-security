@@ -19,11 +19,18 @@ from .external_adapter import (
     ExternalExecutionTranscript,
 )
 from .runner import EvalRunMaterial
+from .runner_identity import (
+    RunnerIdentityError,
+    VerifiedRunnerApproval,
+    verify_embedded_runner_approval,
+)
 
 RUNNER_ATTESTATION_VERSION: Final = "code-security-eval-runner/v1"
 EXECUTION_ATTESTATION_DOCUMENT: Final = "execution-attestation.json"
 EXECUTION_TRANSCRIPT_DOCUMENT: Final = "execution-transcript.json"
+EXECUTION_BOUNDARY_DOCUMENT: Final = "execution-boundary.json"
 APPROVAL_ATTESTATION_DOCUMENT: Final = "approval-attestation.json"
+RUNNER_APPROVAL_DOCUMENT: Final = "runner-approval.json"
 
 ExecutionPurpose = Literal["candidate_execution", "reference_execution"]
 AttestationPurpose = Literal["candidate_execution", "reference_execution", "reference_approval"]
@@ -39,6 +46,9 @@ class VerifiedExecutionAttestation:
     authority_digest: str
     runner_version: str
     transcript_records: int
+    runner_approval_id: str
+    runner_approval_digest: str
+    runner_identity_digest: str
 
 
 def attest_run_material(
@@ -48,21 +58,67 @@ def attest_run_material(
     *,
     purpose: ExecutionPurpose,
 ) -> EvalRunMaterial:
-    """Bind one external execution transcript to all immutable run material."""
+    """Reject the legacy in-process signing path.
+
+    Execution must first be sealed as a diagnostic bundle, with the adapter fully
+    reaped, and only then passed to :func:`attest_execution_bundle`.
+    """
+
+    del material, transcript, authority, purpose
+    raise BundleAttestationError(
+        "in-process execution signing is forbidden; attest a sealed diagnostic bundle"
+    )
+
+
+def attest_execution_bundle(
+    source: VerifiedEvalBundle,
+    authority: PrivateExecutionAuthority,
+    runner_approval: VerifiedRunnerApproval,
+    runner_approval_document: Mapping[str, Any],
+    *,
+    purpose: ExecutionPurpose,
+) -> EvalRunMaterial:
+    """Sign a sealed diagnostic execution after its runner has fully exited."""
 
     if purpose not in {"candidate_execution", "reference_execution"}:
         raise BundleAttestationError("execution attestation purpose is invalid")
-    manifest = material.manifest
-    documents = material.documents
-    if EXECUTION_ATTESTATION_DOCUMENT in documents or EXECUTION_TRANSCRIPT_DOCUMENT in documents:
-        raise BundleAttestationError("run material already contains execution evidence")
-    normalized_transcript = _transcript(transcript).to_mapping()
-    documents[EXECUTION_TRANSCRIPT_DOCUMENT] = normalized_transcript
+    expected_kind = "candidate" if purpose == "candidate_execution" else "reference"
+    if source.manifest.get("bundleKind") != expected_kind:
+        raise BundleAttestationError("execution purpose does not match diagnostic bundle kind")
+    if EXECUTION_ATTESTATION_DOCUMENT in source.documents:
+        raise BundleAttestationError("diagnostic execution is already attested")
+    if runner_approval.authority_digest != authority.public_key_digest:
+        raise BundleAttestationError("runner approval authority does not match signer")
+    manifest = {
+        key: value for key, value in source.manifest.items() if key not in {"bundleId", "artifacts"}
+    }
+    documents = dict(source.documents)
+    if RUNNER_APPROVAL_DOCUMENT in documents:
+        raise BundleAttestationError("diagnostic execution already contains runner approval")
+    try:
+        embedded = verify_embedded_runner_approval(
+            runner_approval_document,
+            authority.trusted_authority(),
+        )
+    except RunnerIdentityError as exc:
+        raise BundleAttestationError(f"runner approval evidence is invalid: {exc}") from exc
+    if embedded != runner_approval:
+        raise BundleAttestationError("runner approval evidence does not match recomputed runner")
+    documents[RUNNER_APPROVAL_DOCUMENT] = dict(runner_approval_document)
+    transcript = documents.get(EXECUTION_TRANSCRIPT_DOCUMENT)
+    if not isinstance(transcript, Mapping) or not _transcript(transcript).records:
+        raise BundleAttestationError("diagnostic execution transcript is missing or empty")
+    _execution_boundary(
+        documents,
+        authority.public_key_digest,
+        runner_approval=runner_approval,
+    )
     unsigned = _execution_statement(
         manifest,
         documents,
         authority.public_key_digest,
         purpose=purpose,
+        diagnostic_source_bundle_id=source.bundle_id,
     )
     try:
         documents[EXECUTION_ATTESTATION_DOCUMENT] = authority.sign_statement(unsigned)
@@ -135,6 +191,7 @@ def verify_execution_attestation(
     if not transcript.records:
         raise BundleAttestationError("execution transcript must contain records")
     _validate_control_transcript(bundle, transcript)
+    approval = _verified_embedded_runner_approval(bundle.documents, authority, bundle.manifest)
     try:
         verified = authority.verify_statement(cast(Mapping[str, Any], raw_statement))
     except ExecutionAttestationError as exc:
@@ -154,16 +211,31 @@ def verify_execution_attestation(
         documents,
         authority.public_key_digest,
         purpose=expected_purpose,
+        diagnostic_source_bundle_id=_diagnostic_bundle_id(manifest, documents),
     )
     if not _canonical_equal(verified, expected):
         raise BundleAttestationError(
             "execution attestation content binding does not match the sealed bundle"
         )
+    boundary = _execution_boundary(documents, authority.public_key_digest)
+    if any(
+        not hmac.compare_digest(actual, expected)
+        for actual, expected in (
+            (approval.approval_id, cast(str, boundary["runnerApprovalId"])),
+            (approval.approval_digest, cast(str, boundary["runnerApprovalDigest"])),
+            (approval.identity_digest, cast(str, boundary["runnerIdentityDigest"])),
+        )
+    ):
+        raise BundleAttestationError("embedded runner approval does not match boundary")
+    _require_runner_identity_matches_bundle(bundle.documents, boundary)
     return VerifiedExecutionAttestation(
         purpose=expected_purpose,
         authority_digest=authority.public_key_digest,
         runner_version=RUNNER_ATTESTATION_VERSION,
         transcript_records=len(transcript.records),
+        runner_approval_id=cast(str, boundary["runnerApprovalId"]),
+        runner_approval_digest=cast(str, boundary["runnerApprovalDigest"]),
+        runner_identity_digest=cast(str, boundary["runnerIdentityDigest"]),
     )
 
 
@@ -206,6 +278,14 @@ def _verify_reference_approval(
         },
         authority.public_key_digest,
         purpose="reference_execution",
+        diagnostic_source_bundle_id=_diagnostic_bundle_id(
+            manifest,
+            {
+                path: value
+                for path, value in source_documents.items()
+                if path != EXECUTION_ATTESTATION_DOCUMENT
+            },
+        ),
     )
     if not _canonical_equal(verified_source, expected_source):
         raise BundleAttestationError("reference source execution content binding does not match")
@@ -242,11 +322,30 @@ def _verify_reference_approval(
         cast(Mapping[str, Any], bundle.documents[EXECUTION_TRANSCRIPT_DOCUMENT])
     )
     _validate_control_transcript(bundle, transcript)
+    approval = _verified_embedded_runner_approval(
+        source_documents,
+        authority,
+        bundle.manifest,
+    )
+    boundary = _execution_boundary(source_documents, authority.public_key_digest)
+    if any(
+        not hmac.compare_digest(actual, expected)
+        for actual, expected in (
+            (approval.approval_id, cast(str, boundary["runnerApprovalId"])),
+            (approval.approval_digest, cast(str, boundary["runnerApprovalDigest"])),
+            (approval.identity_digest, cast(str, boundary["runnerIdentityDigest"])),
+        )
+    ):
+        raise BundleAttestationError("embedded runner approval does not match boundary")
+    _require_runner_identity_matches_bundle(source_documents, boundary)
     return VerifiedExecutionAttestation(
         purpose="reference_approval",
         authority_digest=authority.public_key_digest,
         runner_version=RUNNER_ATTESTATION_VERSION,
         transcript_records=len(transcript.records),
+        runner_approval_id=cast(str, boundary["runnerApprovalId"]),
+        runner_approval_digest=cast(str, boundary["runnerApprovalDigest"]),
+        runner_identity_digest=cast(str, boundary["runnerIdentityDigest"]),
     )
 
 
@@ -257,6 +356,7 @@ def _execution_statement(
     *,
     purpose: AttestationPurpose,
     source_bundle_id: str | None = None,
+    diagnostic_source_bundle_id: str | None = None,
 ) -> dict[str, object]:
     _require_manifest_identity(manifest)
     if purpose != "reference_approval" and EXECUTION_ATTESTATION_DOCUMENT in documents:
@@ -269,6 +369,7 @@ def _execution_statement(
     document_rows = _document_rows(documents)
     manifest_digest = _sha256(manifest, "evaluation manifest")
     transcript_digest = _sha256(transcript, "execution transcript")
+    boundary = _execution_boundary(documents, authority_digest)
     protocol_inputs = manifest.get("protocolInputs")
     assert isinstance(protocol_inputs, Mapping)
     control_suite = _optional_digest(protocol_inputs.get("controlSuite"), "control suite digest")
@@ -286,12 +387,17 @@ def _execution_statement(
         "manifestDigest": manifest_digest,
         "coveredDocuments": document_rows,
         "transcriptDigest": transcript_digest,
+        "executionBoundaryDigest": _sha256(boundary, "execution boundary"),
+        "runnerApprovalId": boundary["runnerApprovalId"],
+        "runnerApprovalDigest": boundary["runnerApprovalDigest"],
+        "runnerIdentityDigest": boundary["runnerIdentityDigest"],
         "modelProfileDigest": _sha256(manifest["modelProfile"], "evaluation model profile"),
         "benchmarkProtocolId": _text(manifest.get("benchmarkProtocolId"), "benchmark protocol ID"),
         "controlSuiteDigest": control_suite,
         "taskPacketSetDigest": task_packets,
         "trialIdentitiesDigest": _sha256(manifest["trials"], "evaluation trial identities"),
         "sourceBundleId": source_bundle_id,
+        "diagnosticSourceBundleId": diagnostic_source_bundle_id,
         "sourceExecutionAttestationDigest": (
             None
             if source_bundle_id is None
@@ -301,6 +407,119 @@ def _execution_statement(
             )
         ),
     }
+
+
+def _execution_boundary(
+    documents: Mapping[str, object],
+    authority_digest: str,
+    *,
+    runner_approval: VerifiedRunnerApproval | None = None,
+) -> Mapping[str, Any]:
+    raw = documents.get(EXECUTION_BOUNDARY_DOCUMENT)
+    if not isinstance(raw, Mapping):
+        raise BundleAttestationError("authorizing execution boundary is missing")
+    expected_keys = {
+        "schemaVersion",
+        "authorizing",
+        "sandboxBackend",
+        "sandboxProfileDigest",
+        "sandboxProbeVersionDigest",
+        "sandboxProofDigest",
+        "runnerApprovalId",
+        "runnerApprovalDigest",
+        "runnerIdentityDigest",
+        "authorityDigest",
+        "processIsolation",
+    }
+    if set(raw) != expected_keys or raw.get("schemaVersion") != "external-execution-boundary-v1":
+        raise BundleAttestationError("authorizing execution boundary is malformed")
+    if raw.get("authorizing") is not True:
+        raise BundleAttestationError("diagnostic execution boundary cannot authorize")
+    if raw.get("sandboxBackend") not in {"macos-seatbelt", "linux-bwrap"}:
+        raise BundleAttestationError("execution sandbox backend is not authorizing")
+    if raw.get("processIsolation") != "posix-process-group-v1":
+        raise BundleAttestationError("execution process isolation is not authorizing")
+    for key in (
+        "sandboxProfileDigest",
+        "sandboxProbeVersionDigest",
+        "sandboxProofDigest",
+        "runnerApprovalId",
+        "runnerApprovalDigest",
+        "runnerIdentityDigest",
+        "authorityDigest",
+    ):
+        _digest(raw.get(key), f"execution boundary {key}")
+    if not hmac.compare_digest(cast(str, raw["authorityDigest"]), authority_digest):
+        raise BundleAttestationError("execution boundary authority does not match")
+    if runner_approval is not None and any(
+        not hmac.compare_digest(cast(str, raw[key]), expected)
+        for key, expected in (
+            ("runnerApprovalId", runner_approval.approval_id),
+            ("runnerApprovalDigest", runner_approval.approval_digest),
+            ("runnerIdentityDigest", runner_approval.identity_digest),
+        )
+    ):
+        raise BundleAttestationError("execution boundary runner approval does not match")
+    return cast(Mapping[str, Any], raw)
+
+
+def _verified_embedded_runner_approval(
+    documents: Mapping[str, object],
+    authority: TrustedExecutionAuthority,
+    manifest: Mapping[str, Any],
+) -> VerifiedRunnerApproval:
+    raw = documents.get(RUNNER_APPROVAL_DOCUMENT)
+    if not isinstance(raw, Mapping):
+        raise BundleAttestationError("embedded runner approval is missing")
+    try:
+        verified = verify_embedded_runner_approval(cast(Mapping[str, Any], raw), authority)
+    except RunnerIdentityError as exc:
+        raise BundleAttestationError(f"embedded runner approval is invalid: {exc}") from exc
+    statement = raw.get("statement")
+    assert isinstance(statement, Mapping)
+    identity = statement.get("identity")
+    assert isinstance(identity, Mapping)
+    expected_execution_profile = {
+        "bundleKind": manifest.get("bundleKind"),
+        "track": manifest.get("track"),
+        "mode": manifest.get("mode"),
+        "phase": manifest.get("phase"),
+        "backend": manifest.get("backend"),
+        "budgetTier": manifest.get("budgetTier"),
+        "decoding": manifest.get("decoding"),
+        "budgets": manifest.get("budgets"),
+        "runtime": manifest.get("runtime"),
+    }
+    if (
+        identity.get("modelProfileDigest")
+        != _sha256(manifest.get("modelProfile"), "evaluation model profile")
+        or identity.get("executionProfileDigest")
+        != _sha256(expected_execution_profile, "evaluation execution profile")
+    ):
+        raise BundleAttestationError("runner approval identity does not match evaluation profile")
+    return verified
+
+
+def _require_runner_identity_matches_bundle(
+    documents: Mapping[str, object],
+    boundary: Mapping[str, Any],
+) -> None:
+    raw = documents.get(RUNNER_APPROVAL_DOCUMENT)
+    assert isinstance(raw, Mapping)
+    statement = raw.get("statement")
+    assert isinstance(statement, Mapping)
+    identity = statement.get("identity")
+    assert isinstance(identity, Mapping)
+    sandbox = identity.get("sandbox")
+    if not isinstance(sandbox, Mapping) or any(
+        sandbox.get(identity_key) != boundary.get(boundary_key)
+        for identity_key, boundary_key in (
+            ("backend", "sandboxBackend"),
+            ("profileDigest", "sandboxProfileDigest"),
+            ("probeVersionDigest", "sandboxProbeVersionDigest"),
+        )
+    ):
+        raise BundleAttestationError("runner approval sandbox does not match execution boundary")
 
 
 def _bundle_id(manifest: Mapping[str, Any], documents: Mapping[str, object]) -> str:
@@ -316,6 +535,20 @@ def _bundle_id(manifest: Mapping[str, Any], documents: Mapping[str, object]) -> 
     return hashlib.sha256(
         _canonical({**dict(manifest), "artifacts": artifacts}, "source bundle manifest")
     ).hexdigest()
+
+
+def _diagnostic_bundle_id(
+    manifest: Mapping[str, Any],
+    documents: Mapping[str, object],
+) -> str:
+    return _bundle_id(
+        manifest,
+        {
+            path: value
+            for path, value in documents.items()
+            if path != RUNNER_APPROVAL_DOCUMENT
+        },
+    )
 
 
 def _validate_control_transcript(

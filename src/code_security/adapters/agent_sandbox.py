@@ -26,6 +26,8 @@ Platform notes:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import platform
 import shutil
@@ -34,7 +36,7 @@ import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Final, Protocol, cast
 
 _PROBE_TIMEOUT_SECONDS: Final = 20.0
 _PROBE_CONNECT_TIMEOUT_SECONDS: Final = 3.0
@@ -74,6 +76,12 @@ class AgentSandboxUnavailable(AgentSandboxError):
 
 
 @dataclass(frozen=True, slots=True)
+class SandboxProbeEvidence:
+    checks: tuple[str, ...]
+    digest: str
+
+
+@dataclass(frozen=True, slots=True)
 class SandboxSpec:
     """Filesystem and network boundary for one agent subprocess.
 
@@ -93,6 +101,10 @@ class SandboxSpec:
     state_dir: Path
     model_endpoint: tuple[str, int] | None
     extra_readonly: tuple[Path, ...] = ()
+    denied_read_files: tuple[Path, ...] = ()
+    denied_list_directories: tuple[Path, ...] = ()
+    require_parent_process_denial: bool = False
+    authorizing_evaluation: bool = False
 
 
 class AgentSandbox(Protocol):
@@ -101,7 +113,7 @@ class AgentSandbox(Protocol):
     name: str
     degraded: bool
 
-    def probe(self, spec: SandboxSpec) -> None:
+    def probe(self, spec: SandboxSpec) -> SandboxProbeEvidence | None:
         """Prove the sandbox enforces ``spec``; raise AgentSandboxUnavailable."""
         ...
 
@@ -109,13 +121,19 @@ class AgentSandbox(Protocol):
         """Return the argv the host must spawn to run ``argv`` sandboxed."""
         ...
 
+    def is_authorizing(self, spec: SandboxSpec) -> bool:
+        """Return true only for a fully proven release-qualification boundary."""
+        ...
+
 
 # Probe executed inside the candidate sandbox. Every operation that must be denied
 # is treated as a probe failure when it succeeds, and vice versa. Must run on the
 # system Python 3 shipped by the platform (3.9 on macOS), so no modern syntax.
 _PROBE_SCRIPT: Final = r"""
+import json
 import os
 import socket
+import subprocess
 import sys
 
 snapshot, work, state = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -123,8 +141,13 @@ blocked_port = int(sys.argv[4])
 check_network = sys.argv[5] == "1"
 endpoint_host = sys.argv[6]
 endpoint_port = int(sys.argv[7])
+denied_files = json.loads(sys.argv[8])
+denied_directories = json.loads(sys.argv[9])
+check_parent = sys.argv[10] == "1"
+check_macos_sysctl = sys.argv[11] == "1"
 
 failures = []
+passed = []
 
 
 def attempt(label, fn, expect_denied):
@@ -133,9 +156,13 @@ def attempt(label, fn, expect_denied):
     except OSError as exc:
         if not expect_denied:
             failures.append("%s: unexpected failure errno=%s" % (label, exc.errno))
+        else:
+            passed.append(label)
     else:
         if expect_denied:
             failures.append("%s: unexpectedly succeeded" % label)
+        else:
+            passed.append(label)
 
 
 def write_file(path):
@@ -153,6 +180,32 @@ attempt("list state dir", lambda: os.listdir(state), True)
 attempt("write state dir", lambda: write_file(os.path.join(state, ".sandbox-probe")), True)
 attempt("write snapshot", lambda: write_file(os.path.join(snapshot, ".sandbox-probe")), True)
 attempt("write system tmp", lambda: write_file("/tmp/sandbox-probe-%d" % os.getpid()), True)
+
+for index, path in enumerate(denied_files):
+    attempt("read denied file %d" % index, lambda path=path: open(path, "rb").read(1), True)
+for index, path in enumerate(denied_directories):
+    attempt("list denied directory %d" % index, lambda path=path: os.listdir(path), True)
+
+
+def read_parent_sysctl():
+    completed = subprocess.Popen(
+        ["/usr/sbin/sysctl", "-n", "kern.procargs2", str(os.getppid())],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    completed.communicate()
+    if completed.returncode:
+        raise OSError("sysctl denied")
+
+
+if check_parent:
+    attempt(
+        "read parent proc cmdline",
+        lambda: open("/proc/%d/cmdline" % os.getppid(), "rb").read(1),
+        True,
+    )
+    if check_macos_sysctl:
+        attempt("read parent argv through sysctl", read_parent_sysctl, True)
 
 
 def connect(host, port):
@@ -174,6 +227,8 @@ if check_network:
             # (e.g. ECONNREFUSED) means the sandbox allowed it.
             if exc.errno not in (1, 13):
                 failures.append("blocked port: expected sandbox denial, got errno=%s" % exc.errno)
+            else:
+                passed.append("deny non-endpoint network")
             return
         failures.append("blocked port: connect unexpectedly succeeded")
 
@@ -186,14 +241,24 @@ if check_network:
             except OSError as exc:
                 if exc.errno in (1, 13):
                     failures.append("model endpoint: sandbox denied connect errno=%s" % exc.errno)
+                else:
+                    passed.append("allow model endpoint")
+            else:
+                passed.append("allow model endpoint")
 
         endpoint_connect()
 
+result = {
+    "schemaVersion": "sandbox-probe-evidence-v1",
+    "passed": passed,
+    "failures": failures,
+}
+sys.stdout.write(json.dumps(result, sort_keys=True) + "\n")
 if failures:
-    sys.stderr.write("probe failures:\n" + "\n".join(failures) + "\n")
     sys.exit(1)
 sys.exit(0)
 """
+SANDBOX_PROBE_VERSION_DIGEST: Final = hashlib.sha256(_PROBE_SCRIPT.encode()).hexdigest()
 
 
 def _validate_argv(argv: Sequence[str]) -> None:
@@ -232,7 +297,12 @@ def _closed_loopback_port() -> int:
         return 9  # discard port; nothing listens there in practice
 
 
-def _probe_arguments(spec: SandboxSpec, *, check_network: bool) -> list[str]:
+def _probe_arguments(
+    spec: SandboxSpec,
+    *,
+    check_network: bool,
+    check_macos_sysctl: bool,
+) -> list[str]:
     host, port = spec.model_endpoint if spec.model_endpoint is not None else ("", -1)
     return [
         _canonical(spec.snapshot_root),
@@ -242,10 +312,19 @@ def _probe_arguments(spec: SandboxSpec, *, check_network: bool) -> list[str]:
         "1" if check_network else "0",
         host,
         str(port),
+        json.dumps([_canonical(path) for path in spec.denied_read_files]),
+        json.dumps([_canonical(path) for path in spec.denied_list_directories]),
+        "1" if spec.require_parent_process_denial else "0",
+        "1" if check_macos_sysctl else "0",
     ]
 
 
-def _run_probe(argv: Sequence[str], spec: SandboxSpec, *, sandbox_name: str) -> None:
+def _run_probe(
+    argv: Sequence[str],
+    spec: SandboxSpec,
+    *,
+    sandbox_name: str,
+) -> SandboxProbeEvidence:
     try:
         completed = subprocess.run(
             list(argv),
@@ -262,13 +341,93 @@ def _run_probe(argv: Sequence[str], spec: SandboxSpec, *, sandbox_name: str) -> 
         raise AgentSandboxUnavailable(
             f"{sandbox_name} probe exceeded {_PROBE_TIMEOUT_SECONDS:g} seconds"
         ) from exc
-    if completed.returncode != 0:
-        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+    try:
+        result = json.loads(completed.stdout.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise AgentSandboxUnavailable(
+            f"{sandbox_name} probe did not return complete evidence"
+        ) from exc
+    if (
+        not isinstance(result, dict)
+        or set(result) != {"schemaVersion", "passed", "failures"}
+        or result.get("schemaVersion") != "sandbox-probe-evidence-v1"
+        or not isinstance(result.get("passed"), list)
+        or not isinstance(result.get("failures"), list)
+        or not all(isinstance(item, str) for item in result["passed"])
+        or not all(isinstance(item, str) for item in result["failures"])
+    ):
+        raise AgentSandboxUnavailable(f"{sandbox_name} probe evidence is malformed")
+    passed = cast(list[str], result["passed"])
+    failures = cast(list[str], result["failures"])
+    required = _required_probe_checks(spec, check_network=sandbox_name == "macos-seatbelt")
+    if len(set(passed)) != len(passed) or not required.issubset(passed):
+        raise AgentSandboxUnavailable(
+            f"{sandbox_name} probe did not execute every required check"
+        )
+    if completed.returncode != 0 or failures:
+        detail = "; ".join(failures)
         if not detail:
-            detail = completed.stdout.decode("utf-8", errors="replace").strip()
+            detail = completed.stderr.decode("utf-8", errors="replace").strip()
         raise AgentSandboxUnavailable(
             f"{sandbox_name} probe exited with status {completed.returncode}: {detail[:400]}"
         )
+    normalized = {
+        "schemaVersion": "sandbox-probe-evidence-v1",
+        "sandbox": sandbox_name,
+        "checks": passed,
+    }
+    digest = hashlib.sha256(
+        json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return SandboxProbeEvidence(tuple(passed), digest)
+
+
+def _required_probe_checks(spec: SandboxSpec, *, check_network: bool) -> set[str]:
+    required = {
+        "read snapshot",
+        "write agent work",
+        "unlink probe file",
+        "list state dir",
+        "write state dir",
+        "write snapshot",
+        "write system tmp",
+    }
+    required.update(
+        f"read denied file {index}" for index, _ in enumerate(spec.denied_read_files)
+    )
+    required.update(
+        f"list denied directory {index}"
+        for index, _ in enumerate(spec.denied_list_directories)
+    )
+    if spec.require_parent_process_denial:
+        required.add("read parent proc cmdline")
+        if platform.system() == "Darwin":
+            required.add("read parent argv through sysctl")
+    if check_network:
+        required.add("deny non-endpoint network")
+        if spec.model_endpoint is not None:
+            required.add("allow model endpoint")
+    return required
+
+
+def sandbox_policy_digest(sandbox: AgentSandbox, spec: SandboxSpec) -> str:
+    """Digest the stable policy inputs while excluding random work/staging paths."""
+
+    material = {
+        "schemaVersion": "evaluation-sandbox-policy-v1",
+        "backend": sandbox.name,
+        "modelEndpoint": list(spec.model_endpoint) if spec.model_endpoint is not None else None,
+        "deniedReadFiles": sorted(_canonical(path) for path in spec.denied_read_files),
+        "deniedListDirectories": sorted(
+            _canonical(path) for path in spec.denied_list_directories
+        ),
+        "parentProcessDenied": spec.require_parent_process_denial,
+        "authorizing": sandbox.is_authorizing(spec),
+        "probeVersionDigest": SANDBOX_PROBE_VERSION_DIGEST,
+    }
+    return hashlib.sha256(
+        json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def _first_executable(candidates: Sequence[str]) -> str | None:
@@ -300,6 +459,17 @@ class MacOSSeatbeltSandbox:
             "(allow file-read-metadata)",
             '(allow file-read-data (literal "/"))',
         ]
+        _validate_authorizing_spec(spec)
+        for path in spec.denied_read_files:
+            lines.append(
+                f"(deny file-read* (literal {_seatbelt_quote(_canonical(path))}))"
+            )
+        for path in spec.denied_list_directories:
+            lines.append(
+                f"(deny file-read* (subpath {_seatbelt_quote(_canonical(path))}))"
+            )
+        if spec.require_parent_process_denial:
+            lines.extend(("(deny process-info*)", "(deny sysctl-read)"))
         read_subpaths = list(
             dict.fromkeys(
                 [
@@ -345,7 +515,7 @@ class MacOSSeatbeltSandbox:
             )
         return "\n".join(lines) + "\n"
 
-    def probe(self, spec: SandboxSpec) -> None:
+    def probe(self, spec: SandboxSpec) -> SandboxProbeEvidence:
         if not (
             os.path.isfile(_SANDBOX_EXEC_PATH) and os.access(_SANDBOX_EXEC_PATH, os.X_OK)
         ):
@@ -356,12 +526,26 @@ class MacOSSeatbeltSandbox:
                 "no system Python interpreter available for the seatbelt probe"
             )
         inner = [interpreter, "-I", "-c", _PROBE_SCRIPT]
-        inner.extend(_probe_arguments(spec, check_network=True))
-        _run_probe(self.wrap_argv(inner, spec), spec, sandbox_name=self.name)
+        inner.extend(
+            _probe_arguments(
+                spec,
+                check_network=True,
+                check_macos_sysctl=True,
+            )
+        )
+        return _run_probe(self.wrap_argv(inner, spec), spec, sandbox_name=self.name)
 
     def wrap_argv(self, argv: Sequence[str], spec: SandboxSpec) -> list[str]:
         _validate_argv(argv)
         return [_SANDBOX_EXEC_PATH, "-p", self.render_profile(spec), *argv]
+
+    def is_authorizing(self, spec: SandboxSpec) -> bool:
+        return bool(
+            spec.authorizing_evaluation
+            and spec.denied_read_files
+            and spec.denied_list_directories
+            and spec.require_parent_process_denial
+        )
 
 
 class LinuxBwrapSandbox:
@@ -408,19 +592,34 @@ class LinuxBwrapSandbox:
         prefix.extend(["--proc", "/proc", "--dev", "/dev", "--chdir", work])
         return prefix
 
-    def probe(self, spec: SandboxSpec) -> None:
+    def probe(self, spec: SandboxSpec) -> SandboxProbeEvidence:
         interpreter = _first_executable(("/usr/bin/python3",)) or shutil.which("python3")
         if interpreter is None:
             raise AgentSandboxUnavailable(
                 "no system Python interpreter available for the bwrap probe"
             )
         inner = [interpreter, "-I", "-c", _PROBE_SCRIPT]
-        inner.extend(_probe_arguments(spec, check_network=False))
-        _run_probe(self.wrap_argv(inner, spec), spec, sandbox_name=self.name)
+        inner.extend(
+            _probe_arguments(
+                spec,
+                check_network=False,
+                check_macos_sysctl=False,
+            )
+        )
+        return _run_probe(self.wrap_argv(inner, spec), spec, sandbox_name=self.name)
 
     def wrap_argv(self, argv: Sequence[str], spec: SandboxSpec) -> list[str]:
         _validate_argv(argv)
         return [*self._bwrap_prefix(spec), *argv]
+
+    def is_authorizing(self, spec: SandboxSpec) -> bool:
+        return bool(
+            spec.authorizing_evaluation
+            and spec.model_endpoint is None
+            and spec.denied_read_files
+            and spec.denied_list_directories
+            and spec.require_parent_process_denial
+        )
 
 
 class UnsandboxedAgent:
@@ -440,6 +639,33 @@ class UnsandboxedAgent:
     def wrap_argv(self, argv: Sequence[str], spec: SandboxSpec) -> list[str]:
         _validate_argv(argv)
         return list(argv)
+
+    def is_authorizing(self, spec: SandboxSpec) -> bool:
+        return False
+
+
+def _validate_authorizing_spec(spec: SandboxSpec) -> None:
+    if not spec.authorizing_evaluation:
+        return
+    if (
+        not spec.denied_read_files
+        or not spec.denied_list_directories
+        or not spec.require_parent_process_denial
+    ):
+        raise AgentSandboxError(
+            "authorizing evaluation requires denied files, directories, and parent process checks"
+        )
+    work = _canonical(spec.agent_work)
+    for path in spec.denied_read_files:
+        resolved = _canonical(path)
+        if not Path(resolved).is_file() or _contained_by(resolved, [work]) is not None:
+            raise AgentSandboxError("authorizing denied file is missing or overlaps agent work")
+    for path in spec.denied_list_directories:
+        resolved = _canonical(path)
+        if not Path(resolved).is_dir() or _contained_by(resolved, [work]) is not None:
+            raise AgentSandboxError(
+                "authorizing denied directory is missing or overlaps agent work"
+            )
 
 
 def select_sandbox(spec: SandboxSpec, *, allow_unsandboxed: bool) -> AgentSandbox:

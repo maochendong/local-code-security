@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,29 @@ def _spec(tmp_path: Path, endpoint: tuple[str, int] | None = None) -> SandboxSpe
     )
 
 
+def _authorizing_spec(tmp_path: Path) -> SandboxSpec:
+    base = _spec(tmp_path, endpoint=("127.0.0.1", 8000))
+    authority = tmp_path / "qualification-authority"
+    gold = tmp_path / "installed-package" / "control-gold"
+    fixtures = tmp_path / "installed-package" / "control-fixtures"
+    for directory in (authority, gold, fixtures):
+        directory.mkdir(parents=True)
+    private_key = authority / "private.key"
+    gold_file = gold / "fixture.json"
+    private_key.write_bytes(b"encrypted")
+    gold_file.write_text("{}", encoding="utf-8")
+    return SandboxSpec(
+        snapshot_root=base.snapshot_root,
+        agent_work=base.agent_work,
+        state_dir=base.state_dir,
+        model_endpoint=base.model_endpoint,
+        denied_read_files=(private_key, gold_file),
+        denied_list_directories=(authority, gold, fixtures),
+        require_parent_process_denial=True,
+        authorizing_evaluation=True,
+    )
+
+
 def test_error_codes() -> None:
     assert AgentSandboxError.code == "AGENT_SANDBOX_ERROR"
     assert AgentSandboxUnavailable.code == "AGENT_SANDBOX_UNAVAILABLE"
@@ -47,6 +71,43 @@ def test_sandbox_spec_is_frozen(tmp_path: Path) -> None:
 
 
 class TestSeatbeltProfile:
+    def test_authorizing_profile_explicitly_denies_keys_gold_fixtures_and_process_info(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        spec = _authorizing_spec(tmp_path)
+        sandbox = MacOSSeatbeltSandbox()
+
+        profile = sandbox.render_profile(spec)
+
+        for path in (*spec.denied_read_files, *spec.denied_list_directories):
+            assert str(path.resolve()) in profile
+        assert "(deny file-read*" in profile
+        assert "(deny process-info*)" in profile
+        assert "(deny sysctl-read)" in profile
+        assert sandbox.is_authorizing(spec) is True
+
+    def test_probe_that_does_not_report_each_check_is_never_authorizing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(os.path, "isfile", lambda _path: True)
+        monkeypatch.setattr(os, "access", lambda _path, _mode: True)
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_args, **_kwargs: subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout=b'{"schemaVersion":"sandbox-probe-evidence-v1","passed":[],"failures":[]}\n',
+                stderr=b"",
+            ),
+        )
+
+        with pytest.raises(AgentSandboxUnavailable, match="every required check"):
+            MacOSSeatbeltSandbox().probe(_authorizing_spec(tmp_path))
+
     def test_deny_default_and_process_subset(self, tmp_path: Path) -> None:
         profile = MacOSSeatbeltSandbox().render_profile(_spec(tmp_path))
         assert "(version 1)" in profile
@@ -171,6 +232,11 @@ class TestSeatbeltProfile:
 
 
 class TestLinuxBwrapSandbox:
+    def test_share_net_is_permanently_diagnostic(self, tmp_path: Path) -> None:
+        spec = _authorizing_spec(tmp_path)
+
+        assert LinuxBwrapSandbox().is_authorizing(spec) is False
+
     def test_wrap_argv_shape(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -214,6 +280,9 @@ class TestUnsandboxedAgent:
         assert sandbox.probe(_spec(tmp_path)) is None
         argv = ["/bin/echo", "hello"]
         assert sandbox.wrap_argv(argv, _spec(tmp_path)) == argv
+
+    def test_unsandboxed_runner_is_never_authorizing(self, tmp_path: Path) -> None:
+        assert UnsandboxedAgent().is_authorizing(_authorizing_spec(tmp_path)) is False
 
 
 class TestSelectSandbox:

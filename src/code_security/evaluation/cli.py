@@ -2,21 +2,42 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import tempfile
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, cast
+from urllib.parse import urlparse
+
+from code_security.adapters.agent_sandbox import (
+    SANDBOX_PROBE_VERSION_DIGEST,
+    AgentSandboxError,
+    LinuxBwrapSandbox,
+    MacOSSeatbeltSandbox,
+    SandboxSpec,
+    sandbox_policy_digest,
+    select_sandbox,
+)
+from code_security.contracts.canonical import canonical_bytes
 
 from .bundle_attestation import (
+    EXECUTION_BOUNDARY_DOCUMENT,
     EXECUTION_TRANSCRIPT_DOCUMENT,
+    ExecutionPurpose,
+    attest_execution_bundle,
     attest_reference_approval,
-    attest_run_material,
     verify_execution_attestation,
 )
 from .bundles import EvalBundleError, EvalBundleStore, VerifiedEvalBundle, verify_bundle
 from .control_scorer import ControlGoldFixture
 from .execution_attestation import (
+    PassphraseSource,
     TrustedExecutionAuthority,
     initialize_authority,
     load_private_authority,
@@ -27,6 +48,7 @@ from .external_adapter import (
     ExternalCoreExecutor,
     ExternalExecutionTranscript,
     ExternalJsonAdapter,
+    ExternalSandboxBoundary,
     ExternalScannerExecutor,
 )
 from .protocol import (
@@ -51,7 +73,14 @@ from .run_inputs import (
     load_run_spec,
     load_scanner_tasks,
 )
-from .runner import EvalRunMaterial, EvalRunner
+from .runner import EvalRunMaterial, EvalRunner, EvalRunSpec
+from .runner_identity import (
+    SandboxProof,
+    approve_runner,
+    compute_runner_identity,
+    load_runner_approval,
+    verify_runner_approval,
+)
 from .scorer import GoldFixture
 
 APPROVAL_SCHEMA_VERSION: Final = "eval-baseline-approval-v1"
@@ -79,7 +108,6 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="execute a real evaluation adapter")
     run.add_argument("track", choices=tuple(_RUN_IDENTITIES))
     run.add_argument("--store", type=Path, default=Path("eval-bundles"))
-    run.add_argument("--attestation-private-key", type=Path)
     _add_external_execution_arguments(run)
 
     verify = commands.add_parser("verify", help="verify a sealed evaluation bundle")
@@ -114,7 +142,6 @@ def build_parser() -> argparse.ArgumentParser:
     refresh.add_argument("--allow-reference-network", action="store_true")
     refresh.add_argument("--store", type=Path, default=Path("eval-bundles"))
     refresh.add_argument("--track", choices=("core", "agentic"))
-    refresh.add_argument("--attestation-private-key", type=Path)
     _add_external_execution_arguments(refresh)
 
     approve = baseline_commands.add_parser(
@@ -126,6 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--approved-by", default="manual-review")
     approve.add_argument("--observed-canary-digest", required=True)
     approve.add_argument("--attestation-private-key", type=Path)
+    approve.add_argument("--passphrase-fd", type=int)
 
     authority = commands.add_parser("authority", help="manage local evaluation trust")
     authority_commands = authority.add_subparsers(dest="authority_command", required=True)
@@ -133,6 +161,47 @@ def build_parser() -> argparse.ArgumentParser:
         "init", help="create a local Ed25519 qualification authority"
     )
     authority_init.add_argument("--key-dir", type=Path, required=True)
+    authority_init.add_argument("--passphrase-fd", type=int)
+
+    runner = commands.add_parser("runner", help="manage approved evaluation runners")
+    runner_commands = runner.add_subparsers(dest="runner_command", required=True)
+    runner_approve = runner_commands.add_parser(
+        "approve", help="probe and approve one immutable evaluation runner"
+    )
+    runner_approve.add_argument("--adapter-config", type=Path, required=True)
+    runner_approve.add_argument("--spec", type=Path, required=True)
+    runner_approve.add_argument("--output", type=Path, required=True)
+    runner_approve.add_argument("--model-endpoint", required=True)
+    runner_approve.add_argument("--denied-file", type=Path, action="append", default=[])
+    runner_approve.add_argument(
+        "--denied-directory", type=Path, action="append", default=[]
+    )
+    runner_approve.add_argument("--attestation-private-key", type=Path, required=True)
+    runner_approve.add_argument("--passphrase-fd", type=int)
+
+    execution = commands.add_parser("execution", help="attest completed evaluation runs")
+    execution_commands = execution.add_subparsers(
+        dest="execution_command", required=True
+    )
+    execution_attest = execution_commands.add_parser(
+        "attest", help="sign one sealed diagnostic execution"
+    )
+    execution_attest.add_argument("bundle", type=Path)
+    execution_attest.add_argument("--store", type=Path)
+    execution_attest.add_argument("--adapter-config", type=Path, required=True)
+    execution_attest.add_argument("--spec", type=Path, required=True)
+    execution_attest.add_argument("--runner-approval", type=Path, required=True)
+    execution_attest.add_argument("--model-endpoint", required=True)
+    execution_attest.add_argument("--denied-file", type=Path, action="append", default=[])
+    execution_attest.add_argument(
+        "--denied-directory", type=Path, action="append", default=[]
+    )
+    execution_attest.add_argument(
+        "--trusted-authority-public-key", type=Path, required=True
+    )
+    execution_attest.add_argument("--trusted-authority-sha256", required=True)
+    execution_attest.add_argument("--attestation-private-key", type=Path, required=True)
+    execution_attest.add_argument("--passphrase-fd", type=int)
     return parser
 
 
@@ -145,10 +214,15 @@ def main(
     parser = build_parser()
     arguments = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        _prepare_cli_passphrase(arguments)
         if arguments.command == "run":
             return _run(arguments, run_handler)
         if arguments.command == "authority":
             return _authority_init(arguments)
+        if arguments.command == "runner":
+            return _runner_approve(arguments)
+        if arguments.command == "execution":
+            return _attest_execution(arguments)
         if arguments.command == "verify":
             verified = verify_bundle(arguments.bundle)
             trusted_authority = _optional_trusted_authority(arguments)
@@ -202,22 +276,18 @@ def main(
     except EvalCliError as exc:
         _write_error(exc.code, exc.message)
         return 2
-    except (EvalBundleError, EvalProtocolError, OSError, ValueError) as exc:
+    except (AgentSandboxError, EvalBundleError, EvalProtocolError, OSError, ValueError) as exc:
         _write_error("NOT_EVALUABLE", str(exc))
         return 2
 
 
 def _run(arguments: argparse.Namespace, handler: RunHandler | None) -> int:
     transcript: ExternalExecutionTranscript | None = None
+    boundary: Mapping[str, object] | None = None
     if handler is not None:
-        if arguments.attestation_private_key is not None:
-            raise EvalCliError(
-                "NOT_EVALUABLE",
-                "in-process evaluation handlers cannot receive execution attestations",
-            )
         material = handler(arguments.track)
     else:
-        material, transcript = _execute_external(
+        material, transcript, boundary = _execute_external(
             arguments, arguments.track, expected_kind="candidate"
         )
     expected_track = _RUN_IDENTITIES[arguments.track]
@@ -226,12 +296,7 @@ def _run(arguments: argparse.Namespace, handler: RunHandler | None) -> int:
         raise EvalCliError(
             "NOT_EVALUABLE", "evaluation adapter returned the wrong track or bundle kind"
         )
-    material = _attach_or_attest_external_material(
-        material,
-        transcript,
-        arguments.attestation_private_key,
-        purpose="candidate_execution",
-    )
+    material = _attach_external_transcript(material, transcript, boundary)
     reference = EvalBundleStore(arguments.store).seal(
         manifest,
         material.documents,
@@ -256,13 +321,9 @@ def _refresh(
             "baseline refresh requires --allow-reference-network",
         )
     if handler is not None:
-        if arguments.attestation_private_key is not None:
-            raise EvalCliError(
-                "NOT_EVALUABLE",
-                "in-process reference handlers cannot receive execution attestations",
-            )
         material = handler()
         transcript = None
+        boundary = None
     else:
         if arguments.track is None:
             raise EvalCliError(
@@ -270,7 +331,7 @@ def _refresh(
                 "reference network was authorized but no real reference adapter/config "
                 "or track is available",
             )
-        material, transcript = _execute_external(
+        material, transcript, boundary = _execute_external(
             arguments,
             arguments.track,
             expected_kind="reference",
@@ -278,12 +339,7 @@ def _refresh(
     manifest = material.manifest
     if manifest.get("bundleKind") != "reference":
         raise EvalCliError("NOT_EVALUABLE", "reference adapter did not return a reference bundle")
-    material = _attach_or_attest_external_material(
-        material,
-        transcript,
-        arguments.attestation_private_key,
-        purpose="reference_execution",
-    )
+    material = _attach_external_transcript(material, transcript, boundary)
     reference = EvalBundleStore(arguments.store).seal(
         manifest,
         material.documents,
@@ -338,7 +394,10 @@ def _approve(arguments: argparse.Namespace) -> int:
             "NOT_EVALUABLE",
             "reference approval requires the local attestation private key",
         )
-    authority = load_private_authority(arguments.attestation_private_key)
+    authority = load_private_authority(
+        arguments.attestation_private_key,
+        _cli_passphrase_source(arguments),
+    )
     approved_material = attest_reference_approval(source, approval, authority)
     store = arguments.store or source.path.parent
     approved = EvalBundleStore(store).seal(approved_material.manifest, approved_material.documents)
@@ -361,6 +420,12 @@ def _add_external_execution_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--scanner-tasks", type=Path)
     parser.add_argument("--control-gold-dir", type=Path)
     parser.add_argument("--control-scanner-tasks", type=Path)
+    parser.add_argument("--runner-approval", type=Path)
+    parser.add_argument("--trusted-authority-public-key", type=Path)
+    parser.add_argument("--trusted-authority-sha256")
+    parser.add_argument("--model-endpoint")
+    parser.add_argument("--denied-file", type=Path, action="append", default=[])
+    parser.add_argument("--denied-directory", type=Path, action="append", default=[])
 
 
 def _add_trusted_authority_arguments(parser: argparse.ArgumentParser, *, required: bool) -> None:
@@ -373,7 +438,7 @@ def _execute_external(
     track_alias: str,
     *,
     expected_kind: str,
-) -> tuple[EvalRunMaterial, ExternalExecutionTranscript]:
+) -> tuple[EvalRunMaterial, ExternalExecutionTranscript, Mapping[str, object] | None]:
     missing = [
         name for name in ("spec", "adapter_config", "gold_dir") if getattr(arguments, name) is None
     ]
@@ -394,71 +459,247 @@ def _execute_external(
     if spec.profile.track != expected_track:
         raise EvalCliError("NOT_EVALUABLE", "evaluation run spec track does not match the command")
     gold = load_gold_directory(arguments.gold_dir, phase=spec.profile.phase)
-    adapter = ExternalJsonAdapter(load_external_adapter_config(arguments.adapter_config))
-    if track_alias == "scanner-e2e":
-        if arguments.scanner_tasks is None or arguments.packets is not None:
-            raise EvalCliError(
-                "NOT_EVALUABLE",
-                "scanner-e2e requires --scanner-tasks and forbids --packets",
+    with _external_adapter(arguments, spec) as adapter:
+        if track_alias == "scanner-e2e":
+            if arguments.scanner_tasks is None or arguments.packets is not None:
+                raise EvalCliError(
+                    "NOT_EVALUABLE",
+                    "scanner-e2e requires --scanner-tasks and forbids --packets",
+                )
+            has_control_gold = arguments.control_gold_dir is not None
+            has_control_tasks = arguments.control_scanner_tasks is not None
+            if has_control_gold != has_control_tasks:
+                raise EvalCliError(
+                    "NOT_EVALUABLE",
+                    "scanner-e2e control corpus requires both --control-gold-dir "
+                    "and --control-scanner-tasks",
+                )
+            control_gold = (
+                None
+                if arguments.control_gold_dir is None
+                else load_gold_directory(
+                    arguments.control_gold_dir,
+                    phase="control_assessment",
+                )
             )
-        has_control_gold = arguments.control_gold_dir is not None
-        has_control_tasks = arguments.control_scanner_tasks is not None
-        if has_control_gold != has_control_tasks:
-            raise EvalCliError(
-                "NOT_EVALUABLE",
-                "scanner-e2e control corpus requires both --control-gold-dir "
-                "and --control-scanner-tasks",
+            control_tasks = (
+                ()
+                if arguments.control_scanner_tasks is None
+                else load_scanner_tasks(arguments.control_scanner_tasks)
             )
-        control_gold = (
-            None
-            if arguments.control_gold_dir is None
-            else load_gold_directory(
-                arguments.control_gold_dir,
-                phase="control_assessment",
-            )
-        )
-        control_tasks = (
-            ()
-            if arguments.control_scanner_tasks is None
-            else load_scanner_tasks(arguments.control_scanner_tasks)
-        )
-        scanner_tasks = load_scanner_tasks(arguments.scanner_tasks)
-        material = EvalRunner(
-            scanner_executor=ExternalScannerExecutor(
-                adapter,
+            scanner_tasks = load_scanner_tasks(arguments.scanner_tasks)
+            material = EvalRunner(
+                scanner_executor=ExternalScannerExecutor(
+                    adapter,
+                    spec,
+                    control_task_keys=frozenset(
+                        (task.fixture_id, task.fixture_digest) for task in control_tasks
+                    ),
+                )
+            ).run_scanner(
                 spec,
-                control_task_keys=frozenset(
-                    (task.fixture_id, task.fixture_digest) for task in control_tasks
-                ),
+                scanner_tasks,
+                cast(Mapping[str, GoldFixture], gold),
+                control_tasks=control_tasks,
+                control_gold=cast(Mapping[str, ControlGoldFixture] | None, control_gold),
             )
-        ).run_scanner(
-            spec,
-            scanner_tasks,
-            cast(Mapping[str, GoldFixture], gold),
-            control_tasks=control_tasks,
-            control_gold=cast(Mapping[str, ControlGoldFixture] | None, control_gold),
-        )
-        return material, adapter.transcript
-    if (
-        arguments.packets is None
-        or arguments.scanner_tasks is not None
-        or arguments.control_gold_dir is not None
-        or arguments.control_scanner_tasks is not None
-    ):
+        else:
+            if (
+                arguments.packets is None
+                or arguments.scanner_tasks is not None
+                or arguments.control_gold_dir is not None
+                or arguments.control_scanner_tasks is not None
+            ):
+                raise EvalCliError(
+                    "NOT_EVALUABLE",
+                    f"{track_alias} requires --packets and forbids --scanner-tasks",
+                )
+            packets = load_packet_set(arguments.packets)
+            if track_alias == "core":
+                material = EvalRunner(
+                    core_executor=ExternalCoreExecutor(adapter, spec)
+                ).run_core(spec, packets, gold)
+            else:
+                material = EvalRunner(
+                    agentic_executor=ExternalAgenticExecutor(adapter, spec)
+                ).run_agentic(spec, packets, gold)
+        transcript = adapter.transcript
+        boundary = adapter.boundary_evidence
+    return material, transcript, boundary
+
+
+@contextmanager
+def _external_adapter(
+    arguments: argparse.Namespace,
+    spec: EvalRunSpec,
+) -> Iterator[ExternalJsonAdapter]:
+    original_config = load_external_adapter_config(arguments.adapter_config)
+    boundary_values = (
+        arguments.runner_approval,
+        arguments.trusted_authority_public_key,
+        arguments.trusted_authority_sha256,
+        arguments.model_endpoint,
+    )
+    if all(value is None for value in boundary_values):
+        yield ExternalJsonAdapter(original_config)
+        return
+    if any(value is None for value in boundary_values):
         raise EvalCliError(
             "NOT_EVALUABLE",
-            f"{track_alias} requires --packets and forbids --scanner-tasks",
+            "authorizing execution requires runner approval, trusted authority, and model endpoint",
         )
-    packets = load_packet_set(arguments.packets)
-    if track_alias == "core":
-        material = EvalRunner(core_executor=ExternalCoreExecutor(adapter, spec)).run_core(
-            spec, packets, gold
+    trusted = load_trusted_authority(
+        arguments.trusted_authority_public_key,
+        arguments.trusted_authority_sha256,
+    )
+    approval = load_runner_approval(arguments.runner_approval)
+    denied_files, denied_directories = _execution_denied_paths(arguments)
+    with tempfile.TemporaryDirectory(prefix="cse-evaluation-") as temporary:
+        temporary_root = Path(temporary).resolve()
+        staged_runner = temporary_root / "runner"
+        work = temporary_root / "work"
+        state = temporary_root / "state"
+        _copy_runner_tree(original_config.cwd, staged_runner)
+        work.mkdir()
+        state.mkdir()
+        sandbox_spec = SandboxSpec(
+            snapshot_root=staged_runner,
+            agent_work=work,
+            state_dir=state,
+            model_endpoint=_model_endpoint(arguments.model_endpoint),
+            denied_read_files=denied_files,
+            denied_list_directories=denied_directories,
+            require_parent_process_denial=True,
+            authorizing_evaluation=True,
         )
-    else:
-        material = EvalRunner(agentic_executor=ExternalAgenticExecutor(adapter, spec)).run_agentic(
-            spec, packets, gold
+        sandbox = select_sandbox(sandbox_spec, allow_unsandboxed=False)
+        probe = sandbox.probe(sandbox_spec)
+        if probe is None or not sandbox.is_authorizing(sandbox_spec):
+            raise EvalCliError(
+                "NOT_EVALUABLE", "external runner sandbox is diagnostic only"
+            )
+        proof = SandboxProof(
+            backend=sandbox.name,
+            profile_digest=sandbox_policy_digest(sandbox, sandbox_spec),
+            probe_version_digest=SANDBOX_PROBE_VERSION_DIGEST,
+            authorizing=True,
         )
-    return material, adapter.transcript
+        identity = compute_runner_identity(
+            arguments.adapter_config,
+            model_profile=spec.profile.model_profile,
+            execution_profile=_runner_execution_profile(spec),
+            sandbox_proof=proof,
+        )
+        verified = verify_runner_approval(
+            approval,
+            trusted,
+            recomputed_identity=identity,
+        )
+        staged_config = replace(
+            original_config,
+            command=_remap_runner_command(
+                original_config.command,
+                original_config.cwd,
+                staged_runner,
+            ),
+            cwd=staged_runner,
+        )
+        boundary = ExternalSandboxBoundary(
+            sandbox,
+            sandbox_spec,
+            probe,
+            verified.approval_id,
+            verified.approval_digest,
+            verified.identity_digest,
+            verified.authority_digest,
+        )
+        yield ExternalJsonAdapter(staged_config, sandbox_boundary=boundary)
+
+
+def _execution_denied_paths(
+    arguments: argparse.Namespace,
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    public_key = arguments.trusted_authority_public_key.expanduser().absolute()
+    authority_dir = public_key.parent
+    private_key = authority_dir / "private.key"
+    file_inputs = (
+        arguments.packets,
+        arguments.scanner_tasks,
+        arguments.control_scanner_tasks,
+    )
+    directory_inputs = (arguments.gold_dir, arguments.control_gold_dir)
+    denied_files = tuple(
+        dict.fromkeys(
+            (
+                private_key,
+                public_key,
+                *(
+                    Path(path).expanduser().absolute()
+                    for path in file_inputs
+                    if path is not None
+                ),
+                *(Path(path).expanduser().absolute() for path in arguments.denied_file),
+            )
+        )
+    )
+    denied_directories = tuple(
+        dict.fromkeys(
+            (
+                authority_dir,
+                *(
+                    Path(path).expanduser().absolute()
+                    for path in directory_inputs
+                    if path is not None
+                ),
+                *(
+                    Path(path).expanduser().absolute()
+                    for path in arguments.denied_directory
+                ),
+            )
+        )
+    )
+    return denied_files, denied_directories
+
+
+def _copy_runner_tree(source: Path, destination: Path) -> None:
+    try:
+        shutil.copytree(source, destination, symlinks=True)
+    except OSError as exc:
+        raise EvalCliError("NOT_EVALUABLE", "runner staging failed") from exc
+    _make_tree_read_only(destination)
+
+
+def _make_tree_read_only(root: Path) -> None:
+    for path in sorted(root.rglob("*"), reverse=True):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            path.chmod(0o555)
+        elif stat.S_ISREG(mode):
+            path.chmod(0o555 if mode & 0o111 else 0o444)
+        else:
+            raise EvalCliError(
+                "NOT_EVALUABLE", "runner staging contains an unsafe filesystem entry"
+            )
+    root.chmod(0o555)
+
+
+def _remap_runner_command(
+    command: tuple[str, ...],
+    source_root: Path,
+    staged_root: Path,
+) -> tuple[str, ...]:
+    source = source_root.resolve()
+    remapped: list[str] = []
+    for argument in command:
+        candidate = Path(argument)
+        original = candidate if candidate.is_absolute() else source / candidate
+        try:
+            relative = original.resolve(strict=True).relative_to(source)
+        except (OSError, ValueError):
+            remapped.append(argument)
+        else:
+            remapped.append(str(staged_root / relative))
+    return tuple(remapped)
 
 
 def _qualify(arguments: argparse.Namespace) -> int:
@@ -746,7 +987,10 @@ def _require_digest(value: object, context: str) -> str:
 
 
 def _authority_init(arguments: argparse.Namespace) -> int:
-    paths = initialize_authority(arguments.key_dir)
+    paths = initialize_authority(
+        arguments.key_dir,
+        _cli_passphrase_source(arguments),
+    )
     _write_json(
         {
             "status": "initialized",
@@ -757,6 +1001,359 @@ def _authority_init(arguments: argparse.Namespace) -> int:
         }
     )
     return 0
+
+
+def _runner_approve(arguments: argparse.Namespace) -> int:
+    spec = load_run_spec(arguments.spec)
+    adapter_config = load_external_adapter_config(arguments.adapter_config)
+    endpoint = _model_endpoint(arguments.model_endpoint)
+    private_key = arguments.attestation_private_key.expanduser().absolute()
+    public_key = private_key.parent / "public.key"
+    denied_files = tuple(
+        dict.fromkeys(
+            (
+                private_key,
+                public_key,
+                *(Path(path).expanduser().absolute() for path in arguments.denied_file),
+            )
+        )
+    )
+    denied_directories = tuple(
+        dict.fromkeys(
+            (
+                private_key.parent,
+                *(Path(path).expanduser().absolute() for path in arguments.denied_directory),
+            )
+        )
+    )
+    if not arguments.denied_file or not arguments.denied_directory:
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            "runner approval requires explicit authority and gold/fixture denied paths",
+        )
+    with tempfile.TemporaryDirectory(prefix="cse-runner-approval-") as temporary:
+        temporary_root = Path(temporary)
+        work = temporary_root / "work"
+        state = temporary_root / "state"
+        work.mkdir()
+        state.mkdir()
+        sandbox_spec = SandboxSpec(
+            snapshot_root=adapter_config.cwd,
+            agent_work=work,
+            state_dir=state,
+            model_endpoint=endpoint,
+            denied_read_files=denied_files,
+            denied_list_directories=denied_directories,
+            require_parent_process_denial=True,
+            authorizing_evaluation=True,
+        )
+        sandbox = select_sandbox(sandbox_spec, allow_unsandboxed=False)
+        probe_evidence = sandbox.probe(sandbox_spec)
+        if probe_evidence is None or not sandbox.is_authorizing(sandbox_spec):
+            raise EvalCliError(
+                "NOT_EVALUABLE",
+                "runner sandbox is diagnostic and cannot be approved",
+            )
+        sandbox_proof = SandboxProof(
+            backend=sandbox.name,
+            profile_digest=sandbox_policy_digest(sandbox, sandbox_spec),
+            probe_version_digest=SANDBOX_PROBE_VERSION_DIGEST,
+            authorizing=True,
+        )
+        identity = compute_runner_identity(
+            arguments.adapter_config,
+            model_profile=spec.profile.model_profile,
+            execution_profile=_runner_execution_profile(spec),
+            sandbox_proof=sandbox_proof,
+        )
+    authority = load_private_authority(
+        private_key,
+        _cli_passphrase_source(arguments),
+    )
+    approval = approve_runner(identity, authority)
+    output = arguments.output.expanduser().absolute()
+    _write_new_readonly_json(output, approval.to_mapping())
+    _write_json(
+        {
+            "status": "runner_approved",
+            "runnerApprovalId": approval.approval_id,
+            "runnerApprovalDigest": approval.approval_digest,
+            "runnerIdentityDigest": identity.digest,
+            "authorityDigest": authority.public_key_digest,
+            "path": str(output),
+        }
+    )
+    return 0
+
+
+def _attest_execution(arguments: argparse.Namespace) -> int:
+    source = verify_bundle(arguments.bundle)
+    if source.manifest.get("bundleKind") not in {"candidate", "reference"}:
+        raise EvalCliError(
+            "NOT_EVALUABLE", "only candidate or reference executions can be attested"
+        )
+    if "execution-attestation.json" in source.documents:
+        raise EvalCliError("NOT_EVALUABLE", "execution bundle is already attested")
+    spec = load_run_spec(arguments.spec)
+    expected_manifest = spec.manifest_material
+    source_manifest = {
+        key: value
+        for key, value in source.manifest.items()
+        if key not in {"bundleId", "artifacts"}
+    }
+    if canonical_bytes(source_manifest) != canonical_bytes(expected_manifest):
+        raise EvalCliError(
+            "NOT_EVALUABLE", "diagnostic execution does not match the supplied run spec"
+        )
+    trusted = load_trusted_authority(
+        arguments.trusted_authority_public_key,
+        arguments.trusted_authority_sha256,
+    )
+    approval = load_runner_approval(arguments.runner_approval)
+    boundary = _diagnostic_boundary(source)
+    if boundary["authorityDigest"] != trusted.public_key_digest:
+        raise EvalCliError(
+            "NOT_EVALUABLE", "diagnostic execution authority does not match installation trust"
+        )
+    backend = boundary["sandboxBackend"]
+    sandbox = MacOSSeatbeltSandbox() if backend == "macos-seatbelt" else LinuxBwrapSandbox()
+    denied_files, denied_directories = _attestation_denied_paths(arguments)
+    adapter_config = load_external_adapter_config(arguments.adapter_config)
+    policy_spec = SandboxSpec(
+        snapshot_root=adapter_config.cwd,
+        agent_work=adapter_config.cwd,
+        state_dir=adapter_config.cwd,
+        model_endpoint=_model_endpoint(arguments.model_endpoint),
+        denied_read_files=denied_files,
+        denied_list_directories=denied_directories,
+        require_parent_process_denial=True,
+        authorizing_evaluation=True,
+    )
+    profile_digest = sandbox_policy_digest(sandbox, policy_spec)
+    if boundary["sandboxProfileDigest"] != profile_digest:
+        raise EvalCliError(
+            "NOT_EVALUABLE", "diagnostic execution sandbox policy does not match"
+        )
+    if (
+        boundary["sandboxProbeVersionDigest"] != SANDBOX_PROBE_VERSION_DIGEST
+        or not sandbox.is_authorizing(policy_spec)
+    ):
+        raise EvalCliError(
+            "NOT_EVALUABLE", "diagnostic execution sandbox proof is obsolete or diagnostic"
+        )
+    identity = compute_runner_identity(
+        arguments.adapter_config,
+        model_profile=spec.profile.model_profile,
+        execution_profile=_runner_execution_profile(spec),
+        sandbox_proof=SandboxProof(
+            backend=backend,
+            profile_digest=profile_digest,
+            probe_version_digest=SANDBOX_PROBE_VERSION_DIGEST,
+            authorizing=True,
+        ),
+    )
+    verified_approval = verify_runner_approval(
+        approval,
+        trusted,
+        recomputed_identity=identity,
+    )
+    private_key = arguments.attestation_private_key.expanduser().absolute()
+    expected_private_key = arguments.trusted_authority_public_key.parent / "private.key"
+    if private_key != expected_private_key.expanduser().absolute():
+        raise EvalCliError(
+            "NOT_EVALUABLE", "signing key is not the configured installation authority"
+        )
+    authority = load_private_authority(
+        private_key,
+        _cli_passphrase_source(arguments),
+    )
+    purpose: ExecutionPurpose = (
+        "candidate_execution"
+        if source.manifest.get("bundleKind") == "candidate"
+        else "reference_execution"
+    )
+    attested_material = attest_execution_bundle(
+        source,
+        authority,
+        verified_approval,
+        approval,
+        purpose=purpose,
+    )
+    attested = EvalBundleStore(arguments.store or source.path.parent).seal(
+        attested_material.manifest,
+        attested_material.documents,
+    )
+    _write_json(
+        {
+            "status": "execution_attested",
+            "sourceBundleId": source.bundle_id,
+            "bundleId": attested.bundle_id,
+            "path": str(attested.path),
+            "runnerApprovalId": verified_approval.approval_id,
+            "authorityDigest": verified_approval.authority_digest,
+        }
+    )
+    return 0
+
+
+def _diagnostic_boundary(bundle: VerifiedEvalBundle) -> Mapping[str, str]:
+    raw = bundle.documents.get(EXECUTION_BOUNDARY_DOCUMENT)
+    expected = {
+        "schemaVersion",
+        "authorizing",
+        "sandboxBackend",
+        "sandboxProfileDigest",
+        "sandboxProbeVersionDigest",
+        "sandboxProofDigest",
+        "runnerApprovalId",
+        "runnerApprovalDigest",
+        "runnerIdentityDigest",
+        "authorityDigest",
+        "processIsolation",
+    }
+    if not isinstance(raw, Mapping) or set(raw) != expected:
+        raise EvalCliError("NOT_EVALUABLE", "diagnostic execution boundary is malformed")
+    if (
+        raw.get("schemaVersion") != "external-execution-boundary-v1"
+        or raw.get("authorizing") is not True
+        or raw.get("sandboxBackend") not in {"macos-seatbelt", "linux-bwrap"}
+        or raw.get("processIsolation") != "posix-process-group-v1"
+    ):
+        raise EvalCliError("NOT_EVALUABLE", "diagnostic execution boundary is not authorizing")
+    for key in (
+        "sandboxProfileDigest",
+        "sandboxProbeVersionDigest",
+        "sandboxProofDigest",
+        "runnerApprovalId",
+        "runnerApprovalDigest",
+        "runnerIdentityDigest",
+        "authorityDigest",
+    ):
+        _require_digest(raw.get(key), f"diagnostic execution {key}")
+    return cast(Mapping[str, str], raw)
+
+
+def _attestation_denied_paths(
+    arguments: argparse.Namespace,
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    public_key = arguments.trusted_authority_public_key.expanduser().absolute()
+    authority_dir = public_key.parent
+    denied_files = tuple(
+        dict.fromkeys(
+            (
+                authority_dir / "private.key",
+                public_key,
+                *(Path(path).expanduser().absolute() for path in arguments.denied_file),
+            )
+        )
+    )
+    denied_directories = tuple(
+        dict.fromkeys(
+            (
+                authority_dir,
+                *(
+                    Path(path).expanduser().absolute()
+                    for path in arguments.denied_directory
+                ),
+            )
+        )
+    )
+    return denied_files, denied_directories
+
+
+def _runner_execution_profile(spec: Any) -> dict[str, object]:
+    return {
+        "bundleKind": spec.bundle_kind,
+        "track": spec.profile.track,
+        "mode": spec.profile.mode,
+        "phase": spec.profile.phase,
+        "backend": spec.profile.backend,
+        "budgetTier": spec.budget_tier,
+        "decoding": dict(spec.decoding),
+        "budgets": dict(spec.budgets),
+        "runtime": dict(spec.runtime),
+    }
+
+
+def _model_endpoint(value: object) -> tuple[str, int]:
+    if not isinstance(value, str) or not value:
+        raise EvalCliError("NOT_EVALUABLE", "model endpoint must be a URL")
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise EvalCliError("NOT_EVALUABLE", "model endpoint must be an HTTP(S) URL")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise EvalCliError("NOT_EVALUABLE", "model endpoint port is invalid") from exc
+    return parsed.hostname, port
+
+
+def _write_new_readonly_json(path: Path, value: object) -> None:
+    content = canonical_bytes(value) + b"\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o444)
+    except OSError as exc:
+        raise EvalCliError(
+            "NOT_EVALUABLE", "runner approval output already exists or is unsafe"
+        ) from exc
+    try:
+        os.fchmod(descriptor, 0o444)
+        view = memoryview(content)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise EvalCliError("NOT_EVALUABLE", "runner approval output write failed")
+            view = view[written:]
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _prepare_cli_passphrase(arguments: argparse.Namespace) -> None:
+    if not hasattr(arguments, "passphrase_fd"):
+        return
+    descriptor = arguments.passphrase_fd
+    if (
+        descriptor is None
+        and hasattr(arguments, "attestation_private_key")
+        and arguments.attestation_private_key is None
+    ):
+        return
+    if descriptor is None:
+        source = PassphraseSource.from_tty()
+    else:
+        _secure_passphrase_fd(descriptor)
+        try:
+            source = PassphraseSource.from_fd(descriptor)
+        finally:
+            os.close(descriptor)
+    arguments.passphrase_source = source.prepare()
+    arguments.passphrase_fd = None
+
+
+def _cli_passphrase_source(arguments: argparse.Namespace) -> PassphraseSource:
+    source = getattr(arguments, "passphrase_source", None)
+    if not isinstance(source, PassphraseSource):
+        raise EvalCliError("NOT_EVALUABLE", "a protected passphrase source is required")
+    arguments.passphrase_source = None
+    return source
+
+
+def _secure_passphrase_fd(descriptor: int) -> None:
+    if isinstance(descriptor, bool) or not isinstance(descriptor, int) or descriptor <= 2:
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            "passphrase fd must be an open numeric descriptor other than stdin",
+        )
+    try:
+        os.fstat(descriptor)
+        os.set_inheritable(descriptor, False)
+        if os.get_inheritable(descriptor):
+            raise EvalCliError("NOT_EVALUABLE", "passphrase fd must have FD_CLOEXEC")
+    except OSError as exc:
+        raise EvalCliError("NOT_EVALUABLE", "passphrase fd is not open") from exc
 
 
 def _required_trusted_authority(
@@ -782,25 +1379,18 @@ def _optional_trusted_authority(
     return None if public_key is None else load_trusted_authority(public_key, digest)
 
 
-def _attach_or_attest_external_material(
+def _attach_external_transcript(
     material: EvalRunMaterial,
     transcript: ExternalExecutionTranscript | None,
-    private_key: Path | None,
-    *,
-    purpose: str,
+    boundary: Mapping[str, object] | None,
 ) -> EvalRunMaterial:
     if transcript is None:
         return material
     transcript_mapping = transcript.to_mapping()
-    if private_key is not None:
-        return attest_run_material(
-            material,
-            transcript_mapping,
-            load_private_authority(private_key),
-            purpose=purpose,  # type: ignore[arg-type]
-        )
-    documents = material.documents
+    documents = dict(material.documents)
     documents[EXECUTION_TRANSCRIPT_DOCUMENT] = transcript_mapping
+    if boundary is not None:
+        documents[EXECUTION_BOUNDARY_DOCUMENT] = dict(boundary)
     return EvalRunMaterial.build(material.manifest, documents)
 
 

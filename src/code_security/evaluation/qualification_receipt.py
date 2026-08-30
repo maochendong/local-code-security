@@ -159,6 +159,7 @@ class VerifiedAggregateQualificationReceipt:
     evidence_bundle_ids: tuple[str, ...]
     authority_digest: str
     authority_verified: bool
+    runner_approvals: tuple[Mapping[str, str], ...]
 
     @property
     def grants_benchmark_qualification(self) -> bool:
@@ -212,6 +213,7 @@ class _PreparedAggregateEvidence:
     cells: tuple[AggregateCapabilityCell, ...]
     evidence_bundle_ids: tuple[str, ...]
     matrix_digest: str
+    runner_approvals: tuple[Mapping[str, str], ...]
 
 
 def seal_aggregate_qualification_receipt(
@@ -295,6 +297,7 @@ def verify_aggregate_qualification_receipt(
             "evidenceBundleIds",
             "matrixDigest",
             "authorityDigest",
+            "runnerApprovals",
         },
         "aggregate qualification receipt",
     )
@@ -456,6 +459,7 @@ def verify_aggregate_qualification_receipt(
         prepared.evidence_bundle_ids,
         authority_digest,
         trusted_authority is not None,
+        prepared.runner_approvals,
     )
 
 
@@ -472,8 +476,7 @@ def _prepare_aggregate_evidence(
         )
     _positive_integer(bootstrap_iterations, "aggregate bootstrapIterations")
     scanner = evidence.scanner_candidate
-    if trusted_authority is not None:
-        _verify_aggregate_execution_attestations(evidence, trusted_authority)
+    runner_approvals = _aggregate_execution_approvals(evidence, trusted_authority)
     scanner_profile = _verified_profile(scanner, expected_kind="candidate")
     _require_control_protocol_bindings(scanner_profile, context="Scanner E2E")
     if (
@@ -581,6 +584,7 @@ def _prepare_aggregate_evidence(
         },
         "capabilityCells": [cell.to_mapping() for cell in ordered_cells],
         "evidenceBundleIds": list(evidence_ids),
+        "runnerApprovals": [dict(row) for row in runner_approvals],
     }
     matrix_digest = hashlib.sha256(
         _canonical(matrix_material, "aggregate qualification matrix")
@@ -639,6 +643,7 @@ def _prepare_aggregate_evidence(
         ordered_cells,
         evidence_ids,
         matrix_digest,
+        runner_approvals,
     )
 
 
@@ -671,34 +676,80 @@ def _aggregate_document(
         "evidenceBundleIds": list(prepared.evidence_bundle_ids),
         "matrixDigest": prepared.matrix_digest,
         "authorityDigest": _digest(authority_digest, "aggregate qualification authority digest"),
+        "runnerApprovals": [dict(row) for row in prepared.runner_approvals],
     }
 
 
-def _verify_aggregate_execution_attestations(
+def _aggregate_execution_approvals(
     evidence: AggregateQualificationEvidence,
-    authority: TrustedExecutionAuthority,
-) -> None:
-    try:
-        verify_execution_attestation(
-            evidence.scanner_candidate,
-            authority,
-            expected_purpose="candidate_execution",
+    authority: TrustedExecutionAuthority | None,
+) -> tuple[Mapping[str, str], ...]:
+    requested: list[tuple[VerifiedEvalBundle, str]] = [
+        (evidence.scanner_candidate, "candidate_execution")
+    ]
+    requested.extend(
+        item
+        for candidate, reference in evidence.capability_pairs
+        for item in (
+            (candidate, "candidate_execution"),
+            (reference, "reference_approval"),
         )
-        for candidate, reference in evidence.capability_pairs:
-            verify_execution_attestation(
-                candidate,
-                authority,
-                expected_purpose="candidate_execution",
-            )
-            verify_execution_attestation(
-                reference,
-                authority,
-                expected_purpose="reference_approval",
-            )
+    )
+    rows: list[Mapping[str, str]] = []
+    try:
+        for bundle, purpose in requested:
+            if authority is None:
+                boundary = _mapping(
+                    bundle.documents.get("execution-boundary.json"),
+                    "aggregate execution boundary",
+                )
+                row = {
+                    "bundleId": bundle.bundle_id,
+                    "purpose": purpose,
+                    "runnerApprovalId": _digest(
+                        boundary.get("runnerApprovalId"), "runner approval ID"
+                    ),
+                    "runnerApprovalDigest": _digest(
+                        boundary.get("runnerApprovalDigest"), "runner approval digest"
+                    ),
+                    "runnerIdentityDigest": _digest(
+                        boundary.get("runnerIdentityDigest"), "runner identity digest"
+                    ),
+                    "authorityDigest": _digest(
+                        boundary.get("authorityDigest"), "runner authority digest"
+                    ),
+                }
+            else:
+                verified = verify_execution_attestation(
+                    bundle,
+                    authority,
+                    expected_purpose=cast(Any, purpose),
+                )
+                row = {
+                    "bundleId": bundle.bundle_id,
+                    "purpose": purpose,
+                    "runnerApprovalId": verified.runner_approval_id,
+                    "runnerApprovalDigest": verified.runner_approval_digest,
+                    "runnerIdentityDigest": verified.runner_identity_digest,
+                    "authorityDigest": verified.authority_digest,
+                }
+            rows.append(row)
     except BundleAttestationError as exc:
         raise QualificationReceiptError(
             f"aggregate execution evidence is not trusted: {exc}"
         ) from exc
+    ordered = tuple(sorted(rows, key=lambda row: row["bundleId"]))
+    if len(ordered) != 49 or len({row["bundleId"] for row in ordered}) != 49:
+        raise QualificationReceiptError(
+            "aggregate runner approvals have missing or duplicate evidence; "
+            "all 49 distinct bundles are required"
+        )
+    authority_digests = {row["authorityDigest"] for row in ordered}
+    if len(authority_digests) != 1:
+        raise QualificationReceiptError(
+            "aggregate runner approvals must use one installation authority"
+        )
+    return ordered
 
 
 def _required_tracks_document() -> list[dict[str, object]]:

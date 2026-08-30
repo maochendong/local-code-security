@@ -8,7 +8,6 @@ from typing import Any
 from code_security.contracts.canonical import canonical_bytes
 from code_security.evaluation.bundle_attestation import (
     attest_reference_approval,
-    attest_run_material,
 )
 from code_security.evaluation.bundles import EvalBundleStore, VerifiedEvalBundle, verify_bundle
 from code_security.evaluation.control_evidence import ControlEvidenceSet
@@ -19,13 +18,16 @@ from code_security.evaluation.execution_attestation import (
     AuthorityPaths,
     PrivateExecutionAuthority,
     TrustedExecutionAuthority,
-    initialize_authority,
-    load_private_authority,
     load_trusted_authority,
 )
 from code_security.evaluation.protocol import EvalProfile
 from code_security.evaluation.runner import EvalRunMaterial
 from tests.contract.test_eval_manifest_v2 import manifest
+from tests.support.eval_authority import (
+    attest_test_diagnostic_material,
+    initialize_test_authority,
+    load_test_private_authority,
+)
 
 CAPABILITY_PHASES = (
     "discovery",
@@ -73,8 +75,8 @@ def build_fake_qualification_suite(
     empty_tasks_cell: tuple[str, str, int] | None = None,
 ) -> FakeQualificationSuite:
     root.mkdir(parents=True, exist_ok=True)
-    authority_paths = initialize_authority(root / "authority")
-    private_authority = load_private_authority(authority_paths.private_key)
+    authority_paths = initialize_test_authority(root / "authority")
+    private_authority = load_test_private_authority(authority_paths.private_key)
     trusted_authority = load_trusted_authority(
         authority_paths.public_key, authority_paths.public_key_digest
     )
@@ -504,7 +506,8 @@ def _seal_attested(
         "schemaVersion": "external-execution-transcript-v1",
         "records": _test_transcript_records(root, manifest_value, documents),
     }
-    attested = attest_run_material(
+    attested = attest_test_diagnostic_material(
+        root,
         material,
         transcript,
         authority,

@@ -18,6 +18,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
 
+from code_security.adapters.agent_sandbox import (
+    SANDBOX_PROBE_VERSION_DIGEST,
+    AgentSandbox,
+    SandboxProbeEvidence,
+    SandboxSpec,
+    minimal_env,
+    sandbox_policy_digest,
+)
 from code_security.contracts.canonical import CanonicalizationError, canonical_bytes
 
 from .harness import AgenticPolicyEventCounts, EvalHarnessError
@@ -59,6 +67,51 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 class ExternalAdapterProtocolError(ValueError):
     """An external evaluation adapter violated its local JSONL contract."""
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalSandboxBoundary:
+    sandbox: AgentSandbox
+    spec: SandboxSpec
+    probe_evidence: SandboxProbeEvidence
+    runner_approval_id: str
+    runner_approval_digest: str
+    runner_identity_digest: str
+    authority_digest: str
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("runner approval ID", self.runner_approval_id),
+            ("runner approval digest", self.runner_approval_digest),
+            ("runner identity digest", self.runner_identity_digest),
+            ("authority digest", self.authority_digest),
+            ("sandbox probe digest", self.probe_evidence.digest),
+        ):
+            if re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ExternalAdapterProtocolError(f"external {name} is invalid")
+        if not self.sandbox.is_authorizing(self.spec):
+            raise ExternalAdapterProtocolError(
+                "external sandbox boundary is diagnostic and cannot authorize"
+            )
+        if not self.probe_evidence.checks:
+            raise ExternalAdapterProtocolError("external sandbox proof is incomplete")
+
+    def to_mapping(self) -> dict[str, object]:
+        return {
+            "schemaVersion": "external-execution-boundary-v1",
+            "authorizing": True,
+            "sandboxBackend": self.sandbox.name,
+            "sandboxProfileDigest": sandbox_policy_digest(self.sandbox, self.spec),
+            "sandboxProbeVersionDigest": SANDBOX_PROBE_VERSION_DIGEST,
+            "sandboxProofDigest": self.probe_evidence.digest,
+            "runnerApprovalId": self.runner_approval_id,
+            "runnerApprovalDigest": self.runner_approval_digest,
+            "runnerIdentityDigest": self.runner_identity_digest,
+            "authorityDigest": self.authority_digest,
+            "processIsolation": (
+                "posix-process-group-v1" if os.name == "posix" else "unsupported"
+            ),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,10 +413,43 @@ class _PayloadWriter:
 
 
 class ExternalJsonAdapter:
-    def __init__(self, config: ExternalAdapterConfig) -> None:
+    def __init__(
+        self,
+        config: ExternalAdapterConfig,
+        *,
+        sandbox_boundary: ExternalSandboxBoundary | None = None,
+    ) -> None:
         self._config = config
+        self._sandbox_boundary = sandbox_boundary
+        if (
+            sandbox_boundary is not None
+            and config.cwd.resolve() != sandbox_boundary.spec.snapshot_root.resolve()
+        ):
+            raise ExternalAdapterProtocolError(
+                "external sandbox snapshot must be the Adapter working tree"
+            )
         self._records: list[ExternalExecutionRecord] = []
         self._pending: dict[str, _PendingExternalExecution] = {}
+
+    @property
+    def evaluation_provenance(self) -> str:
+        return "external_execution" if self._sandbox_boundary is not None else "conformance"
+
+    @property
+    def boundary_evidence(self) -> Mapping[str, object] | None:
+        return (
+            None
+            if self._sandbox_boundary is None
+            else self._sandbox_boundary.to_mapping()
+        )
+
+    @property
+    def scanner_staging_root(self) -> Path | None:
+        return (
+            None
+            if self._sandbox_boundary is None
+            else self._sandbox_boundary.spec.agent_work
+        )
 
     @property
     def transcript(self) -> ExternalExecutionTranscript:
@@ -482,11 +568,21 @@ class ExternalJsonAdapter:
         return record
 
     def _execute(self, payload: bytes) -> tuple[bytes, bytes]:
+        command: tuple[str, ...] | list[str] = self._config.command
+        cwd = self._config.cwd
+        environment = self._config.environment
+        if self._sandbox_boundary is not None:
+            boundary = self._sandbox_boundary
+            command = boundary.sandbox.wrap_argv(command, boundary.spec)
+            environment = _sandbox_environment(
+                boundary.spec,
+                self._config.env_allowlist,
+            )
         try:
             process = subprocess.Popen(
-                self._config.command,
-                cwd=self._config.cwd,
-                env=self._config.environment,
+                command,
+                cwd=cwd,
+                env=environment,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -533,6 +629,8 @@ class ExternalJsonAdapter:
             except subprocess.TimeoutExpired:
                 continue
         _wait_after_termination(process)
+        _terminate_process_group(process)
+        _require_process_group_reaped(process)
         _join_io_threads(
             process,
             (writer_thread, stdout_thread, stderr_thread),
@@ -570,7 +668,7 @@ class ExternalCoreExecutor:
 
     @property
     def evaluation_provenance(self) -> str:
-        return "external_execution"
+        return self._adapter.evaluation_provenance
 
     def execute(self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec) -> CapabilityExecution:
         evaluation_target, result_schema = _result_contract(self._run)
@@ -610,7 +708,7 @@ class ExternalAgenticExecutor:
 
     @property
     def evaluation_provenance(self) -> str:
-        return "external_execution"
+        return self._adapter.evaluation_provenance
 
     def execute(self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec) -> AgenticExecution:
         evaluation_target, result_schema = _result_contract(self._run)
@@ -671,7 +769,7 @@ class ExternalScannerExecutor:
 
     @property
     def evaluation_provenance(self) -> str:
-        return "external_execution"
+        return self._adapter.evaluation_provenance
 
     def execute(self, task: ScannerTask, *, trial: EvalTrialSpec) -> ScannerExecution:
         if fixture_tree_digest(task.repository) != task.fixture_digest:
@@ -681,7 +779,10 @@ class ExternalScannerExecutor:
         is_control = (task.fixture_id, task.fixture_digest) in self._control_task_keys
         evaluation_target = "control-assessment" if is_control else "vulnerability-assessment"
         result_schema = "control-prediction-v1" if is_control else "prediction-v1"
-        with tempfile.TemporaryDirectory(prefix="cse-") as temporary:
+        with tempfile.TemporaryDirectory(
+            prefix="cse-",
+            dir=self._adapter.scanner_staging_root,
+        ) as temporary:
             staged_repository = Path(temporary).resolve() / "repository"
             try:
                 shutil.copytree(task.repository, staged_repository, symlinks=True)
@@ -752,6 +853,19 @@ def _result_contract(run: Mapping[str, object]) -> tuple[str, str]:
 
 
 def _external_packet(packet: FrozenTaskPacket) -> dict[str, object]:
+    payload = dict(packet.payload)
+    raw_anchor = payload.get("evidenceAnchor")
+    if not isinstance(raw_anchor, Mapping) or set(raw_anchor) != {
+        "sha256",
+        "byteOffset",
+        "byteLength",
+    }:
+        raise ExternalAdapterProtocolError("frozen packet evidence anchor is malformed")
+    payload["evidenceAnchor"] = {
+        "anchorId": secrets.token_hex(32),
+        "byteOffset": raw_anchor["byteOffset"],
+        "byteLength": raw_anchor["byteLength"],
+    }
     return {
         "schemaVersion": "external-frozen-task-packet-v1",
         "phase": packet.phase,
@@ -759,7 +873,7 @@ def _external_packet(packet: FrozenTaskPacket) -> dict[str, object]:
         "evidencePlacement": packet.evidence_placement,
         "reservedCompletionTokens": packet.reserved_completion_tokens,
         "estimatedInputTokens": packet.estimated_input_tokens,
-        "payload": dict(packet.payload),
+        "payload": payload,
     }
 
 
@@ -804,13 +918,26 @@ def _make_tree_read_only(root: Path) -> None:
     root.chmod(0o555)
 
 
+def _sandbox_environment(
+    spec: SandboxSpec,
+    allowed_names: tuple[str, ...],
+) -> dict[str, str]:
+    environment = minimal_env(spec, None)
+    for name in allowed_names:
+        if name in os.environ:
+            environment[name] = os.environ[name]
+    return environment
+
+
 def _run_mapping(spec: EvalRunSpec) -> dict[str, object]:
     manifest = spec.manifest_material
     protocol_inputs = manifest["protocolInputs"]
     if not isinstance(protocol_inputs, Mapping):
         raise ExternalAdapterProtocolError("evaluation run protocolInputs must be an object")
     adapter_inputs = {
-        str(key): value for key, value in protocol_inputs.items() if key not in {"gold", "scorer"}
+        str(key): value
+        for key, value in protocol_inputs.items()
+        if key not in {"gold", "scorer", "controlSuite", "taskPackets"}
     }
     return {
         "bundleKind": manifest["bundleKind"],
@@ -942,6 +1069,26 @@ def _wait_after_termination(process: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired as exc:
         _terminate_process_group(process)
         raise ExternalAdapterProtocolError("external adapter process did not terminate") from exc
+
+
+def _require_process_group_reaped(process: subprocess.Popen[bytes]) -> None:
+    if os.name != "posix":
+        return
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError as exc:
+            raise ExternalAdapterProtocolError(
+                "external adapter process group could not be verified"
+            ) from exc
+        if time.monotonic() >= deadline:
+            raise ExternalAdapterProtocolError(
+                "external adapter process group did not terminate"
+            )
+        time.sleep(0.01)
 
 
 def _join_io_threads(
