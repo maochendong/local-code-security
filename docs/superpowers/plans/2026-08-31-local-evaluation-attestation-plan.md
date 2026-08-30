@@ -4,7 +4,7 @@
 
 **Goal:** Replace self-reported evaluation provenance with installation-scoped Ed25519 execution and approval attestations.
 
-**Architecture:** A focused attestation module owns secure key I/O, transcript validation, signing, and verification. External execution produces digest-only transcripts; CLI signing covers immutable run or approval material before normal content-addressed sealing. Qualification and AppConfig authorize only when a caller-supplied installation public key verifies every required bundle.
+**Architecture:** A focused attestation module owns encrypted key I/O and post-run signatures. External execution runs under a separately approved, mandatory sandboxed runner, produces an unsigned digest-only diagnostic bundle, and kills/reaps all Adapter processes before a separate signer is invoked. Qualification and AppConfig authorize only when a caller-supplied installation public key verifies every runner approval, execution, reference approval, and aggregate binding.
 
 **Tech Stack:** Python 3.11, `cryptography` Ed25519, RFC 8785 canonical JSON, pytest, Ruff, mypy.
 
@@ -13,11 +13,18 @@
 ## Global Constraints
 
 - One Ed25519 authority per installation; rotation invalidates all old grants.
-- Private key bytes never enter artifacts, JSONL requests, logs, or error text.
+- Private key bytes and passphrases never enter artifacts, JSONL requests, argv,
+  environment variables, stdin pipes, logs, error text, or child processes.
+- `run` and `baseline refresh` never open a private key; post-run signing never
+  starts or imports an Adapter executable.
 - Key files are regular, non-symlink, single-link, bounded, descriptor-pinned reads.
 - Execution transcripts contain digests and bounded telemetry only; no raw content.
 - Fake, conformance, or injected handlers cannot produce authorizing attestations.
 - All 49 aggregate inputs use the same explicitly trusted authority.
+- All authorizing executions use an authority-approved immutable runner identity
+  and a mandatory proven evaluation sandbox; every fallback is diagnostic-only.
+- Outward task and evidence anchor IDs are fresh random values and contain no
+  stable fixture, tree, packet, suite, cluster, or evidence identity or digest.
 - Do not modify Task 8 documentation or release gates.
 
 ---
@@ -133,3 +140,128 @@
 - [ ] Run `uv run pytest -q` and require zero failures.
 - [ ] Run `git diff --check`, verify no Task8 files changed, and commit the complete trust hardening.
 
+---
+
+## Approved security amendment implementation
+
+The following phases supersede Tasks 1-7 wherever those tasks allowed a private
+key in the same process as external execution. Existing tests remain regression
+coverage; amendment work proceeds through new public-seam RED/GREEN slices.
+
+### Amendment A: Encrypted authority and signer input boundary
+
+**Files:**
+- Modify: `src/code_security/evaluation/execution_attestation.py`
+- Modify: `src/code_security/evaluation/cli.py`
+- Test: `tests/unit/test_eval_execution_attestation.py`
+- Test: `tests/e2e/test_eval_cli.py`
+
+**Interfaces:**
+- Changes: `initialize_authority(key_dir, passphrase_source) -> AuthorityPaths` writes encrypted PKCS8.
+- Changes: `load_private_authority(path, passphrase_source) -> PrivateExecutionAuthority` accepts only a validated TTY or numeric FD source.
+- Produces: `PassphraseSource.from_fd(fd: int)` and `PassphraseSource.from_tty()`.
+
+- [ ] RED: reject raw private keys, argv/env/stdin-pipe passphrases, unopened or non-numeric descriptors, descriptors without `FD_CLOEXEC`, non-TTY getpass, inherited child descriptors, unsafe/mutated encrypted key files, and wrong passphrases.
+- [ ] GREEN: use bounded descriptor-pinned PKCS8 reads and `BestAvailableEncryption`; clear passphrase byte buffers where Python permits and never serialize or echo them.
+- [ ] Verify init/signing commands load the private key only after all subprocess work is complete.
+- [ ] Run authority unit/E2E tests, Ruff, mypy, and commit this slice.
+
+### Amendment B: Immutable runner identity and authority approval
+
+**Files:**
+- Create: `src/code_security/evaluation/runner_identity.py`
+- Modify: `src/code_security/evaluation/external_adapter.py`
+- Modify: `src/code_security/evaluation/cli.py`
+- Test: `tests/unit/test_eval_runner_identity.py`
+- Test: `tests/e2e/test_eval_cli.py`
+
+**Interfaces:**
+- Produces: `compute_runner_identity(config, model_profile, execution_profile, sandbox) -> RunnerIdentity`.
+- Produces: `approve_runner(identity, authority) -> RunnerApproval`.
+- Produces: `verify_runner_approval(approval, trusted_authority, recomputed_identity) -> VerifiedRunnerApproval`.
+
+- [ ] RED: executable/cwd/config/dependency symlink, hardlink, mutation, size-overrun, profile drift, sandbox-profile drift, wrong authority, copied approval, and self-labelled fake runner all fail.
+- [ ] RED: candidate/reference tracks may use different approved runner identities under the same authority; mixed authorities fail.
+- [ ] GREEN: descriptor-pin and hash executable bytes plus immutable trees/config/dependencies, model/execution identity, protocol/runner version, sandbox backend/profile/probe, and allowed env names without secret values.
+- [ ] Add `runner approve`; compute identity and complete the sandbox probe before opening the encrypted private key.
+- [ ] Run runner identity/CLI tests, Ruff, mypy, and commit this slice.
+
+### Amendment C: Authorizing evaluation sandbox and lifecycle proof
+
+**Files:**
+- Modify: `src/code_security/adapters/agent_sandbox.py`
+- Modify: `src/code_security/evaluation/external_adapter.py`
+- Test: `tests/unit/test_agent_sandbox.py`
+- Test: `tests/integration/test_eval_external_adapter.py`
+
+**Interfaces:**
+- Produces: strict evaluation `SandboxSpec` denied roots and `SandboxProof`.
+- Changes: `ExternalJsonAdapter` receives a verified runner approval and sandbox launcher for authorizing execution.
+- Produces: bounded `ProcessLifecycleEvidence` for every transcript record.
+
+- [ ] RED: probes catch readable authority key/dir, readable packaged gold/fixture file or directory, parent argv/process-info or macOS sysctl access, outside writes, and non-endpoint network.
+- [ ] RED: Linux share-net, unsandboxed mode, unavailable/failed probes, escaped descendants, retained pipes, and incomplete reap evidence remain diagnostic-only.
+- [ ] GREEN: render explicit macOS denies even below a broader allowed read root; use isolated Linux network only; stage only opaque runner/repository/work paths; never expose packaged evaluation assets.
+- [ ] GREEN: unconditionally kill/reap the complete process group/namespace and drain bounded I/O on every exit path before producing lifecycle evidence.
+- [ ] Run sandbox/Adapter tests on available platforms plus deterministic renderer/negative tests for the other platform; Ruff, mypy, and commit.
+
+### Amendment D: Random outward anchor and host-only binding
+
+**Files:**
+- Modify: `src/code_security/evaluation/external_adapter.py`
+- Test: `tests/integration/test_eval_external_adapter.py`
+
+**Interfaces:**
+- Changes: Adapter-visible packet contains fresh `taskId` and `anchorId`, plus non-authority placement data only.
+- Changes: host transcript binds random IDs to the internal packet/evidence identity without exposing that mapping.
+
+- [ ] RED: enumerate every packaged task/tree/fixture/cluster/packet/suite/evidence ID and digest and prove none appears in any outward request recursively.
+- [ ] RED: repeated identical task invocations receive distinct cryptographically random task and anchor IDs; responses cannot swap either binding.
+- [ ] GREEN: replace `evidenceAnchor.sha256` with random `anchorId`, offset, and length; retain stable identity and digest data only in host-side normalized transcript evidence.
+- [ ] Run Adapter privacy tests, Ruff, mypy, and commit.
+
+### Amendment E: Unsigned run then isolated post-run attestation
+
+**Files:**
+- Modify: `src/code_security/evaluation/bundle_attestation.py`
+- Modify: `src/code_security/evaluation/cli.py`
+- Test: `tests/unit/test_eval_bundle_attestation.py`
+- Test: `tests/e2e/test_eval_cli.py`
+
+**Interfaces:**
+- Removes: `--attestation-private-key` from `run` and `baseline refresh`.
+- Produces: `execution attest --source BUNDLE --runner-approval APPROVAL --purpose candidate_execution|reference_execution`.
+
+- [ ] RED: run/refresh reject every private-key/passphrase argument and seal only unsigned diagnostics; injected/fake/conformance/unsandboxed/unapproved executions cannot be attested.
+- [ ] RED: post-run signer test proves no Adapter import/start, verifies source sealing, full transcript/lifecycle/sandbox proof, runner approval and recomputed identity, then binds source bundle ID and approval ID/digest.
+- [ ] GREEN: signer safely reads executable/tree/config only as data, opens the encrypted private key last, and seals a new attested bundle without modifying the diagnostic source.
+- [ ] Change baseline approval to accept only separately attested `reference_execution` and to perform no Adapter work.
+- [ ] Run bundle/CLI tests, Ruff, mypy, and commit.
+
+### Amendment F: Aggregate runner-approval and installation-anchor binding
+
+**Files:**
+- Modify: `src/code_security/evaluation/qualification_receipt.py`
+- Modify: `src/code_security/config.py`
+- Modify: `tests/support/qualification_suite.py`
+- Test: `tests/integration/test_qualification_receipt.py`
+- Test: `tests/unit/test_config_qualification.py`
+
+**Interfaces:**
+- Changes: aggregate receipt lists the complete sorted set of `{runnerApprovalId, runnerApprovalDigest}`.
+- Changes: every one of 49 evidence bundles must chain through one installation authority and one listed approved runner, while candidate/reference runner identities may differ.
+
+- [ ] RED: omitted/unknown/duplicate approval, approval digest drift, same runner self-label, mixed authority, authority rotation, copied execution signature, and perfect conformance/fake matrices cannot authorize.
+- [ ] GREEN: reopen 49 bundles, verify each runner approval and execution/reference approval, recompute the exact approval set, and bind it into the aggregate receipt and AppConfig authorization.
+- [ ] Preserve the existing scanner/control absolute gates, 25-cell matrix, 49-bundle count, baseline/canary/power checks, and agentic zero-policy.
+- [ ] Run receipt/config tests, Ruff, mypy, and commit.
+
+### Amendment G: Final fail-closed gates
+
+**Files:**
+- Test: all evaluation, sandbox, config, and repository suites.
+
+- [ ] Run encrypted-key, runner-approval, sandbox-probe, opaque-request, lifecycle, bundle-attestation, receipt-rotation, CLI, and AppConfig exploit tests.
+- [ ] Run all Task7 exact qualification/evaluation tests without network or real secrets.
+- [ ] Run `uv run ruff check src tests`, `uv run mypy src/code_security`, and `uv run pytest -q` with zero failures.
+- [ ] Run `git diff --check`; confirm no Task8, README, release, or publication file changed; commit the amendment implementation separately from this design commit.
