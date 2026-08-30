@@ -68,14 +68,14 @@ def test_foreground_cli_returns_partial_and_cross_process_show_reads_sealed_refs
     assert lines[0]["status"] == "queued"
     assert lines[1]["status"] == "completed_partial"
     assert lines[1]["terminalReason"] == "SEMGREP_UNAVAILABLE"
-    assert len(lines[1]["artifacts"]) == 5
+    assert len(lines[1]["artifacts"]) == 6
 
     status = _run(config, "scans", "status", scan_id)
     shown = _run(config, "scans", "show", scan_id)
     assert status.returncode == 0
     assert json.loads(status.stdout)["status"] == "completed_partial"
     assert shown.returncode == 0
-    assert len(json.loads(shown.stdout)["artifacts"]) == 5
+    assert len(json.loads(shown.stdout)["artifacts"]) == 6
 
 
 def test_deep_cli_runs_the_shared_engine_and_seals_truthful_partial(
@@ -92,17 +92,11 @@ def test_deep_cli_runs_the_shared_engine_and_seals_truthful_partial(
     lines = [json.loads(line) for line in result.stdout.splitlines()]
     assert lines[0]["status"] == "queued"
     assert lines[1]["status"] == "completed_partial"
-    manifest_ref = next(
-        item for item in lines[1]["artifacts"] if item["kind"] == "manifest"
-    )
+    manifest_ref = next(item for item in lines[1]["artifacts"] if item["kind"] == "manifest")
     manifest = json.loads(
-        (
-            tmp_path
-            / "state"
-            / "scans"
-            / lines[0]["scanId"]
-            / manifest_ref["path"]
-        ).read_text(encoding="utf-8")
+        (tmp_path / "state" / "scans" / lines[0]["scanId"] / manifest_ref["path"]).read_text(
+            encoding="utf-8"
+        )
     )
     assert manifest["mode"] == "deep"
 

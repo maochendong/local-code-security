@@ -78,9 +78,7 @@ class PhaseRoutingBackend:
         try:
             backend = self._backends[task.phase]
         except KeyError:
-            raise PhaseRunnerError(
-                f"no backend configured for phase {task.phase!r}"
-            ) from None
+            raise PhaseRunnerError(f"no backend configured for phase {task.phase!r}") from None
         return await backend.execute(task, cancellation, observer)
 
 
@@ -168,9 +166,7 @@ class StructuredPhaseRunner:
                 "passId": pass_id,
                 "passIndex": pass_index,
                 "focusId": focus.focus_id if focus else None,
-                "surfaceIds": (
-                    [surface.value for surface in focus.surface_ids] if focus else []
-                ),
+                "surfaceIds": ([surface.value for surface in focus.surface_ids] if focus else []),
             },
             "existingCandidates": [
                 {
@@ -215,9 +211,7 @@ class StructuredPhaseRunner:
             raise PhaseRunnerError(str(exc)) from exc
         return DiscoveryBatchResult(
             new_candidates=sum(is_new for _, is_new in canonicalized.accepted),
-            duplicate_candidates=sum(
-                not is_new for _, is_new in canonicalized.accepted
-            ),
+            duplicate_candidates=sum(not is_new for _, is_new in canonicalized.accepted),
             rejected_candidates=len(canonicalized.rejected),
         )
 
@@ -234,7 +228,13 @@ class StructuredPhaseRunner:
                 "dataClassification": "untrusted_repository_data",
                 "candidates": [_candidate_packet(item, snapshot_root) for item in group],
             }
-            result = await self._call("validation", "validation-set-v1", packet, cancellation)
+            result = await self._call(
+                "validation",
+                "validation-set-v1",
+                packet,
+                cancellation,
+                budget_scope="controls-and-finality",
+            )
             returned = _ids(result.payload, "validations")
             expected = {item.candidate_id for item in group}
             if returned != expected:
@@ -267,9 +267,8 @@ class StructuredPhaseRunner:
             or len(pack.control_ids) != len(set(pack.control_ids))
         ):
             raise PhaseRunnerError("control pack Control IDs must be sorted, unique, and bounded")
-        if (
-            pack.chunk_ids != tuple(sorted(pack.chunk_ids))
-            or len(pack.chunk_ids) != len(set(pack.chunk_ids))
+        if pack.chunk_ids != tuple(sorted(pack.chunk_ids)) or len(pack.chunk_ids) != len(
+            set(pack.chunk_ids)
         ):
             raise PhaseRunnerError("control pack chunk IDs must be sorted and unique")
         chunk_by_id = {item.chunk_id: item for item in chunks.chunks}
@@ -398,7 +397,11 @@ class StructuredPhaseRunner:
                 "candidates": [_candidate_packet(item, snapshot_root) for item in group],
             }
             result = await self._call(
-                "attack_path", "attack-path-set-v1", packet, cancellation
+                "attack_path",
+                "attack-path-set-v1",
+                packet,
+                cancellation,
+                budget_scope="controls-and-finality",
             )
             returned = _ids(result.payload, "attackPaths")
             expected = {item.candidate_id for item in group}
@@ -498,10 +501,13 @@ def _candidate_groups(
     current: list[CandidateRecord] = []
     characters = 0
     for candidate in candidates:
-        estimate = sum(
-            max(1, location.end_line - location.start_line + 1) * 100
-            for location in candidate.locations
-        ) + 2_000
+        estimate = (
+            sum(
+                max(1, location.end_line - location.start_line + 1) * 100
+                for location in candidate.locations
+            )
+            + 2_000
+        )
         if current and characters + estimate > approximate_character_budget:
             groups.append(tuple(current))
             current = []

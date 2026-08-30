@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import tempfile
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -23,6 +24,18 @@ from code_security.adapters.semgrep import SemgrepError, SemgrepRunResult
 from code_security.application.agent_tools import AgentPhaseContext
 from code_security.application.candidates import CandidateLedger, ValidationDisposition
 from code_security.application.contracts import ContractBundle, build_contract_bundle
+from code_security.application.control_assessment import (
+    ControlAssessmentContext,
+    ControlAssessmentError,
+    ControlAssessmentPack,
+    ControlAssessmentStrategy,
+    ControlEvidenceLocation,
+    ControlObservation,
+    ControlObservationRejection,
+    build_control_packs,
+)
+from code_security.application.control_catalog import resolve_control_applicability
+from code_security.application.control_projection import project_control_coverage
 from code_security.application.discovery import (
     DiscoveryContext,
     DiscoveryStrategy,
@@ -31,9 +44,11 @@ from code_security.application.discovery import (
     StandardDiscoveryStrategy,
     candidate_risk_surface,
 )
+from code_security.application.model_budget import BudgetScopeRegistry
 from code_security.application.model_phases import StructuredPhaseRunner
 from code_security.application.scan_ledger import NullScanLedgerSink, ScanLedgerSink
 from code_security.application.static_analysis import ingest_semgrep_result
+from code_security.config import ControlConfig, ModelProfile
 from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.resources import ResourceRegistry
 from code_security.domain import (
@@ -51,6 +66,13 @@ from code_security.domain import (
     ScanPhase,
     ScanStatus,
     SurfaceCoverage,
+)
+from code_security.domain.budget import ResourceCapacityRequest
+from code_security.domain.controls import (
+    ControlApplicabilitySnapshot,
+    ControlCatalog,
+    ControlCoverageSnapshot,
+    ControlProfileDecision,
 )
 from code_security.domain.errors import BudgetExceeded
 
@@ -107,6 +129,7 @@ class ScanOutcome:
     started_at: datetime
     completed_at: datetime
     discovery: DiscoverySummary | None = None
+    control_coverage: ControlCoverageSnapshot | None = None
 
 
 class ScanEngine:
@@ -124,6 +147,11 @@ class ScanEngine:
         staged_submission_count: Callable[[], int] | None = None,
         ledger_sink: ScanLedgerSink | None = None,
         discovery_strategy: DiscoveryStrategy | None = None,
+        control_catalog: ControlCatalog | None = None,
+        control_config: ControlConfig | None = None,
+        budget_scopes: BudgetScopeRegistry | None = None,
+        phase_profiles: Mapping[str, ModelProfile] | None = None,
+        agent_backed_phases: frozenset[str] = frozenset(),
     ) -> None:
         self.phases = phases
         self.semgrep = semgrep
@@ -134,6 +162,15 @@ class ScanEngine:
         self._staged_submission_count = staged_submission_count or (lambda: 0)
         self.ledger_sink = ledger_sink or NullScanLedgerSink()
         self.discovery_strategy = discovery_strategy or StandardDiscoveryStrategy()
+        self.control_catalog = control_catalog
+        self.control_config = control_config
+        self.budget_scopes = budget_scopes
+        self.phase_profiles = dict(phase_profiles or {})
+        self.agent_backed_phases = frozenset(agent_backed_phases)
+        if (control_catalog is None) is not (control_config is None):
+            raise ValueError("control catalog and configuration must be supplied together")
+        if control_catalog is not None and budget_scopes is None:
+            raise ValueError("control-enabled engine requires a budget scope registry")
 
     async def run(
         self,
@@ -168,6 +205,13 @@ class ScanEngine:
         phase_error: BaseException | None = None
         threat_model: Mapping[str, Any] = {}
         discovery_summary: DiscoverySummary | None = None
+        control_applicability: ControlApplicabilitySnapshot | None = None
+        control_observations: tuple[ControlObservation, ...] = ()
+        control_rejected: tuple[ControlObservationRejection, ...] = ()
+        control_assessment_failed = False
+        control_hold_active = False
+        control_budget_diagnostics: Mapping[str, Any] | None = None
+        control_observations_recorded = False
         try:
             _raise_if_cancelled(cancellation)
             observe(ScanPhase.INVENTORY)
@@ -226,12 +270,16 @@ class ScanEngine:
                     snapshot_root,
                     cancellation,
                 )
-                await asyncio.to_thread(
+                static_ingest = await asyncio.to_thread(
                     ingest_semgrep_result,
                     static_result,
                     scan_id=request.scan_id,
                     chunks=chunks,
                     ledger=ledger,
+                )
+                control_observations = _canonical_static_control_observations(
+                    static_ingest.control_observations,
+                    chunks,
                 )
                 _raise_if_cancelled(cancellation)
                 await asyncio.to_thread(self.ledger_sink.record_candidates, ledger)
@@ -243,54 +291,147 @@ class ScanEngine:
             if self.agent_context is not None:
                 self.agent_context.threat_model = threat_model
 
-            observe(ScanPhase.DISCOVERY)
-            batches = await asyncio.to_thread(
-                pack_review_batches,
-                chunks.chunks,
-                cancel_probe=lambda: _raise_if_cancelled(cancellation),
-            )
-            _raise_if_cancelled(cancellation)
-            discovery_summary = await self.discovery_strategy.run(
-                DiscoveryContext(
-                    scan_id=request.scan_id,
-                    inventory=inventory,
-                    chunks=chunks,
-                    batches=batches,
-                    snapshot_root=snapshot_root,
-                    threat_model=threat_model,
-                    ledger=ledger,
-                    cancellation=cancellation,
-                    phases=self.phases,
-                    on_ledger_change=lambda: asyncio.to_thread(
-                        self.ledger_sink.record_candidates, ledger
-                    ),
-                    pass_ledger=self.ledger_sink,
-                    discovery_prompt_digest=self.phases.resources.prompt(
-                        "discovery"
-                    ).sha256,
+            can_run_model_phases = True
+            if self.control_catalog is not None:
+                assert self.control_config is not None
+                assert self.budget_scopes is not None
+                control_applicability = resolve_control_applicability(
+                    self.control_catalog,
+                    inventory,
+                    chunks,
+                    self.control_config,
                 )
-            )
-            _raise_if_cancelled(cancellation)
+                control_applicability = _widen_static_control_applicability(
+                    self.control_catalog,
+                    control_applicability,
+                    control_observations,
+                )
+                control_observations = _applicable_static_observations(
+                    self.control_catalog,
+                    control_applicability,
+                    control_observations,
+                )
+                await asyncio.to_thread(
+                    self.ledger_sink.record_control_profiles,
+                    control_applicability,
+                )
+                packs = build_control_packs(
+                    self.control_catalog,
+                    control_applicability,
+                    chunks,
+                    max_controls=self.control_config.max_controls_per_pack,
+                    max_candidate_proposals=(self.control_config.max_candidate_proposals_per_pack),
+                    static_observations=control_observations,
+                )
+                try:
+                    self.budget_scopes.reserve(
+                        "controls-and-finality",
+                        _control_capacity_request(
+                            packs,
+                            known_candidates=len(ledger.candidates),
+                            default_profile=self.phases.profile,
+                            phase_profiles=self.phase_profiles,
+                            agent_backed_phases=self.agent_backed_phases,
+                        ),
+                    )
+                    control_hold_active = True
+                except BudgetExceeded as exc:
+                    phase_error = exc
+                    control_assessment_failed = True
+                    can_run_model_phases = False
+                    diagnostics = exc.details.get("budget")
+                    if isinstance(diagnostics, Mapping):
+                        control_budget_diagnostics = dict(diagnostics)
+
+            observe(ScanPhase.DISCOVERY)
+            if can_run_model_phases:
+                batches = await asyncio.to_thread(
+                    pack_review_batches,
+                    chunks.chunks,
+                    cancel_probe=lambda: _raise_if_cancelled(cancellation),
+                )
+                _raise_if_cancelled(cancellation)
+                discovery_summary = await self.discovery_strategy.run(
+                    DiscoveryContext(
+                        scan_id=request.scan_id,
+                        inventory=inventory,
+                        chunks=chunks,
+                        batches=batches,
+                        snapshot_root=snapshot_root,
+                        threat_model=threat_model,
+                        ledger=ledger,
+                        cancellation=cancellation,
+                        phases=self.phases,
+                        on_ledger_change=lambda: asyncio.to_thread(
+                            self.ledger_sink.record_candidates, ledger
+                        ),
+                        pass_ledger=self.ledger_sink,
+                        discovery_prompt_digest=self.phases.resources.prompt("discovery").sha256,
+                    )
+                )
+                _raise_if_cancelled(cancellation)
+
+                if self.control_catalog is not None:
+                    assert self.control_config is not None
+                    assert control_applicability is not None
+                    try:
+                        control_summary = await ControlAssessmentStrategy(
+                            self.phases,
+                            max_controls=self.control_config.max_controls_per_pack,
+                            max_candidate_proposals=(
+                                self.control_config.max_candidate_proposals_per_pack
+                            ),
+                        ).run(
+                            ControlAssessmentContext(
+                                catalog=self.control_catalog,
+                                applicability=control_applicability,
+                                inventory=inventory,
+                                chunks=chunks,
+                                snapshot_root=snapshot_root,
+                                ledger=ledger,
+                                scan_id=request.scan_id,
+                                cancellation=cancellation,
+                                static_observations=control_observations,
+                            )
+                        )
+                    except ModelCancelled:
+                        raise
+                    except (BudgetExceeded, ModelBackendError, ControlAssessmentError):
+                        control_assessment_failed = True
+                    else:
+                        control_observations = control_summary.observations
+                        control_rejected = control_summary.rejected
+
+            if self.control_catalog is not None:
+                await asyncio.to_thread(self.ledger_sink.record_candidates, ledger)
+                await asyncio.to_thread(
+                    self.ledger_sink.record_control_observations,
+                    control_observations,
+                    rejected=control_rejected,
+                )
+                control_observations_recorded = True
+                _raise_if_cancelled(cancellation)
 
             observe(ScanPhase.CANONICALIZATION)
-            observe(ScanPhase.VALIDATION)
-            try:
-                await self.phases.validate(ledger, snapshot_root, cancellation)
-            except BaseException:
+            if can_run_model_phases:
+                observe(ScanPhase.VALIDATION)
+                try:
+                    await self.phases.validate(ledger, snapshot_root, cancellation)
+                except BaseException:
+                    await asyncio.to_thread(self.ledger_sink.record_validations, ledger)
+                    raise
+                ledger.defer_weak_reportable()
                 await asyncio.to_thread(self.ledger_sink.record_validations, ledger)
-                raise
-            ledger.defer_weak_reportable()
-            await asyncio.to_thread(self.ledger_sink.record_validations, ledger)
-            _raise_if_cancelled(cancellation)
+                _raise_if_cancelled(cancellation)
 
-            observe(ScanPhase.ATTACK_PATH)
-            try:
-                await self.phases.attack_paths(ledger, snapshot_root, cancellation)
-            finally:
-                await asyncio.to_thread(self.ledger_sink.record_attack_paths, ledger)
-            _raise_if_cancelled(cancellation)
-            if discovery_summary.partial_reason is not None:
-                phase_error = StandardScanError(discovery_summary.partial_reason)
+                observe(ScanPhase.ATTACK_PATH)
+                try:
+                    await self.phases.attack_paths(ledger, snapshot_root, cancellation)
+                finally:
+                    await asyncio.to_thread(self.ledger_sink.record_attack_paths, ledger)
+                _raise_if_cancelled(cancellation)
+                if discovery_summary is not None and discovery_summary.partial_reason is not None:
+                    phase_error = StandardScanError(discovery_summary.partial_reason)
         except ModelCancelled:
             if snapshot_root is not None:
                 await _remove_snapshot(snapshot_root)
@@ -305,14 +446,61 @@ class ScanEngine:
             if snapshot_root is not None:
                 await _remove_snapshot(snapshot_root)
             raise
+        finally:
+            if control_hold_active:
+                assert self.budget_scopes is not None
+                self.budget_scopes.release("controls-and-finality")
 
         if inventory is None or chunks is None:
             if snapshot_root is not None:
                 await _remove_snapshot(snapshot_root)
             raise StandardScanError("inventory or semantic chunks were not safely completed")
 
+        if self.control_catalog is not None:
+            assert self.control_config is not None
+            if control_applicability is None:
+                if STANDARD_PHASE_ORDER.index(last_phase) < STANDARD_PHASE_ORDER.index(
+                    ScanPhase.THREAT_MODEL
+                ):
+                    _advance_observer(last_phase, ScanPhase.THREAT_MODEL, observe)
+                control_applicability = resolve_control_applicability(
+                    self.control_catalog,
+                    inventory,
+                    chunks,
+                    self.control_config,
+                )
+                control_applicability = _widen_static_control_applicability(
+                    self.control_catalog,
+                    control_applicability,
+                    control_observations,
+                )
+                control_observations = _applicable_static_observations(
+                    self.control_catalog,
+                    control_applicability,
+                    control_observations,
+                )
+                await asyncio.to_thread(
+                    self.ledger_sink.record_control_profiles,
+                    control_applicability,
+                )
+                control_assessment_failed = True
+            if not control_observations_recorded:
+                if STANDARD_PHASE_ORDER.index(last_phase) < STANDARD_PHASE_ORDER.index(
+                    ScanPhase.DISCOVERY
+                ):
+                    _advance_observer(last_phase, ScanPhase.DISCOVERY, observe)
+                await asyncio.to_thread(self.ledger_sink.record_candidates, ledger)
+                await asyncio.to_thread(
+                    self.ledger_sink.record_control_observations,
+                    control_observations,
+                    rejected=control_rejected,
+                )
+                control_observations_recorded = True
+
         try:
             _raise_if_cancelled(cancellation)
+            if control_assessment_failed and phase_error is None:
+                phase_error = StandardScanError("control_assessment_incomplete")
             status = (
                 ScanStatus.COMPLETED_PARTIAL
                 if phase_error is not None or _inventory_requires_partial(inventory)
@@ -322,6 +510,20 @@ class ScanEngine:
             if status is ScanStatus.COMPLETED_PARTIAL:
                 ledger.defer_incomplete(reason or "scan_incomplete")
             _require_candidate_finality(ledger)
+
+            control_coverage: ControlCoverageSnapshot | None = None
+            if self.control_catalog is not None:
+                assert control_applicability is not None
+                control_coverage = project_control_coverage(
+                    self.control_catalog,
+                    control_applicability,
+                    control_observations,
+                    ledger,
+                    scan_id=request.scan_id,
+                )
+                if not control_coverage.automatic_complete and status is ScanStatus.COMPLETED:
+                    status = ScanStatus.COMPLETED_PARTIAL
+                    reason = "control_assessment_incomplete"
 
             _advance_observer(last_phase, ScanPhase.COVERAGE, observe)
             await asyncio.to_thread(self.ledger_sink.record_validations, ledger)
@@ -341,9 +543,7 @@ class ScanEngine:
                 mode=request.mode,
             )
             _raise_if_cancelled(cancellation)
-            await asyncio.to_thread(
-                self.ledger_sink.record_file_coverage, file_coverage
-            )
+            await asyncio.to_thread(self.ledger_sink.record_file_coverage, file_coverage)
             _raise_if_cancelled(cancellation)
             if status is ScanStatus.COMPLETED_PARTIAL:
                 _partial_preconditions(
@@ -364,8 +564,11 @@ class ScanEngine:
                     if threat_model
                     else None
                 ),
-                "discovery": (
-                    discovery_summary.public_dict() if discovery_summary else None
+                "discovery": (discovery_summary.public_dict() if discovery_summary else None),
+                "controlBudgetReservation": (
+                    dict(control_budget_diagnostics)
+                    if control_budget_diagnostics is not None
+                    else None
                 ),
             }
             contracts = await asyncio.to_thread(
@@ -381,17 +584,11 @@ class ScanEngine:
                 file_coverage=file_coverage,
                 surface_coverage=surface_coverage,
                 mode=request.mode,
+                control_coverage=control_coverage,
             )
             _raise_if_cancelled(cancellation)
 
             observe(ScanPhase.REPORTS)
-            artifacts = await asyncio.to_thread(
-                artifact_store.prepare_contract,
-                manifest=contracts.manifest.payload,
-                findings=contracts.findings.payload,
-                coverage=contracts.coverage.payload,
-            )
-            _raise_if_cancelled(cancellation)
             observe(ScanPhase.FINALIZATION)
             findings_payload = contracts.findings.payload["findings"]
             if not isinstance(findings_payload, list):
@@ -402,21 +599,179 @@ class ScanEngine:
                 tuple(findings_payload),
             )
             _raise_if_cancelled(cancellation)
+            if control_coverage is not None:
+                await asyncio.to_thread(
+                    self.ledger_sink.record_control_assessments,
+                    control_coverage,
+                )
+                _raise_if_cancelled(cancellation)
+            artifacts = await asyncio.to_thread(
+                artifact_store.prepare_contract,
+                manifest=contracts.manifest.payload,
+                findings=contracts.findings.payload,
+                coverage=contracts.coverage.payload,
+                control_coverage=(
+                    contracts.control_coverage.payload
+                    if contracts.control_coverage is not None
+                    else None
+                ),
+            )
+            _raise_if_cancelled(cancellation)
             return ScanOutcome(
-                status,
-                reason,
-                inventory,
-                chunks,
-                ledger,
-                contracts,
-                artifacts,
-                started_at,
-                completed_at,
-                discovery_summary,
+                status=status,
+                terminal_reason=reason,
+                inventory=inventory,
+                chunks=chunks,
+                ledger=ledger,
+                contracts=contracts,
+                artifacts=artifacts,
+                started_at=started_at,
+                completed_at=completed_at,
+                discovery=discovery_summary,
+                control_coverage=control_coverage,
             )
         finally:
             if snapshot_root is not None:
                 await _remove_snapshot(snapshot_root)
+
+
+def _control_capacity_request(
+    packs: tuple[ControlAssessmentPack, ...],
+    *,
+    known_candidates: int,
+    default_profile: ModelProfile,
+    phase_profiles: Mapping[str, ModelProfile],
+    agent_backed_phases: frozenset[str],
+) -> ResourceCapacityRequest:
+    """Conservatively reserve control packs and centralized finality batches."""
+
+    profiles = {
+        phase: phase_profiles.get(phase, default_profile)
+        for phase in ("discovery", "validation", "attack_path")
+    }
+    attempts = {phase: profile.max_schema_retries + 1 for phase, profile in profiles.items()}
+    candidate_upper_bound = known_candidates + sum(pack.max_candidate_proposals for pack in packs)
+    finality_groups = max(1, math.ceil(candidate_upper_bound / 10))
+    logical_calls = {
+        "discovery": len(packs),
+        "validation": finality_groups,
+        "attack_path": finality_groups,
+    }
+    model_calls = sum(logical_calls[phase] * attempts[phase] for phase in logical_calls)
+    control_tokens = sum(pack.estimated_tokens for pack in packs) * attempts["discovery"]
+    finality_tokens = sum(
+        finality_groups
+        * attempts[phase]
+        * (profiles[phase].working_context - profiles[phase].max_output_tokens)
+        for phase in ("validation", "attack_path")
+    )
+    agent_tasks = sum(
+        logical_calls[phase] * attempts[phase]
+        for phase in logical_calls
+        if phase in agent_backed_phases
+    )
+    return ResourceCapacityRequest(
+        model_calls=model_calls,
+        agent_tasks=agent_tasks,
+        estimated_input_tokens=control_tokens + finality_tokens,
+    )
+
+
+def _canonical_static_control_observations(
+    observations: tuple[ControlObservation, ...],
+    chunks: ChunkIndex,
+) -> tuple[ControlObservation, ...]:
+    """Bind trusted Semgrep locations to canonical inventory/chunk digests."""
+
+    by_path: dict[str, list[Any]] = {}
+    for chunk in chunks.chunks:
+        by_path.setdefault(chunk.path, []).append(chunk)
+    result: list[ControlObservation] = []
+    for observation in observations:
+        locations: list[ControlEvidenceLocation] = []
+        for location in observation.locations:
+            containing = tuple(
+                item
+                for item in by_path.get(location.path, ())
+                if item.start_line <= location.start_line and location.end_line <= item.end_line
+            )
+            if not containing:
+                locations = []
+                break
+            selected = min(
+                containing,
+                key=lambda item: (item.end_line - item.start_line, item.chunk_id),
+            )
+            locations.append(
+                replace(
+                    location,
+                    digest=selected.digest,
+                    symbol_id=selected.symbol_id,
+                )
+            )
+        if locations:
+            result.append(replace(observation, locations=tuple(locations)))
+    return tuple(sorted(result, key=lambda item: item.observation_id))
+
+
+def _widen_static_control_applicability(
+    catalog: ControlCatalog,
+    snapshot: ControlApplicabilitySnapshot,
+    observations: tuple[ControlObservation, ...],
+) -> ControlApplicabilitySnapshot:
+    """Let trusted static evidence add scope without overriding operator disables."""
+
+    decisions = {item.profile_id: item for item in snapshot.decisions}
+    for observation in observations:
+        control = catalog.by_id.get(observation.control_id)
+        if control is None or any(decisions[item].applicable for item in control.profile_ids):
+            continue
+        eligible = tuple(
+            profile_id
+            for profile_id in control.profile_ids
+            if decisions[profile_id].source != "operator_disabled"
+        )
+        if not eligible:
+            continue
+        profile_id = eligible[0]
+        evidence = f"semgrep-control:{observation.control_id}:{observation.observation_id}"
+        material = {
+            "profileId": profile_id,
+            "applicable": True,
+            "source": "deterministic_signal",
+            "evidence": [evidence],
+            "mayProveNotApplicable": True,
+        }
+        decisions[profile_id] = ControlProfileDecision(
+            profile_id=profile_id,
+            applicable=True,
+            source="deterministic_signal",
+            evidence_reference=evidence,
+            evidence_digest=hashlib.sha256(canonical_bytes(material)).hexdigest(),
+            may_prove_not_applicable=True,
+        )
+    return ControlApplicabilitySnapshot(
+        snapshot.catalog_digest,
+        tuple(decisions[profile_id] for profile_id in sorted(decisions)),
+    )
+
+
+def _applicable_static_observations(
+    catalog: ControlCatalog,
+    applicability: ControlApplicabilitySnapshot,
+    observations: tuple[ControlObservation, ...],
+) -> tuple[ControlObservation, ...]:
+    return tuple(
+        observation
+        for observation in observations
+        if (
+            (control := catalog.by_id.get(observation.control_id)) is not None
+            and any(
+                applicability.by_profile[profile_id].applicable
+                for profile_id in control.profile_ids
+            )
+        )
+    )
 
 
 def _file_coverage(
@@ -500,8 +855,7 @@ def _surface_coverage(
                 evidence=(evidence,),
                 candidate_refs=references if disposition is CoverageDisposition.REPORTED else (),
                 reason=(
-                    f"{mode.title()} Scan reviewed {scope}; "
-                    f"terminal reason={reason or 'none'}"
+                    f"{mode.title()} Scan reviewed {scope}; terminal reason={reason or 'none'}"
                 ),
             )
         )
@@ -534,9 +888,7 @@ def _partial_preconditions(
         incomplete_candidates_not_deferred=sum(
             candidate.validation is None for candidate in ledger.candidates
         ),
-        open_baseline_surfaces=sum(
-            item.disposition is None for item in surface_coverage.surfaces
-        ),
+        open_baseline_surfaces=sum(item.disposition is None for item in surface_coverage.surfaces),
         findings_without_complete_evidence=sum(
             candidate.is_reportable and candidate.attack_path is None
             for candidate in ledger.candidates
@@ -544,8 +896,7 @@ def _partial_preconditions(
         partial_reason_present=bool(reason and reason.strip()),
         unreviewed_scope_recorded=(
             any(
-                item.disposition
-                in {FileDisposition.NOT_REVIEWED, FileDisposition.FAILED}
+                item.disposition in {FileDisposition.NOT_REVIEWED, FileDisposition.FAILED}
                 for item in file_coverage.files
             )
             or any(
@@ -560,9 +911,7 @@ def _partial_preconditions(
 
 
 def _require_candidate_finality(ledger: CandidateLedger) -> None:
-    incomplete = [
-        item.candidate_id for item in ledger.candidates if item.validation is None
-    ]
+    incomplete = [item.candidate_id for item in ledger.candidates if item.validation is None]
     if incomplete:
         raise StandardScanError("candidate finality was not established")
 

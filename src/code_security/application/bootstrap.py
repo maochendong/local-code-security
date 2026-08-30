@@ -22,6 +22,7 @@ from code_security.application.agent_backend import (
     RepositoryModelAuditObserver,
 )
 from code_security.application.agent_tools import AgentPhaseContext
+from code_security.application.control_catalog import load_bundled_control_catalog
 from code_security.application.coordinator import (
     ConcurrencyPolicy,
     InProcessTaskExecutor,
@@ -32,7 +33,7 @@ from code_security.application.discovery import (
     SerialDeepDiscoveryStrategy,
     StandardDiscoveryStrategy,
 )
-from code_security.application.model_budget import ResourceBudgetObserver
+from code_security.application.model_budget import BudgetScopedBackend, BudgetScopeRegistry
 from code_security.application.model_phases import (
     PhaseRoutingBackend,
     StructuredBackend,
@@ -60,6 +61,8 @@ _EXECUTOR_AFFINITY_VERSION = "executor-capability-v1"
 _EXECUTION_SCHEMA_NAMES = (
     "attack-path-set-v1",
     "candidate-set-v1",
+    "control-coverage-v1",
+    "control-observation-set-v1",
     "coverage-v1",
     "findings-v1",
     "scan-manifest-v1",
@@ -107,9 +110,7 @@ def _executor_affinity_digest(
             "taxonomy": resource_digests["taxonomy"],
             "controlCatalog": resource_digests["controlCatalog"],
             "agentPolicyBundle": resources.policy_bundle_digest(),
-            "schemas": {
-                name: schemas.digest(name) for name in _EXECUTION_SCHEMA_NAMES
-            },
+            "schemas": {name: schemas.digest(name) for name in _EXECUTION_SCHEMA_NAMES},
             "semgrepRules": semgrep_rules_digest,
             "semgrepAdapter": {
                 "analyzerId": ANALYZER_ID,
@@ -177,6 +178,7 @@ def build_in_process_executor(
         scan_root = Path(context.output_dir)
         budget = _persisted_resource_budget(dict(context.resource_budget))
         tracker = ResourceTracker(budget)
+        budget_scopes = BudgetScopeRegistry(tracker)
         agent_context = AgentPhaseContext()
         driver = AgentHostDriver(
             repository=repository,
@@ -188,6 +190,8 @@ def build_in_process_executor(
         backends: dict[str, StructuredBackend] = {}
         origin_labels: dict[str, str] = {}
         profile_digests: dict[str, str] = {}
+        phase_profiles: dict[str, ModelProfile] = {}
+        agent_backed_phases: set[str] = set()
         for phase in _STRUCTURED_PHASES:
             selection = config.execution.backend_for(phase)
             kind, _, name = selection.partition(":") if selection is not None else ("model", "", "")
@@ -202,7 +206,7 @@ def build_in_process_executor(
                     profile=profile,
                     backend="local_agent",
                 )
-                backends[phase] = LocalAgentBackend(
+                backend: StructuredBackend = LocalAgentBackend(
                     agent_name=name,
                     agent=agent_config,
                     profile=profile,
@@ -214,9 +218,11 @@ def build_in_process_executor(
                     lease_id=lease.lease_id,
                     generation=lease.generation,
                     max_response_bytes=config.security.max_response_bytes,
+                    budget_scopes=budget_scopes,
                     audit=audit,
                 )
                 origin_labels[phase] = "agent"
+                agent_backed_phases.add(phase)
             else:
                 profile = config.models[name] if name else config.model
                 audit = RepositoryModelAuditObserver(
@@ -227,16 +233,15 @@ def build_in_process_executor(
                     profile=profile,
                     backend="structured_model",
                 )
-                backends[phase] = StructuredModelBackend(
-                    profile, config.security, execution_observer=audit
-                )
+                backend = StructuredModelBackend(profile, config.security, execution_observer=audit)
+            backends[phase] = BudgetScopedBackend(backend, budget_scopes)
             profile_digests[phase] = _profile_digest(profile)
+            phase_profiles[phase] = profile
 
         phases = StructuredPhaseRunner(
             PhaseRoutingBackend(backends),
             config.model,
             resources=resources,
-            observer=ResourceBudgetObserver(tracker),
             origin_labels=origin_labels,
             phase_profile_digests=profile_digests,
         )
@@ -275,6 +280,11 @@ def build_in_process_executor(
                     lease.scan_id
                 ),
                 ledger_sink=RepositoryScanLedgerSink(repository, lease),
+                control_catalog=load_bundled_control_catalog(resources),
+                control_config=config.controls,
+                budget_scopes=budget_scopes,
+                phase_profiles=phase_profiles,
+                agent_backed_phases=frozenset(agent_backed_phases),
             )
             return await engine.run(
                 ScanRequest(

@@ -43,17 +43,11 @@ def _stdout_values(result: subprocess.CompletedProcess[str]) -> list[dict[str, A
 
 
 def _manifest(tmp_path: Path, values: list[dict[str, Any]]) -> dict[str, Any]:
-    reference = next(
-        item for item in values[-1]["artifacts"] if item["kind"] == "manifest"
-    )
+    reference = next(item for item in values[-1]["artifacts"] if item["kind"] == "manifest")
     return json.loads(
-        (
-            tmp_path
-            / "state"
-            / "scans"
-            / values[0]["scanId"]
-            / reference["path"]
-        ).read_text(encoding="utf-8")
+        (tmp_path / "state" / "scans" / values[0]["scanId"] / reference["path"]).read_text(
+            encoding="utf-8"
+        )
     )
 
 
@@ -66,7 +60,7 @@ def test_deep_cli_completed_uses_deep_limits_and_seals_manifest(tmp_path: Path) 
             base_url=server.base_url,
             semgrep=semgrep,
             standard_model_calls=1,
-            deep_model_calls=8,
+            deep_model_calls=10,
         )
 
         result = _run(config, "scan", str(target), "--mode", "deep")
@@ -127,13 +121,10 @@ def test_deep_cli_budget_stop_returns_partial_exit_two(tmp_path: Path) -> None:
     assert result.returncode == 2
     values = _stdout_values(result)
     assert values[-1]["status"] == "completed_partial"
-    assert values[-1]["terminalReason"] == "deep_discovery_budget_exhausted"
-    discovery = _manifest(tmp_path, values)["recipe"]["discovery"]
-    assert discovery["stopReason"] == "budget_exhausted"
-    assert [item["status"] for item in discovery["passes"]] == [
-        "completed",
-        "budget_stopped",
-    ]
+    assert values[-1]["terminalReason"] == "RESOURCE_BUDGET_EXHAUSTED"
+    recipe = _manifest(tmp_path, values)["recipe"]
+    assert recipe["discovery"] is None
+    assert recipe["controlBudgetReservation"]["dimensions"] == ["model_calls"]
 
 
 def test_standard_cli_entry_remains_one_discovery_pass(tmp_path: Path) -> None:
@@ -144,7 +135,7 @@ def test_standard_cli_entry_remains_one_discovery_pass(tmp_path: Path) -> None:
             tmp_path,
             base_url=server.base_url,
             semgrep=semgrep,
-            standard_model_calls=2,
+            standard_model_calls=4,
             deep_model_calls=1,
         )
 

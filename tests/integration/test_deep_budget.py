@@ -49,9 +49,7 @@ async def _run_scan(
 
 def _manifest(repository: SQLiteScanRepository, scan_id: str) -> dict[str, Any]:
     context = repository.get_scan_context(scan_id)
-    reference = next(
-        item for item in repository.artifacts(scan_id) if item.kind == "manifest"
-    )
+    reference = next(item for item in repository.artifacts(scan_id) if item.kind == "manifest")
     return json.loads(
         (Path(context.output_dir) / reference.relative_path).read_text(encoding="utf-8")
     )
@@ -76,9 +74,7 @@ async def test_bootstrap_runs_the_complete_deep_recipe_with_independent_limits(
             deep_input_tokens=2_000_000,
         )
 
-        config, repository, scan_id = await _run_scan(
-            config_path, target, mode="deep"
-        )
+        config, repository, scan_id = await _run_scan(config_path, target, mode="deep")
 
     record = repository.get_scan(scan_id)
     assert record.status is ScanStatus.COMPLETED
@@ -100,9 +96,7 @@ async def test_bootstrap_runs_the_complete_deep_recipe_with_independent_limits(
     assert sum(values[:1] == ["scan"] for values in semgrep_invocations(semgrep)) == 1
 
     passes = repository.scan_passes(scan_id)
-    assert [item.focus for item in passes] == [
-        item.focus_id for item in FIXED_DEEP_FOCUSES
-    ]
+    assert [item.focus for item in passes] == [item.focus_id for item in FIXED_DEEP_FOCUSES]
     assert [item.new_candidates for item in passes] == [1, 0, 0, 0, 0, 0, 0]
     assert [item.status for item in passes] == ["completed"] * 7
     progress = repository.scan_progress(scan_id)
@@ -112,11 +106,7 @@ async def test_bootstrap_runs_the_complete_deep_recipe_with_independent_limits(
     assert progress["deep_stop_reason"] == "saturated"
 
     events = repository.events_since(scan_id)
-    phase_events = [
-        item.payload["to"]
-        for item in events
-        if item.event_type == "scan.phase"
-    ]
+    phase_events = [item.payload["to"] for item in events if item.event_type == "scan.phase"]
     for phase in (
         ScanPhase.INVENTORY,
         ScanPhase.SEMANTIC_CHUNKS,
@@ -124,17 +114,10 @@ async def test_bootstrap_runs_the_complete_deep_recipe_with_independent_limits(
         ScanPhase.THREAT_MODEL,
     ):
         assert phase_events.count(phase.value) == 1
-    assert sum(
-        item.event_type == "scan.started"
-        for item in events
-    ) == 1
+    assert sum(item.event_type == "scan.started" for item in events) == 1
     started_passes = [item for item in events if item.event_type == "scan.pass_started"]
-    completed_passes = [
-        item for item in events if item.event_type == "scan.pass_completed"
-    ]
-    assert [item.payload["passId"] for item in started_passes] == [
-        item.pass_id for item in passes
-    ]
+    completed_passes = [item for item in events if item.event_type == "scan.pass_completed"]
+    assert [item.payload["passId"] for item in started_passes] == [item.pass_id for item in passes]
     assert [item.payload["newCandidates"] for item in completed_passes] == [
         item.new_candidates for item in passes
     ]
@@ -145,9 +128,7 @@ async def test_bootstrap_runs_the_complete_deep_recipe_with_independent_limits(
     assert manifest["mode"] == "deep"
     assert discovery["stopReason"] == "saturated"
     assert discovery["newCandidates"] == 1
-    assert [item["passId"] for item in discovery["passes"]] == [
-        item.pass_id for item in passes
-    ]
+    assert [item["passId"] for item in discovery["passes"]] == [item.pass_id for item in passes]
     assert [item["newCandidates"] for item in discovery["passes"]] == [
         item.new_candidates for item in passes
     ]
@@ -177,32 +158,17 @@ async def test_deep_model_call_budget_stops_before_a_third_model_request(
         _, repository, scan_id = await _run_scan(config_path, target, mode="deep")
 
     assert repository.get_scan(scan_id).status is ScanStatus.COMPLETED_PARTIAL
-    assert server.schema_names == ["threat_model_v1", "candidate_set_v1"]
+    # Applicability is known after threat modeling.  The host cannot reserve
+    # Validation/Attack capacity, so generic Deep discovery never starts.
+    assert server.schema_names == ["threat_model_v1"]
     audits = repository.model_calls(scan_id)
-    assert sum(item.status == "completed" for item in audits) == 2
-    assert audits[-1].error_code == "RESOURCE_BUDGET_EXHAUSTED"
-    passes = repository.scan_passes(scan_id)
-    assert [item.status for item in passes] == ["completed", "budget_stopped"]
-    assert passes[-1].error_code == "budget_exhausted"
-    assert repository.scan_progress(scan_id)["deep_stop_reason"] == "budget_exhausted"
-    discovery = _manifest(repository, scan_id)["recipe"]["discovery"]
-    assert discovery["stopReason"] == "budget_exhausted"
-    assert [item["status"] for item in discovery["passes"]] == [
-        "completed",
-        "budget_stopped",
-    ]
-    budget = discovery["passes"][-1]["budget"]
+    assert sum(item.status == "completed" for item in audits) == 1
+    assert repository.scan_passes(scan_id) == ()
+    recipe = _manifest(repository, scan_id)["recipe"]
+    assert recipe["discovery"] is None
+    budget = recipe["controlBudgetReservation"]
     assert budget["dimensions"] == ["model_calls"]
-    assert budget["usage"]["modelCalls"] == {"used": 2, "limit": 2}
-    budget_events = [
-        item for item in repository.events_since(scan_id)
-        if item.event_type == "scan.budget_exhausted"
-    ]
-    assert len(budget_events) == 1
-    assert budget_events[0].payload == {
-        "passId": passes[-1].pass_id,
-        "budget": budget,
-    }
+    assert budget["usage"]["modelCalls"] == {"used": 1, "limit": 2}
 
 
 @pytest.mark.asyncio
@@ -226,29 +192,14 @@ async def test_deep_input_token_budget_stops_before_discovery_network_io(
     assert server.schema_names == ["threat_model_v1"]
     audits = repository.model_calls(scan_id)
     assert sum(item.status == "completed" for item in audits) == 1
-    assert audits[-1].error_code == "RESOURCE_BUDGET_EXHAUSTED"
-    passes = repository.scan_passes(scan_id)
-    assert len(passes) == 1
-    assert passes[0].status == "budget_stopped"
-    assert passes[0].new_candidates == 0
-    assert repository.scan_progress(scan_id)["deep_stop_reason"] == "budget_exhausted"
-    discovery = _manifest(repository, scan_id)["recipe"]["discovery"]
-    assert discovery["stopReason"] == "budget_exhausted"
-    assert discovery["passes"][0]["completedBatches"] == 0
-    budget = discovery["passes"][0]["budget"]
+    assert repository.scan_passes(scan_id) == ()
+    recipe = _manifest(repository, scan_id)["recipe"]
+    assert recipe["discovery"] is None
+    budget = recipe["controlBudgetReservation"]
     assert budget["dimensions"] == ["total_input_tokens"]
     assert budget["usage"]["totalInputTokens"]["used"] == 1_999_999
     assert budget["usage"]["totalInputTokens"]["limit"] == 2_000_000
     assert budget["usage"]["totalInputTokens"]["usageAvailable"] is True
-    budget_events = [
-        item for item in repository.events_since(scan_id)
-        if item.event_type == "scan.budget_exhausted"
-    ]
-    assert len(budget_events) == 1
-    assert budget_events[0].payload == {
-        "passId": passes[0].pass_id,
-        "budget": budget,
-    }
 
 
 @pytest.mark.asyncio
@@ -266,9 +217,7 @@ async def test_bootstrap_standard_entry_remains_a_single_discovery_pass(
             deep_model_calls=32,
         )
 
-        _, repository, scan_id = await _run_scan(
-            config_path, target, mode="standard"
-        )
+        _, repository, scan_id = await _run_scan(config_path, target, mode="standard")
 
     assert repository.get_scan(scan_id).status is ScanStatus.COMPLETED
     assert server.schema_names == [
@@ -308,9 +257,7 @@ async def test_bootstrap_applies_the_configured_inventory_file_size_limit(
     )
     context = repository.get_scan_context(scan_id)
     coverage = json.loads(
-        (Path(context.output_dir) / coverage_reference.relative_path).read_text(
-            encoding="utf-8"
-        )
+        (Path(context.output_dir) / coverage_reference.relative_path).read_text(encoding="utf-8")
     )
     assert coverage["files"] == [
         {
@@ -336,9 +283,7 @@ async def test_bootstrap_fails_closed_when_target_identity_drifts_after_submissi
         check=True,
     )
     with deep_model_server(finding=False) as server:
-        config = load_config(
-            write_config(tmp_path, base_url=server.base_url, semgrep=semgrep)
-        )
+        config = load_config(write_config(tmp_path, base_url=server.base_url, semgrep=semgrep))
         repository = SQLiteScanRepository(config.state_dir / "ledger.sqlite3")
         repository.initialize(now=time.time())
         executor = build_in_process_executor(config, repository)
@@ -407,7 +352,5 @@ async def test_cross_process_takeover_uses_the_submitted_budget_not_current_limi
         ).run_until_terminal(handle.scan_id)
 
     assert record.status is ScanStatus.COMPLETED_PARTIAL
-    assert server.schema_names == ["threat_model_v1", "candidate_set_v1"]
-    assert repository.get_scan_context(handle.scan_id).resource_budget[
-        "maxModelCalls"
-    ] == 2
+    assert server.schema_names == ["threat_model_v1"]
+    assert repository.get_scan_context(handle.scan_id).resource_budget["maxModelCalls"] == 2

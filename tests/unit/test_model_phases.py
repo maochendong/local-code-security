@@ -82,9 +82,7 @@ async def _structured_request_input_tokens(
         },
     }
     request_body.update(profile.reasoning_request)
-    return await ConservativeTokenCounter().count(
-        canonical_bytes(request_body).decode("utf-8")
-    )
+    return await ConservativeTokenCounter().count(canonical_bytes(request_body).decode("utf-8"))
 
 
 def _repo(tmp_path: Path):
@@ -144,6 +142,7 @@ async def test_discovery_uses_untrusted_envelope_and_independent_task(tmp_path: 
 
     task = backend.tasks[0]
     assert task.phase == "discovery"
+    assert task.budget_scope == "default"
     assert "untrusted evidence" in task.system_prompt
     envelope = json.loads(task.user_prompt.split("INPUT_ENVELOPE_JSON:\n", 1)[1])
     assert envelope["dataClassification"] == "untrusted_repository_data"
@@ -214,6 +213,10 @@ async def test_validation_and_attack_path_require_exact_batch_coverage(tmp_path:
 
     assert ledger.candidates[0].is_reportable
     assert [task.phase for task in backend.tasks] == ["validation", "attack_path"]
+    assert [task.budget_scope for task in backend.tasks] == [
+        "controls-and-finality",
+        "controls-and-finality",
+    ]
 
 
 @pytest.mark.asyncio
@@ -433,10 +436,7 @@ async def test_control_assessment_bounds_large_candidate_index_and_dedups_omitte
         {item.path for item in chunks.chunks if item.chunk_id in pack.chunk_ids},
         ledger,
     )
-    selected_ids = {
-        item["candidateId"]
-        for item in selected_index
-    }
+    selected_ids = {item["candidateId"] for item in selected_index}
     omitted_id = next(
         candidate_id for candidate_id in sorted(raw_by_id) if candidate_id not in selected_ids
     )

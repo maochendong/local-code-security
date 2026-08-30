@@ -42,6 +42,7 @@ from code_security.adapters.model import (
 )
 from code_security.adapters.sqlite import ModelCallEntry, RepositoryError, SQLiteScanRepository
 from code_security.application.agent_tools import AgentPhaseContext, AgentToolset
+from code_security.application.model_budget import BudgetScopeRegistry
 from code_security.config import AgentConfig, ModelProfile
 from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.resources import ResourceRegistry
@@ -75,6 +76,7 @@ class LocalAgentBackend:
         lease_id: str,
         generation: int,
         max_response_bytes: int,
+        budget_scopes: BudgetScopeRegistry | None = None,
         audit: ModelExecutionObserver | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -88,6 +90,7 @@ class LocalAgentBackend:
         self._scan_id = scan_id
         self._lease_id = lease_id
         self._generation = generation
+        self._budget_scopes = budget_scopes
         self._audit = audit
         self._clock = clock
         self._token_counter = build_token_counter(
@@ -138,7 +141,10 @@ class LocalAgentBackend:
             attempts += 1
             task_id = f"task_{uuid.uuid4().hex}"
             try:
-                self._tracker.begin_agent_task()
+                if self._budget_scopes is None:
+                    self._tracker.begin_agent_task()
+                else:
+                    self._budget_scopes.begin_agent_task(task.budget_scope)
                 outcome = await self._driver.run(
                     self._run_request(
                         task,
@@ -201,8 +207,7 @@ class LocalAgentBackend:
         )
         raise LocalAgentBackendError(
             last_error.code,
-            f"agent phase {task.phase!r} failed after {attempts} task(s): "
-            f"{last_error}",
+            f"agent phase {task.phase!r} failed after {attempts} task(s): {last_error}",
         )
 
     def _run_request(
@@ -215,11 +220,7 @@ class LocalAgentBackend:
     ) -> AgentRunRequest:
         assert task.packet is not None
         context = self._context
-        if (
-            context.snapshot_root is None
-            or context.chunk_index is None
-            or context.ledger is None
-        ):
+        if context.snapshot_root is None or context.chunk_index is None or context.ledger is None:
             raise AgentStartFailed("agent phase context is not initialized")
         threat_model: Mapping[str, Any] | None = (
             None if task.phase == "threat_model" else context.threat_model
@@ -299,12 +300,8 @@ class LocalAgentBackend:
                 measured_input_tokens=model_telemetry.measured_input_tokens,
                 measured_output_tokens=model_telemetry.measured_output_tokens,
                 usage_unavailable_count=model_telemetry.usage_unavailable_count,
-                input_tokens=(
-                    model_telemetry.measured_input_tokens if available else None
-                ),
-                output_tokens=(
-                    model_telemetry.measured_output_tokens if available else None
-                ),
+                input_tokens=(model_telemetry.measured_input_tokens if available else None),
+                output_tokens=(model_telemetry.measured_output_tokens if available else None),
                 usage_available=available,
                 request_digest=sha256_bytes(canonical_bytes(task.packet or {})),
                 response_digest=outcome.payload_digest if outcome else None,

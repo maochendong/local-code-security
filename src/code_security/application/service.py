@@ -14,6 +14,9 @@ from code_security.application.coordinator import (
     TaskExecutor,
 )
 from code_security.config import AppConfig
+from code_security.contracts.canonical import canonical_sha256
+from code_security.contracts.registry import SchemaRegistry
+from code_security.contracts.resources import ResourceRegistry
 from code_security.domain import Severity
 from code_security.domain.models import require_sha256
 
@@ -72,9 +75,7 @@ class ScanSubmissionService:
         self.config = config
         self.repository = repository
         self.executor = executor
-        self.executor_affinity_digest = require_sha256(
-            executor.executor_affinity_digest
-        )
+        self.executor_affinity_digest = require_sha256(executor.executor_affinity_digest)
         policy = ConcurrencyPolicy(
             max_active_scans=self.config.scheduler.max_active_scans,
             per_target_limit=self.config.scheduler.per_target_limit,
@@ -89,6 +90,8 @@ class ScanSubmissionService:
         )
         if self.coordinator.executor_affinity_digest != self.executor_affinity_digest:
             raise ValueError("submission executor and coordinator affinity must match")
+        self.resources = ResourceRegistry()
+        self.schemas = SchemaRegistry()
 
     def submit(
         self,
@@ -103,13 +106,8 @@ class ScanSubmissionService:
     ) -> ScanHandle:
         limits = self.config.limits_for(mode)
         identity = resolve_target_identity(repository_root)
-        if (
-            expected_authorized_root is not None
-            and identity.root != expected_authorized_root
-        ):
-            raise TargetAuthorizationMismatch(
-                "repository target changed after authorization"
-            )
+        if expected_authorized_root is not None and identity.root != expected_authorized_root:
+            raise TargetAuthorizationMismatch("repository target changed after authorization")
         scan_id = f"scan-{uuid.uuid4().hex}"
         scan_output = (
             output_dir.expanduser().resolve()
@@ -120,6 +118,17 @@ class ScanSubmissionService:
             **self.config.public_recipe(),
             "executorAffinityDigest": self.executor_affinity_digest,
             "failOnSeverity": fail_on_severity.value if fail_on_severity else None,
+            "resources": {
+                **self.resources.recipe_digests(),
+                "schemas": {
+                    name: self.schemas.digest(name)
+                    for name in (
+                        "control-observation-set-v1",
+                        "control-coverage-v1",
+                    )
+                },
+                "controlProfileConfig": canonical_sha256(self.config.controls.public_dict()),
+            },
         }
         self.repository.submit(
             scan_id=scan_id,
