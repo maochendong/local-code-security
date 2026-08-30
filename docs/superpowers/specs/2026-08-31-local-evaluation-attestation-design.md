@@ -191,3 +191,128 @@ post-run command may sign it. It may support protocol and metric inspection, but
 it is permanently non-authorizing and the real-model qualification result is
 `NOT_EVALUABLE`; it can never be promoted to `benchmark_qualified` by strong
 ratios, copied signatures, a self-declared provenance field, or a test helper.
+
+## Security amendment: immutable execution capsule and delegated lifecycle permit
+
+This amendment supersedes the earlier complete-working-tree identity, process-group
+lifecycle, outward-request, and post-run-attestation wording.  It is the only
+authorizing external-execution path.  Design B, a non-exportable OS-keystore
+execution broker with container or VM process accounting, is deferred; features
+that require Design B remain diagnostic and `NOT_EVALUABLE`.
+
+### Trust assumptions and authorizing platform
+
+The installation administrator, installation Ed25519 authority, and the fixed
+`code-security` host executable are trusted.  The Adapter, model endpoint,
+repository, task content, diagnostic bundle, and every ordinary same-process test
+or injection seam are untrusted.  This design does not claim to resist an
+arbitrary malicious process acting as the trusted installation administrator;
+that stronger boundary requires Design B.
+
+Authorizing external execution is limited to macOS with the approved
+`sandbox-exec` backend, a self-contained single-process runner, and a literal
+loopback model endpoint at `127.0.0.1` or `::1` with a fixed port.  `localhost`,
+DNS names, remote endpoints, multi-process runners, Linux `--share-net`, Windows,
+unsandboxed execution, scripts whose interpreter or runtime closure is outside
+the approved capsule, and incomplete probes are permanently diagnostic.
+
+### Runner capsule is the single execution object
+
+A strict `runner-capsule-v1` manifest lists every approved asset as a sorted,
+unique relative path with its role, exact byte length, SHA-256 digest, and mode.
+Roles are limited to `entrypoint`, `module`, `config`, and `data`; exactly one
+entrypoint is required.  Absolute paths, `..`, globs, directory recursion,
+symlinks in any path component, hardlinks, devices, sockets, writable assets,
+unknown fields, and unlisted dependencies are rejected.  The authorizing
+entrypoint is a self-contained regular executable inside the capsule.
+
+Approval and execution use the same descriptor-pinned materializer.  It copies
+only manifest assets into a random stage, hashes the bytes while reading and
+writing, seals the files and directories read-only, and computes the path-
+independent runner identity from the staged logical paths, bytes, sizes, modes,
+roles, entrypoint, Adapter config, model and execution identities, protocol and
+host versions, and sandbox policy.  The stage--not the original working tree--is
+the sole object whose identity is approved, verified, and executed.  Once
+materialization completes, authorizing code never reads the original runner.
+The stage is reverified immediately before and after every invocation and before
+final sealing; any drift aborts authorization.
+
+Capsules may not include or expose the qualification authority, gold, vulnerable
+or safe fixture repositories, perfect predictions, packaged control-suite or
+task-packet trust manifests, scanner gold/task inputs, or other evaluation trust
+resources.  The host enforces explicit denied roots and strict trust-material
+keys in addition to the positive asset list.  Copying an Adapter working
+directory wholesale is forbidden.
+
+### One-shot execution permit and lifecycle evidence
+
+An authority-signed `execution-permit-v1` delegates exactly one execution to a
+fresh ephemeral Ed25519 lifecycle public key.  It binds the installation
+authority, a fixed digest-verified official host executable and version, runner
+approval and capsule identity, model and execution identity, protocol, suite,
+packet set, trials, the exact host-only task set and denominators, a random
+permit ID, and a short expiry.
+
+The permit launcher starts or `exec`s only that fixed official host; the caller
+cannot select the program receiving the lifecycle key.  The launch path verifies
+the host executable as a regular, single-link, non-symlink file through a pinned
+descriptor.  The ephemeral private key is transferred only through an anonymous
+numeric descriptor that is non-inheritable.  The official host reads it before
+constructing or starting an Adapter, closes the descriptor immediately, clears
+the mutable input buffer where the runtime permits, and never places the key in
+argv, environment, files, artifacts, logs, or child descriptors.  The
+qualification private key belongs only to the terminated launcher/signer process
+and is never alive while an Adapter is running.
+
+For each actual Adapter invocation, the host signs an ordered lifecycle record
+binding the sequence number, fresh outward task and anchor IDs, host-only task
+binding, canonical request, response, normalized-result and telemetry digests,
+stage pre/post digests, sandbox proof, and direct-process start, exit, and status.
+Failures retain their denominators and receive failure records.  A final signed
+lifecycle receipt binds the ordered record root, exact expected and actual task
+sets, zero unfinished calls, final stage digest, and completed process cleanup.
+
+The macOS authorizing profile denies `fork`, `posix_spawn`, child creation, and
+`setsid`, so the waited direct process is the only Adapter process.  Independent
+probe assertions cover each operation plus authority/gold/fixture read and
+directory listing, parent argv and sysctl/process information, writes outside
+work, other loopback ports, and all non-loopback network access.  A probe that
+does not execute every assertion is a failure; a process group alone is never
+lifecycle proof.
+
+Diagnostic bundles contain the signed permit, ephemeral public key, bounded
+digest-only lifecycle records, and final receipt, but no private material or raw
+request/response.  Post-run attestation accepts only this complete chain.  It
+verifies the sealed source, staged capsule identity, runner approval, permit,
+every ordered signature and task denominator, sandbox and cleanup proof, then
+atomically consumes the permit ID from an installation-local one-shot ledger
+before opening the qualification private key last.  A public or injected
+diagnostic JSON document, reused permit, incomplete transcript, fake executor,
+or conformance handler cannot be signed.
+
+### Strict outward protocol
+
+Authorizing execution uses strict `code-security-eval-adapter/v2` requests and
+Adapter config v3.  The request is an allowlist containing only fresh random
+run, task and anchor handles, evaluation kind and result schema, necessary
+generation parameters, and the task context.  Benchmark protocol, corpus, suite,
+fixture, tree, cluster, packet, evidence, model, tokenizer, chat-template,
+runner-approval, permit, and internal task-binding identifiers or digests are
+never sent.  Responses are rebound through the host-only random-to-internal map.
+Repeated execution of the same internal task uses unrelated random handles.
+
+### Versioning and failure behavior
+
+Runner approvals advance to v2 and bind `runner-capsule-v1`; lifecycle and
+execution attestations advance to v2; aggregate receipts advance to v2.  All 49
+evidence bundles must verify under the installation authority while independently
+binding their runner approval, one-shot permit, and lifecycle receipt.  Candidate
+and reference runners may differ.
+
+Version-1 approvals, execution attestations, aggregate receipts, and Adapter v2
+configurations remain inspectable only as legacy diagnostics and require fresh
+approval and execution for qualification.  AppConfig authorizes only an aggregate
+v2 receipt under its pinned installation authority.  Key rotation invalidates all
+old evidence without fallback.  Failure in an authorizing invocation never
+silently downgrades to diagnostic; diagnostic execution occurs only when the user
+explicitly requests it.

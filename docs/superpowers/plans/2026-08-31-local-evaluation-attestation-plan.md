@@ -265,3 +265,154 @@ coverage; amendment work proceeds through new public-seam RED/GREEN slices.
 - [ ] Run all Task7 exact qualification/evaluation tests without network or real secrets.
 - [ ] Run `uv run ruff check src tests`, `uv run mypy src/code_security`, and `uv run pytest -q` with zero failures.
 - [ ] Run `git diff --check`; confirm no Task8, README, release, or publication file changed; commit the amendment implementation separately from this design commit.
+
+## Approved immutable-capsule amendment
+
+This amendment supersedes Amendments B-E where they identify or copy a complete
+working directory, rely on process-group cleanup, expose stable protocol identity,
+or allow post-run signing of an otherwise publicly constructible diagnostic
+document.  Design A below is the only Task 7 authorizing implementation.  Design
+B (an OS-keystore execution broker with container or VM accounting) is future
+work and is not implemented in this plan.
+
+### Global frozen conditions
+
+- The staged capsule is the only identity, approval, and execution object.
+  Materialization and execution never return to the original runner tree.
+- The execution-permit launcher starts or `exec`s only the fixed, digest-bound
+  official host.  It never passes the lifecycle-key descriptor to a
+  caller-selected program.
+- The lifecycle descriptor is numeric, anonymous, non-inheritable, read and
+  closed by the official host before Adapter construction, and its mutable bytes
+  are cleared where Python permits.  It is never inherited by a child.
+- Authorizing wire requests use a strict allowlist and expose no stable evaluation
+  or model identity.  Unknown request fields are rejected.
+- Authorizing failure never falls back to diagnostic.  Only an explicit
+  diagnostic command or mode may produce diagnostic evidence.
+- The sole authorizing platform is macOS, a literal loopback endpoint, and a
+  self-contained single-process capsule.  Every wider platform or execution
+  shape is diagnostic and `NOT_EVALUABLE`.
+
+### Amendment H: Strict runner capsule and snapshot approval
+
+**Files:**
+- Modify: `src/code_security/evaluation/runner_identity.py`
+- Modify: `src/code_security/evaluation/external_adapter.py`
+- Modify: `src/code_security/evaluation/cli.py`
+- Test: `tests/unit/test_eval_runner_identity.py`
+- Test: `tests/integration/test_eval_external_adapter.py`
+- Test: `tests/e2e/test_eval_cli.py`
+
+**Public seams:**
+- Produces: strict `RunnerCapsuleManifest.from_mapping()` and canonical mapping.
+- Produces: `materialize_runner_capsule(manifest, source_root, stage_root)`.
+- Changes: `compute_runner_identity` accepts only a materialized capsule.
+- Changes: `runner approve` and authorizing execution use the same materializer.
+
+- [ ] RED: mutate the original during and after materialization; replace a staged
+  asset; supply missing, duplicate, unordered, escaped, symlinked, hardlinked,
+  writable, oversized, or undeclared assets; prove the original is never read
+  after the stage is sealed.
+- [ ] RED: explicitly or indirectly include authority, gold, fixture repositories,
+  perfect predictions, packaged control-suite/task-packet trust resources, or
+  scanner task/gold input and require rejection.
+- [ ] GREEN: descriptor-pin and hash-copy the exact positive asset list, seal the
+  stage, compute a path-independent identity from that stage, and reverify it
+  before/after every call and final sealing.
+- [ ] GREEN: reject executable symlinks and symlink path components; allow only a
+  self-contained regular single-link entrypoint for authorizing execution.
+
+### Amendment I: One-shot permit launcher and lifecycle signatures
+
+**Files:**
+- Modify: `src/code_security/evaluation/execution_attestation.py`
+- Modify: `src/code_security/evaluation/bundle_attestation.py`
+- Modify: `src/code_security/evaluation/runner.py`
+- Modify: `src/code_security/evaluation/cli.py`
+- Test: `tests/unit/test_eval_execution_attestation.py`
+- Test: `tests/unit/test_eval_bundle_attestation.py`
+- Test: `tests/integration/test_eval_runner_fake.py`
+- Test: `tests/e2e/test_eval_cli.py`
+
+**Public seams:**
+- Produces: authority-signed `ExecutionPermit` and one-shot permit ledger.
+- Produces: fixed-host `launch_authorizing_run(...)` with an anonymous lifecycle
+  key descriptor and no caller-selected executable.
+- Produces: strict `LifecycleRecord` and `LifecycleReceipt` verification.
+- Changes: `execution attest` accepts only a fully signed, unconsumed lifecycle.
+
+- [ ] RED: a public perfect diagnostic, injected handler, fake executor, copied or
+  replayed permit, wrong host/capsule/approval/profile/protocol/suite/packet/trial,
+  expired permit, missing/duplicate/out-of-order call, unfinished call, and
+  denominator drift cannot be attested.
+- [ ] RED: launcher cannot target an arbitrary executable; host path symlink,
+  hardlink, byte mutation, wrong digest, inherited descriptor, or Adapter start
+  before descriptor close fails.
+- [ ] GREEN: authority signs a short-lived one-shot delegation to a fresh
+  lifecycle key; the terminated launcher delivers it only to the fixed verified
+  host; the host signs every completed or failed invocation and one final receipt.
+- [ ] GREEN: post-run verification consumes the permit ID atomically before
+  loading the qualification private key last; artifacts remain digest-only.
+
+### Amendment J: No-descendant macOS sandbox and local endpoint
+
+**Files:**
+- Modify: `src/code_security/adapters/agent_sandbox.py`
+- Modify: `src/code_security/evaluation/external_adapter.py`
+- Test: `tests/unit/test_agent_sandbox.py`
+- Test: `tests/integration/test_eval_external_adapter.py`
+
+**Public seams:**
+- Changes: authorizing `SandboxSpec` is macOS, no-fork, literal-loopback only.
+- Changes: `SandboxProof` records every independent probe assertion.
+
+- [ ] RED: independently attempt fork, posix_spawn, child creation, setsid,
+  authority/gold/fixture read and list, parent argv/sysctl/process inspection,
+  outside write, another loopback port, and non-loopback network.  An unexecuted
+  assertion fails rather than being inferred from an exit code.
+- [ ] RED: `localhost`, DNS, remote endpoints, Linux share-net, unsandboxed,
+  multiprocess and script/interpreter runners never authorize.
+- [ ] GREEN: render deny-before-broader-allow macOS rules, wait and reap the only
+  direct process, drain bounded I/O, and bind the complete proof to each lifecycle
+  record.
+
+### Amendment K: Strict private outward protocol
+
+**Files:**
+- Modify: `src/code_security/evaluation/external_adapter.py`
+- Modify: `src/code_security/evaluation/run_inputs.py`
+- Test: `tests/integration/test_eval_external_adapter.py`
+
+**Public seams:**
+- Produces: strict `code-security-eval-adapter/v2` request and config v3.
+- Changes: host-only mappings rebind random outward identities to internal tasks.
+
+- [ ] RED: recursively enumerate packaged corpus/suite/fixture/tree/cluster/packet/
+  evidence/model/tokenizer/chat-template/protocol/approval/permit identities and
+  prove none occurs in outward requests; reject every unknown outward key.
+- [ ] RED: repeated identical invocations have unrelated random run, task and
+  anchor handles and cannot exchange responses.
+- [ ] GREEN: transmit only the allowlisted task context and necessary generation
+  controls; keep all qualification bindings in the host transcript and permit.
+
+### Amendment L: Versioned qualification migration and final gates
+
+**Files:**
+- Modify: `src/code_security/evaluation/qualification_receipt.py`
+- Modify: `src/code_security/config.py`
+- Modify: `tests/support/qualification_suite.py`
+- Test: `tests/integration/test_qualification_receipt.py`
+- Test: `tests/unit/test_config_qualification.py`
+- Test: `tests/e2e/test_eval_cli.py`
+
+- [ ] RED: legacy v1 approval/attestation/aggregate, mixed permits, omitted or
+  repeated lifecycle chains, authority rotation, and perfect legacy evidence
+  remain non-authorizing across all 49 reopened bundles.
+- [ ] GREEN: require runner approval v2, capsule v1, lifecycle/execution
+  attestation v2 and aggregate receipt v2 under the one AppConfig authority;
+  candidate and reference runners may remain distinct.
+- [ ] Run the original three-P0/two-P1 exploit reproduction suite, Task 7 exact
+  gates, Ruff, mypy, and the complete no-network test suite.
+- [ ] Confirm only the two engineering design documents changed in the design
+  commit; commit the implementation separately and do not modify Task 8,
+  README, release, or publication files.
