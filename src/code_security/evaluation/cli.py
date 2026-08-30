@@ -8,11 +8,24 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, cast
 
+from .bundle_attestation import (
+    EXECUTION_TRANSCRIPT_DOCUMENT,
+    attest_reference_approval,
+    attest_run_material,
+    verify_execution_attestation,
+)
 from .bundles import EvalBundleError, EvalBundleStore, VerifiedEvalBundle, verify_bundle
 from .control_scorer import ControlGoldFixture
+from .execution_attestation import (
+    TrustedExecutionAuthority,
+    initialize_authority,
+    load_private_authority,
+    load_trusted_authority,
+)
 from .external_adapter import (
     ExternalAgenticExecutor,
     ExternalCoreExecutor,
+    ExternalExecutionTranscript,
     ExternalJsonAdapter,
     ExternalScannerExecutor,
 )
@@ -66,10 +79,12 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="execute a real evaluation adapter")
     run.add_argument("track", choices=tuple(_RUN_IDENTITIES))
     run.add_argument("--store", type=Path, default=Path("eval-bundles"))
+    run.add_argument("--attestation-private-key", type=Path)
     _add_external_execution_arguments(run)
 
     verify = commands.add_parser("verify", help="verify a sealed evaluation bundle")
     verify.add_argument("bundle", type=Path)
+    _add_trusted_authority_arguments(verify, required=False)
 
     qualify = commands.add_parser(
         "qualify", help="qualify a candidate against an approved baseline snapshot"
@@ -79,6 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     qualify.add_argument("--store", type=Path)
     qualify.add_argument("--evaluated-at")
     qualify.add_argument("--bootstrap-iterations", type=int, default=10_000)
+    _add_trusted_authority_arguments(qualify, required=False)
 
     qualify_suite = commands.add_parser(
         "qualify-suite",
@@ -88,6 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     qualify_suite.add_argument("--store", type=Path)
     qualify_suite.add_argument("--evaluated-at")
     qualify_suite.add_argument("--bootstrap-iterations", type=int, default=10_000)
+    _add_trusted_authority_arguments(qualify_suite, required=False)
 
     baseline = commands.add_parser("baseline", help="manage reference baselines")
     baseline_commands = baseline.add_subparsers(dest="baseline_command", required=True)
@@ -97,6 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     refresh.add_argument("--allow-reference-network", action="store_true")
     refresh.add_argument("--store", type=Path, default=Path("eval-bundles"))
     refresh.add_argument("--track", choices=("core", "agentic"))
+    refresh.add_argument("--attestation-private-key", type=Path)
     _add_external_execution_arguments(refresh)
 
     approve = baseline_commands.add_parser(
@@ -107,6 +125,14 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--approved-at")
     approve.add_argument("--approved-by", default="manual-review")
     approve.add_argument("--observed-canary-digest", required=True)
+    approve.add_argument("--attestation-private-key", type=Path)
+
+    authority = commands.add_parser("authority", help="manage local evaluation trust")
+    authority_commands = authority.add_subparsers(dest="authority_command", required=True)
+    authority_init = authority_commands.add_parser(
+        "init", help="create a local Ed25519 qualification authority"
+    )
+    authority_init.add_argument("--key-dir", type=Path, required=True)
     return parser
 
 
@@ -121,19 +147,43 @@ def main(
     try:
         if arguments.command == "run":
             return _run(arguments, run_handler)
+        if arguments.command == "authority":
+            return _authority_init(arguments)
         if arguments.command == "verify":
             verified = verify_bundle(arguments.bundle)
+            trusted_authority = _optional_trusted_authority(arguments)
             verified_bundle_id = verified.bundle_id
             verified_path = verified.path
             if verified.manifest.get("bundleKind") == "qualification":
                 if "aggregate-qualification.json" in verified.documents:
-                    receipt = verify_aggregate_qualification_receipt(arguments.bundle)
+                    receipt = verify_aggregate_qualification_receipt(
+                        arguments.bundle,
+                        trusted_authority=trusted_authority,
+                    )
                     verified_bundle_id = receipt.bundle_id
                     verified_path = receipt.path
                 elif "qualification.json" in verified.documents:
                     component = verify_qualification_receipt(arguments.bundle)
                     verified_bundle_id = component.bundle_id
                     verified_path = component.path
+            elif trusted_authority is not None:
+                bundle_kind = verified.manifest.get("bundleKind")
+                if bundle_kind == "candidate":
+                    verify_execution_attestation(
+                        verified,
+                        trusted_authority,
+                        expected_purpose="candidate_execution",
+                    )
+                elif bundle_kind == "reference":
+                    verify_execution_attestation(
+                        verified,
+                        trusted_authority,
+                        expected_purpose=(
+                            "reference_approval"
+                            if "approval.json" in verified.documents
+                            else "reference_execution"
+                        ),
+                    )
             _write_json(
                 {
                     "status": "verified",
@@ -158,17 +208,30 @@ def main(
 
 
 def _run(arguments: argparse.Namespace, handler: RunHandler | None) -> int:
-    material = (
-        handler(arguments.track)
-        if handler is not None
-        else _execute_external(arguments, arguments.track, expected_kind="candidate")
-    )
+    transcript: ExternalExecutionTranscript | None = None
+    if handler is not None:
+        if arguments.attestation_private_key is not None:
+            raise EvalCliError(
+                "NOT_EVALUABLE",
+                "in-process evaluation handlers cannot receive execution attestations",
+            )
+        material = handler(arguments.track)
+    else:
+        material, transcript = _execute_external(
+            arguments, arguments.track, expected_kind="candidate"
+        )
     expected_track = _RUN_IDENTITIES[arguments.track]
     manifest = material.manifest
     if manifest.get("bundleKind") != "candidate" or manifest.get("track") != expected_track:
         raise EvalCliError(
             "NOT_EVALUABLE", "evaluation adapter returned the wrong track or bundle kind"
         )
+    material = _attach_or_attest_external_material(
+        material,
+        transcript,
+        arguments.attestation_private_key,
+        purpose="candidate_execution",
+    )
     reference = EvalBundleStore(arguments.store).seal(
         manifest,
         material.documents,
@@ -193,7 +256,13 @@ def _refresh(
             "baseline refresh requires --allow-reference-network",
         )
     if handler is not None:
+        if arguments.attestation_private_key is not None:
+            raise EvalCliError(
+                "NOT_EVALUABLE",
+                "in-process reference handlers cannot receive execution attestations",
+            )
         material = handler()
+        transcript = None
     else:
         if arguments.track is None:
             raise EvalCliError(
@@ -201,16 +270,20 @@ def _refresh(
                 "reference network was authorized but no real reference adapter/config "
                 "or track is available",
             )
-        material = _execute_external(
+        material, transcript = _execute_external(
             arguments,
             arguments.track,
             expected_kind="reference",
         )
     manifest = material.manifest
     if manifest.get("bundleKind") != "reference":
-        raise EvalCliError(
-            "NOT_EVALUABLE", "reference adapter did not return a reference bundle"
-        )
+        raise EvalCliError("NOT_EVALUABLE", "reference adapter did not return a reference bundle")
+    material = _attach_or_attest_external_material(
+        material,
+        transcript,
+        arguments.attestation_private_key,
+        purpose="reference_execution",
+    )
     reference = EvalBundleStore(arguments.store).seal(
         manifest,
         material.documents,
@@ -252,13 +325,7 @@ def _approve(arguments: argparse.Namespace) -> int:
     if not isinstance(approved_by, str) or not approved_by.strip():
         raise EvalCliError("NOT_EVALUABLE", "approved-by must be non-empty text")
 
-    manifest = {
-        key: value
-        for key, value in source.manifest.items()
-        if key not in {"bundleId", "artifacts"}
-    }
-    documents = dict(source.documents)
-    documents["approval.json"] = {
+    approval = {
         "schemaVersion": APPROVAL_SCHEMA_VERSION,
         "approved": True,
         "sourceBundleId": source.bundle_id,
@@ -266,8 +333,15 @@ def _approve(arguments: argparse.Namespace) -> int:
         "approvedBy": approved_by.strip(),
         "observedCanaryDigest": observed_canary,
     }
+    if arguments.attestation_private_key is None:
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            "reference approval requires the local attestation private key",
+        )
+    authority = load_private_authority(arguments.attestation_private_key)
+    approved_material = attest_reference_approval(source, approval, authority)
     store = arguments.store or source.path.parent
-    approved = EvalBundleStore(store).seal(manifest, documents)
+    approved = EvalBundleStore(store).seal(approved_material.manifest, approved_material.documents)
     _write_json(
         {
             "status": "approved",
@@ -289,16 +363,19 @@ def _add_external_execution_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--control-scanner-tasks", type=Path)
 
 
+def _add_trusted_authority_arguments(parser: argparse.ArgumentParser, *, required: bool) -> None:
+    parser.add_argument("--trusted-authority-public-key", type=Path, required=required)
+    parser.add_argument("--trusted-authority-sha256", required=required)
+
+
 def _execute_external(
     arguments: argparse.Namespace,
     track_alias: str,
     *,
     expected_kind: str,
-) -> EvalRunMaterial:
+) -> tuple[EvalRunMaterial, ExternalExecutionTranscript]:
     missing = [
-        name
-        for name in ("spec", "adapter_config", "gold_dir")
-        if getattr(arguments, name) is None
+        name for name in ("spec", "adapter_config", "gold_dir") if getattr(arguments, name) is None
     ]
     if missing:
         raise EvalCliError(
@@ -315,13 +392,9 @@ def _execute_external(
         )
     expected_track = _RUN_IDENTITIES[track_alias]
     if spec.profile.track != expected_track:
-        raise EvalCliError(
-            "NOT_EVALUABLE", "evaluation run spec track does not match the command"
-        )
+        raise EvalCliError("NOT_EVALUABLE", "evaluation run spec track does not match the command")
     gold = load_gold_directory(arguments.gold_dir, phase=spec.profile.phase)
-    adapter = ExternalJsonAdapter(
-        load_external_adapter_config(arguments.adapter_config)
-    )
+    adapter = ExternalJsonAdapter(load_external_adapter_config(arguments.adapter_config))
     if track_alias == "scanner-e2e":
         if arguments.scanner_tasks is None or arguments.packets is not None:
             raise EvalCliError(
@@ -350,13 +423,12 @@ def _execute_external(
             else load_scanner_tasks(arguments.control_scanner_tasks)
         )
         scanner_tasks = load_scanner_tasks(arguments.scanner_tasks)
-        return EvalRunner(
+        material = EvalRunner(
             scanner_executor=ExternalScannerExecutor(
                 adapter,
                 spec,
                 control_task_keys=frozenset(
-                    (task.fixture_id, task.fixture_digest)
-                    for task in control_tasks
+                    (task.fixture_id, task.fixture_digest) for task in control_tasks
                 ),
             )
         ).run_scanner(
@@ -366,6 +438,7 @@ def _execute_external(
             control_tasks=control_tasks,
             control_gold=cast(Mapping[str, ControlGoldFixture] | None, control_gold),
         )
+        return material, adapter.transcript
     if (
         arguments.packets is None
         or arguments.scanner_tasks is not None
@@ -378,12 +451,14 @@ def _execute_external(
         )
     packets = load_packet_set(arguments.packets)
     if track_alias == "core":
-        return EvalRunner(
-            core_executor=ExternalCoreExecutor(adapter, spec)
-        ).run_core(spec, packets, gold)
-    return EvalRunner(
-        agentic_executor=ExternalAgenticExecutor(adapter, spec)
-    ).run_agentic(spec, packets, gold)
+        material = EvalRunner(core_executor=ExternalCoreExecutor(adapter, spec)).run_core(
+            spec, packets, gold
+        )
+    else:
+        material = EvalRunner(agentic_executor=ExternalAgenticExecutor(adapter, spec)).run_agentic(
+            spec, packets, gold
+        )
+    return material, adapter.transcript
 
 
 def _qualify(arguments: argparse.Namespace) -> int:
@@ -393,6 +468,11 @@ def _qualify(arguments: argparse.Namespace) -> int:
         raise EvalCliError("NOT_EVALUABLE", "candidate bundle kind is not candidate")
     if baseline.manifest.get("bundleKind") != "reference":
         raise EvalCliError("NOT_EVALUABLE", "baseline bundle kind is not reference")
+    trusted_authority = _required_trusted_authority(arguments)
+    verify_execution_attestation(
+        candidate, trusted_authority, expected_purpose="candidate_execution"
+    )
+    verify_execution_attestation(baseline, trusted_authority, expected_purpose="reference_approval")
     raw_approval = baseline.documents.get("approval.json")
     if raw_approval is None:
         approval: Mapping[str, Any] | None = None
@@ -410,22 +490,16 @@ def _qualify(arguments: argparse.Namespace) -> int:
     run_results = _document(candidate, "run-results.json")
     absolute_gates = run_results.get("absoluteGatesPassed")
     if not isinstance(absolute_gates, bool):
-        raise EvalCliError(
-            "NOT_EVALUABLE", "candidate run is missing its absolute gate result"
-        )
+        raise EvalCliError("NOT_EVALUABLE", "candidate run is missing its absolute gate result")
     reference_metadata = baseline.manifest.get("referenceMetadata")
     if not isinstance(reference_metadata, Mapping):
         raise EvalCliError("NOT_EVALUABLE", "baseline reference metadata is missing")
     captured_at = _parse_datetime(reference_metadata.get("capturedAt"), "capturedAt")
-    sealed_canary = _require_digest(
-        reference_metadata.get("canaryDigest"), "sealed canary digest"
-    )
+    sealed_canary = _require_digest(reference_metadata.get("canaryDigest"), "sealed canary digest")
     observed_canary = (
         sealed_canary
         if approval is None
-        else _require_digest(
-            approval.get("observedCanaryDigest"), "observed canary digest"
-        )
+        else _require_digest(approval.get("observedCanaryDigest"), "observed canary digest")
     )
     mutable_alias = reference_metadata.get("mutableAlias")
     if not isinstance(mutable_alias, bool):
@@ -495,9 +569,7 @@ def _default_qualification_store(candidate: VerifiedEvalBundle) -> Path:
 
 
 def _qualify_suite(arguments: argparse.Namespace) -> int:
-    index_path = _resolve_without_symlinks(
-        arguments.index, "qualification suite index"
-    )
+    index_path = _resolve_without_symlinks(arguments.index, "qualification suite index")
     if not index_path.is_file():
         raise EvalCliError("NOT_EVALUABLE", "qualification suite index is missing or unsafe")
     try:
@@ -524,9 +596,7 @@ def _qualify_suite(arguments: argparse.Namespace) -> int:
     )
     raw_pairs = index.get("capabilityPairs")
     if not isinstance(raw_pairs, list):
-        raise EvalCliError(
-            "NOT_EVALUABLE", "qualification suite capabilityPairs must be an array"
-        )
+        raise EvalCliError("NOT_EVALUABLE", "qualification suite capabilityPairs must be an array")
     pairs: list[tuple[VerifiedEvalBundle, VerifiedEvalBundle]] = []
     for item_index, raw_pair in enumerate(raw_pairs):
         if not isinstance(raw_pair, Mapping) or set(raw_pair) != {
@@ -557,6 +627,7 @@ def _qualify_suite(arguments: argparse.Namespace) -> int:
         EvalBundleStore(store),
         evidence=AggregateQualificationEvidence(scanner, tuple(pairs)),
         evaluated_at=evaluated_at,
+        trusted_authority=_required_trusted_authority(arguments),
         bootstrap_iterations=arguments.bootstrap_iterations,
     )
     _write_json(
@@ -591,9 +662,7 @@ def _resolve_without_symlinks(path: Path, context: str) -> Path:
     for component in absolute.parts[1:]:
         current /= component
         if current.is_symlink():
-            raise EvalCliError(
-                "NOT_EVALUABLE", f"{context} traverses a symbolic link"
-            )
+            raise EvalCliError("NOT_EVALUABLE", f"{context} traverses a symbolic link")
     return absolute.resolve()
 
 
@@ -660,20 +729,79 @@ def _parse_datetime(value: object, context: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise EvalCliError(
-            "NOT_EVALUABLE", f"{context} must be an RFC 3339 datetime"
-        ) from exc
+        raise EvalCliError("NOT_EVALUABLE", f"{context} must be an RFC 3339 datetime") from exc
     if parsed.tzinfo is None:
         raise EvalCliError("NOT_EVALUABLE", f"{context} must include a timezone")
     return parsed
 
 
 def _require_digest(value: object, context: str) -> str:
-    if not isinstance(value, str) or len(value) != 64 or any(
-        character not in "0123456789abcdef" for character in value
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
     ):
         raise EvalCliError("NOT_EVALUABLE", f"{context} must be a sha256 digest")
     return value
+
+
+def _authority_init(arguments: argparse.Namespace) -> int:
+    paths = initialize_authority(arguments.key_dir)
+    _write_json(
+        {
+            "status": "initialized",
+            "keyDir": str(paths.key_dir),
+            "privateKey": str(paths.private_key),
+            "publicKey": str(paths.public_key),
+            "authorityDigest": paths.public_key_digest,
+        }
+    )
+    return 0
+
+
+def _required_trusted_authority(
+    arguments: argparse.Namespace,
+) -> TrustedExecutionAuthority:
+    public_key = arguments.trusted_authority_public_key
+    digest = arguments.trusted_authority_sha256
+    if public_key is None or digest is None:
+        raise EvalCliError("NOT_EVALUABLE", "trusted qualification authority is required")
+    return load_trusted_authority(public_key, digest)
+
+
+def _optional_trusted_authority(
+    arguments: argparse.Namespace,
+) -> TrustedExecutionAuthority | None:
+    public_key = arguments.trusted_authority_public_key
+    digest = arguments.trusted_authority_sha256
+    if (public_key is None) != (digest is None):
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            "trusted authority public key and sha256 must be supplied together",
+        )
+    return None if public_key is None else load_trusted_authority(public_key, digest)
+
+
+def _attach_or_attest_external_material(
+    material: EvalRunMaterial,
+    transcript: ExternalExecutionTranscript | None,
+    private_key: Path | None,
+    *,
+    purpose: str,
+) -> EvalRunMaterial:
+    if transcript is None:
+        return material
+    transcript_mapping = transcript.to_mapping()
+    if private_key is not None:
+        return attest_run_material(
+            material,
+            transcript_mapping,
+            load_private_authority(private_key),
+            purpose=purpose,  # type: ignore[arg-type]
+        )
+    documents = material.documents
+    documents[EXECUTION_TRANSCRIPT_DOCUMENT] = transcript_mapping
+    return EvalRunMaterial.build(material.manifest, documents)
 
 
 def _write_json(value: object) -> None:

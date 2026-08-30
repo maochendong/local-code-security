@@ -7,11 +7,14 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from code_security.domain.controls import CONTROL_PROFILES
 from code_security.domain.deep import DeepScanPolicy
+
+if TYPE_CHECKING:
+    from code_security.evaluation.execution_attestation import TrustedExecutionAuthority
 
 
 class ConfigError(ValueError):
@@ -39,6 +42,43 @@ def _default_reasoning_request() -> dict[str, Any]:
     """Return an explicit, profile-owned request to disable model thinking."""
 
     return {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+@dataclass(frozen=True)
+class QualificationAuthorityConfig:
+    public_key: Path
+    sha256: str
+
+    @classmethod
+    def from_mapping(
+        cls,
+        value: Mapping[str, Any],
+        *,
+        base_dir: Path,
+    ) -> QualificationAuthorityConfig:
+        if set(value) != {"public_key", "sha256"}:
+            raise ConfigError("qualification_authority must contain exactly public_key and sha256")
+        public_key = value.get("public_key")
+        sha256 = value.get("sha256")
+        if not isinstance(public_key, str) or not public_key.strip():
+            raise ConfigError("qualification_authority.public_key is required")
+        if not isinstance(sha256, str) or re.fullmatch(r"[0-9a-f]{64}", sha256) is None:
+            raise ConfigError("qualification_authority.sha256 must be a lowercase sha256 digest")
+        return cls(
+            _resolve_config_path(public_key, base_dir=base_dir),
+            sha256,
+        )
+
+    def trusted_authority(self) -> TrustedExecutionAuthority:
+        from code_security.evaluation.execution_attestation import (
+            ExecutionAttestationError,
+            load_trusted_authority,
+        )
+
+        try:
+            return load_trusted_authority(self.public_key, self.sha256)
+        except ExecutionAttestationError as exc:
+            raise ConfigError(f"qualification authority is invalid: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -132,6 +172,13 @@ class ModelProfile:
         *,
         base_dir: Path | None = None,
     ) -> ModelProfile:
+        forbidden_authority_fields = {
+            "qualification_authority",
+            "qualification_public_key",
+            "qualification_authority_sha256",
+        }
+        if forbidden_authority_fields & set(value):
+            raise ConfigError(f"models.{name} cannot select a qualification authority")
         tokenizer_value = value.get("tokenizer")
         if not isinstance(tokenizer_value, Mapping):
             raise ConfigError(f"models.{name}.tokenizer must be an explicit table")
@@ -154,31 +201,21 @@ class ModelProfile:
             qualification=str(value.get("qualification", "experimental")),  # type: ignore[arg-type]
             provider=(str(value["provider"]) if value.get("provider") else None),
             artifact_revision=(
-                str(value["artifact_revision"])
-                if value.get("artifact_revision")
-                else None
+                str(value["artifact_revision"]) if value.get("artifact_revision") else None
             ),
             artifact_digest=(
                 str(value["artifact_digest"]) if value.get("artifact_digest") else None
             ),
-            quantization=(
-                str(value["quantization"]) if value.get("quantization") else None
-            ),
-            server_version=(
-                str(value["server_version"]) if value.get("server_version") else None
-            ),
+            quantization=(str(value["quantization"]) if value.get("quantization") else None),
+            server_version=(str(value["server_version"]) if value.get("server_version") else None),
             tokenizer_digest=(
-                str(value["tokenizer_digest"])
-                if value.get("tokenizer_digest")
-                else None
+                str(value["tokenizer_digest"]) if value.get("tokenizer_digest") else None
             ),
             chat_template_digest=(
                 str(value["chat_template_digest"]) if value.get("chat_template_digest") else None
             ),
             qualification_bundle=(
-                _resolve_config_path(
-                    str(value["qualification_bundle"]), base_dir=base_dir
-                )
+                _resolve_config_path(str(value["qualification_bundle"]), base_dir=base_dir)
                 if value.get("qualification_bundle")
                 else None
             ),
@@ -218,43 +255,20 @@ class ModelProfile:
         if self.qualification not in {"experimental", "compatible", "benchmark_qualified"}:
             raise ConfigError(f"models.{self.name}.qualification is invalid")
         if self.qualification == "benchmark_qualified":
-            identity = self.evaluation_identity()
+            self.evaluation_identity()
             if self.qualification_bundle is None:
                 raise ConfigError(
-                    f"models.{self.name}.qualification_bundle is required for "
-                    "benchmark_qualified"
+                    f"models.{self.name}.qualification_bundle is required for benchmark_qualified"
                 )
             if not self.qualification_bundle.exists():
                 raise ConfigError(
                     f"models.{self.name}.qualification_bundle does not exist: "
                     f"{self.qualification_bundle}"
                 )
-            try:
-                from code_security.evaluation.bundles import EvalBundleError
-                from code_security.evaluation.qualification_receipt import (
-                    QualificationReceiptError,
-                    verify_aggregate_qualification_receipt,
-                )
-
-                receipt = verify_aggregate_qualification_receipt(
-                    self.qualification_bundle
-                )
-            except (EvalBundleError, QualificationReceiptError, OSError) as exc:
-                raise ConfigError(
-                    f"models.{self.name}.qualification_bundle is not a valid "
-                    f"sealed qualification receipt: {exc}"
-                ) from exc
-            execution_profile = self.evaluation_execution_profile()
-            if not receipt.grants_benchmark_for(identity, execution_profile):
-                raise ConfigError(
-                    f"models.{self.name}.qualification_bundle does not grant "
-                    "benchmark qualification for this exact model identity and "
-                    "execution profile"
-                )
+            self.evaluation_execution_profile()
         elif self.qualification_bundle is not None:
             raise ConfigError(
-                f"models.{self.name}.qualification_bundle is only valid with "
-                "benchmark_qualified"
+                f"models.{self.name}.qualification_bundle is only valid with benchmark_qualified"
             )
 
     def evaluation_identity(self) -> dict[str, str]:
@@ -265,12 +279,8 @@ class ModelProfile:
             "artifactRevision": _available_identity_text(
                 self.artifact_revision, f"{prefix}.artifact_revision"
             ),
-            "artifactDigest": _lowercase_digest(
-                self.artifact_digest, f"{prefix}.artifact_digest"
-            ),
-            "quantization": _available_identity_text(
-                self.quantization, f"{prefix}.quantization"
-            ),
+            "artifactDigest": _lowercase_digest(self.artifact_digest, f"{prefix}.artifact_digest"),
+            "quantization": _available_identity_text(self.quantization, f"{prefix}.quantization"),
             "serverVersion": _available_identity_text(
                 self.server_version, f"{prefix}.server_version"
             ),
@@ -287,24 +297,16 @@ class ModelProfile:
         tokenizer = self.tokenizer
         if tokenizer.kind != "file" or tokenizer.path is None:
             raise ConfigError(
-                f"{prefix}.tokenizer must be a local file tokenizer for "
-                "benchmark_qualified"
+                f"{prefix}.tokenizer must be a local file tokenizer for benchmark_qualified"
             )
         if tokenizer.path.is_symlink() or not tokenizer.path.is_file():
-            raise ConfigError(
-                f"{prefix}.tokenizer.path must be a real local tokenizer file"
-            )
-        configured_digest = _lowercase_digest(
-            tokenizer.sha256, f"{prefix}.tokenizer.sha256"
-        )
-        identity_digest = _lowercase_digest(
-            self.tokenizer_digest, f"{prefix}.tokenizer_digest"
-        )
+            raise ConfigError(f"{prefix}.tokenizer.path must be a real local tokenizer file")
+        configured_digest = _lowercase_digest(tokenizer.sha256, f"{prefix}.tokenizer.sha256")
+        identity_digest = _lowercase_digest(self.tokenizer_digest, f"{prefix}.tokenizer_digest")
         actual_digest = _file_sha256(tokenizer.path)
         if actual_digest != configured_digest or actual_digest != identity_digest:
             raise ConfigError(
-                f"{prefix}.tokenizer file digest must match tokenizer.sha256 and "
-                "tokenizer_digest"
+                f"{prefix}.tokenizer file digest must match tokenizer.sha256 and tokenizer_digest"
             )
         return {
             "schemaVersion": "model-execution-profile-v1",
@@ -326,9 +328,7 @@ class ModelProfile:
             str(self.tokenizer.path) if self.tokenizer.path is not None else None
         )
         result["qualification_bundle"] = (
-            str(self.qualification_bundle)
-            if self.qualification_bundle is not None
-            else None
+            str(self.qualification_bundle) if self.qualification_bundle is not None else None
         )
         return result
 
@@ -402,9 +402,7 @@ class ControlConfig:
             enabled_profiles=tuple(str(item) for item in enabled),
             disabled_profiles=tuple(str(item) for item in disabled),
             max_controls_per_pack=value.get("max_controls_per_pack", 12),
-            max_candidate_proposals_per_pack=value.get(
-                "max_candidate_proposals_per_pack", 10
-            ),
+            max_candidate_proposals_per_pack=value.get("max_candidate_proposals_per_pack", 10),
         )
 
     def validate(self) -> None:
@@ -419,18 +417,13 @@ class ControlConfig:
                 raise ConfigError(f"controls.{label}_profiles contains unknown profile: {unknown}")
         if set(self.enabled_profiles) & set(self.disabled_profiles):
             raise ConfigError("control profiles cannot be both enabled and disabled")
-        if (
-            type(self.max_controls_per_pack) is not int
-            or not 8 <= self.max_controls_per_pack <= 12
-        ):
+        if type(self.max_controls_per_pack) is not int or not 8 <= self.max_controls_per_pack <= 12:
             raise ConfigError("controls.max_controls_per_pack must be between 8 and 12")
         if (
             type(self.max_candidate_proposals_per_pack) is not int
             or not 1 <= self.max_candidate_proposals_per_pack <= 20
         ):
-            raise ConfigError(
-                "controls.max_candidate_proposals_per_pack must be between 1 and 20"
-            )
+            raise ConfigError("controls.max_candidate_proposals_per_pack must be between 1 and 20")
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -567,6 +560,7 @@ class AppConfig:
     state_dir: Path
     selected_model: str
     models: Mapping[str, ModelProfile]
+    qualification_authority: QualificationAuthorityConfig | None = None
     agents: Mapping[str, AgentConfig] = field(default_factory=dict)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
@@ -591,10 +585,15 @@ class AppConfig:
         return {
             "selectedModel": self.selected_model,
             "model": self.model.public_dict(),
-            "models": {
-                name: self.models[name].public_dict()
-                for name in sorted(self.models)
-            },
+            "models": {name: self.models[name].public_dict() for name in sorted(self.models)},
+            "qualificationAuthority": (
+                None
+                if self.qualification_authority is None
+                else {
+                    "publicKey": str(self.qualification_authority.public_key),
+                    "sha256": self.qualification_authority.sha256,
+                }
+            ),
             "agents": {
                 name: {
                     **asdict(agent),
@@ -621,9 +620,7 @@ class AppConfig:
                 "maxFileBytes": self.security.max_file_bytes,
                 "maxResponseBytes": self.security.max_response_bytes,
                 "maxCandidatesPerScan": self.security.max_candidates_per_scan,
-                "allowedTokenizerHosts": list(
-                    self.security.allowed_tokenizer_hosts
-                ),
+                "allowedTokenizerHosts": list(self.security.allowed_tokenizer_hosts),
             },
             "controls": self.controls.public_dict(),
         }
@@ -672,9 +669,7 @@ class AppConfig:
             },
             "security": {
                 **asdict(self.security),
-                "allowed_tokenizer_hosts": list(
-                    self.security.allowed_tokenizer_hosts
-                ),
+                "allowed_tokenizer_hosts": list(self.security.allowed_tokenizer_hosts),
             },
             "controls": self.controls.public_dict(),
         }
@@ -728,10 +723,16 @@ def load_config(path: Path | None) -> AppConfig:
     models_raw = raw.get("models")
     if not isinstance(models_raw, Mapping) or not models_raw:
         raise ConfigError("config must define at least one [models.NAME] table")
+    raw_authority = raw.get("qualification_authority")
+    if raw_authority is not None and not isinstance(raw_authority, Mapping):
+        raise ConfigError("qualification_authority must be a table")
+    qualification_authority = (
+        None
+        if raw_authority is None
+        else QualificationAuthorityConfig.from_mapping(raw_authority, base_dir=config_path.parent)
+    )
     models = {
-        str(name): ModelProfile.from_mapping(
-            str(name), value, base_dir=config_path.parent
-        )
+        str(name): ModelProfile.from_mapping(str(name), value, base_dir=config_path.parent)
         for name, value in models_raw.items()
         if isinstance(value, Mapping)
     }
@@ -770,6 +771,7 @@ def load_config(path: Path | None) -> AppConfig:
         state_dir=state_dir,
         selected_model=selected_model,
         models=models,
+        qualification_authority=qualification_authority,
         agents=agents,
         execution=ExecutionConfig.from_mapping(_mapping(raw.get("execution"))),
         scheduler=SchedulerConfig(
@@ -808,9 +810,7 @@ def load_config(path: Path | None) -> AppConfig:
         security=SecurityConfig(
             max_file_bytes=int(security_raw.get("max_file_bytes", 2 * 1024 * 1024)),
             max_response_bytes=int(security_raw.get("max_response_bytes", 16 * 1024 * 1024)),
-            max_candidates_per_scan=int(
-                security_raw.get("max_candidates_per_scan", 25)
-            ),
+            max_candidates_per_scan=int(security_raw.get("max_candidates_per_scan", 25)),
             allowed_tokenizer_hosts=tuple(
                 str(host)
                 for host in security_raw.get(
@@ -838,6 +838,17 @@ def _parse_execution_backend(value: str, label: str) -> tuple[str, str]:
 
 def _validate_app_config(config: AppConfig) -> None:
     _ = config.model
+    qualified_models = [
+        profile
+        for profile in config.models.values()
+        if profile.qualification == "benchmark_qualified"
+    ]
+    if qualified_models and config.qualification_authority is None:
+        raise ConfigError("[qualification_authority] is required for benchmark_qualified models")
+    if config.qualification_authority is not None:
+        trusted_authority = config.qualification_authority.trusted_authority()
+        for profile in qualified_models:
+            _validate_model_qualification(profile, trusted_authority)
     config.controls.validate()
     config.mcp.validate()
     if config.scheduler.max_active_scans < 1 or config.scheduler.per_target_limit < 1:
@@ -886,9 +897,37 @@ def _validate_app_config(config: AppConfig) -> None:
             continue
         host = (urlparse(profile.tokenizer.url or "").hostname or "").lower()
         if host not in allowed:
-            raise ConfigError(
-                f"models.{model_name}.tokenizer endpoint host is not allowed: {host}"
-            )
+            raise ConfigError(f"models.{model_name}.tokenizer endpoint host is not allowed: {host}")
+
+
+def _validate_model_qualification(
+    profile: ModelProfile, trusted_authority: TrustedExecutionAuthority
+) -> None:
+    assert profile.qualification_bundle is not None
+    try:
+        from code_security.evaluation.bundles import EvalBundleError
+        from code_security.evaluation.qualification_receipt import (
+            QualificationReceiptError,
+            verify_aggregate_qualification_receipt,
+        )
+
+        receipt = verify_aggregate_qualification_receipt(
+            profile.qualification_bundle,
+            trusted_authority=trusted_authority,
+        )
+    except (EvalBundleError, QualificationReceiptError, OSError) as exc:
+        raise ConfigError(
+            f"models.{profile.name}.qualification_bundle is not a valid "
+            f"sealed qualification receipt: {exc}"
+        ) from exc
+    if not receipt.grants_benchmark_for(
+        profile.evaluation_identity(), profile.evaluation_execution_profile()
+    ):
+        raise ConfigError(
+            f"models.{profile.name}.qualification_bundle does not grant "
+            "benchmark qualification for this exact model identity, execution "
+            "profile, and installation authority"
+        )
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:

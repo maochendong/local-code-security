@@ -9,13 +9,21 @@ from pathlib import Path
 import pytest
 
 from code_security.contracts.canonical import canonical_bytes
+from code_security.evaluation.control_suite import (
+    load_bundled_control_qualification_suite,
+)
 from code_security.evaluation.external_adapter import (
     ExternalAdapterConfig,
     ExternalAdapterProtocolError,
+    ExternalExecutionTranscript,
     ExternalJsonAdapter,
     ExternalScannerExecutor,
 )
 from code_security.evaluation.protocol import EvalProfile
+from code_security.evaluation.run_inputs import (
+    EvalRunInputError,
+    load_external_adapter_config,
+)
 from code_security.evaluation.runner import (
     EvalRunSpec,
     EvalTrialSpec,
@@ -53,8 +61,7 @@ def _adapter_script(
                 f"sys.stderr.write('x' * {stderr_bytes})",
                 "sys.stderr.flush()",
                 (
-                    "subprocess.Popen([sys.executable, '-c', "
-                    "'import time; time.sleep(10)'])"
+                    "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])"
                     if spawn_child
                     else ""
                 ),
@@ -84,14 +91,13 @@ def _adapter_script(
 
 def _config(tmp_path: Path, script: Path, **changes: object) -> ExternalAdapterConfig:
     value: dict[str, object] = {
-        "schemaVersion": "eval-external-adapter-config-v1",
+        "schemaVersion": "eval-external-adapter-config-v2",
         "command": [sys.executable, str(script)],
         "cwd": ".",
         "envAllowlist": ["EVAL_ALLOWED_MARKER"],
         "timeoutSeconds": 5,
         "maxResponseBytes": 65_536,
         "maxStderrBytes": 1_024,
-        "evaluationProvenance": "conformance",
     }
     value.update(changes)
     return ExternalAdapterConfig.from_mapping(value, base_dir=tmp_path)
@@ -102,7 +108,6 @@ def _invoke(adapter: ExternalJsonAdapter) -> object:
         kind="core",
         evaluation_target="vulnerability-assessment",
         result_schema_version="prediction-v1",
-        task_id="eval-task-0123456789abcdef0123456789abcdef",
         run={
             "bundleKind": "candidate",
             "benchmarkProtocolId": "a" * 64,
@@ -196,7 +201,6 @@ def test_external_request_binds_host_target_schema_and_opaque_task_identity(
         kind="core",
         evaluation_target="vulnerability-assessment",
         result_schema_version="prediction-v1",
-        task_id="eval-task-0123456789abcdef0123456789abcdef",
         run={
             "bundleKind": "candidate",
             "benchmarkProtocolId": "a" * 64,
@@ -214,7 +218,8 @@ def test_external_request_binds_host_target_schema_and_opaque_task_identity(
     request = json.loads(capture.read_text(encoding="utf-8"))
     assert request["evaluationTarget"] == "vulnerability-assessment"
     assert request["resultSchemaVersion"] == "prediction-v1"
-    assert request["taskId"] == "eval-task-0123456789abcdef0123456789abcdef"
+    assert len(request["taskId"]) == 64
+    assert set(request["taskId"]) <= set("0123456789abcdef")
     assert "fixture" not in json.dumps(request["task"]).lower()
     request_id = request.pop("requestId")
     assert request_id == hashlib.sha256(canonical_bytes(request)).hexdigest()
@@ -235,7 +240,6 @@ def test_external_request_rejects_host_authority_material(
             kind="core",
             evaluation_target="vulnerability-assessment",
             result_schema_version="prediction-v1",
-            task_id="eval-task-0123456789abcdef0123456789abcdef",
             run={"protocolInputs": {forbidden_key: "b" * 64}},
             task={"kind": "capability", "payload": {"evidence": "untrusted"}},
             trial={"trialId": "trial-1", "seed": 101},
@@ -309,7 +313,8 @@ def test_scanner_executor_uses_opaque_read_only_staging_and_host_binds_result(
     serialized_task = json.dumps(request["task"])
     assert request["evaluationTarget"] == "control-assessment"
     assert request["resultSchemaVersion"] == "control-prediction-v1"
-    assert request["taskId"].startswith("eval-task-")
+    assert len(request["taskId"]) == 64
+    assert set(request["taskId"]) <= set("0123456789abcdef")
     assert "horizontal-authorization-vulnerable" not in serialized_task
     assert "authorization-vulnerable" not in serialized_task
     assert fixture_digest not in serialized_task
@@ -421,7 +426,7 @@ def test_external_adapter_config_cannot_embed_environment_secret_values(
     with pytest.raises(ExternalAdapterProtocolError, match="unknown fields"):
         ExternalAdapterConfig.from_mapping(
             {
-                "schemaVersion": "eval-external-adapter-config-v1",
+                "schemaVersion": "eval-external-adapter-config-v2",
                 "command": [sys.executable, str(script)],
                 "cwd": ".",
                 "envAllowlist": [],
@@ -429,21 +434,18 @@ def test_external_adapter_config_cannot_embed_environment_secret_values(
                 "timeoutSeconds": 5,
                 "maxResponseBytes": 65_536,
                 "maxStderrBytes": 1_024,
-                "evaluationProvenance": "conformance",
             },
             base_dir=tmp_path,
         )
 
 
-@pytest.mark.parametrize("provenance", (None, "self-asserted-real"))
-def test_external_adapter_config_requires_explicit_frozen_provenance(
+def test_external_adapter_config_v2_rejects_self_reported_provenance(
     tmp_path: Path,
-    provenance: str | None,
 ) -> None:
     script = tmp_path / "adapter.py"
     _adapter_script(script)
     value: dict[str, object] = {
-        "schemaVersion": "eval-external-adapter-config-v1",
+        "schemaVersion": "eval-external-adapter-config-v2",
         "command": [sys.executable, str(script)],
         "cwd": ".",
         "envAllowlist": [],
@@ -451,13 +453,34 @@ def test_external_adapter_config_requires_explicit_frozen_provenance(
         "maxResponseBytes": 65_536,
         "maxStderrBytes": 1_024,
     }
-    if provenance is not None:
-        value["evaluationProvenance"] = provenance
+    value["evaluationProvenance"] = "external_execution"
 
-    with pytest.raises(
-        ExternalAdapterProtocolError, match="evaluationProvenance"
-    ):
+    with pytest.raises(ExternalAdapterProtocolError, match="unknown fields"):
         ExternalAdapterConfig.from_mapping(value, base_dir=tmp_path)
+
+
+def test_external_adapter_run_input_rejects_legacy_or_self_authorizing_config(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "adapter.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "eval-external-adapter-config-v1",
+                "command": [sys.executable, "adapter.py"],
+                "cwd": ".",
+                "envAllowlist": [],
+                "timeoutSeconds": 5,
+                "maxResponseBytes": 65_536,
+                "maxStderrBytes": 1_024,
+                "evaluationProvenance": "external_execution",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(EvalRunInputError, match="external adapter config is invalid"):
+        load_external_adapter_config(config_path)
 
 
 def test_external_adapter_config_rejects_symlink_in_relative_cwd(
@@ -472,14 +495,13 @@ def test_external_adapter_config_rejects_symlink_in_relative_cwd(
     with pytest.raises(ExternalAdapterProtocolError, match="symlink"):
         ExternalAdapterConfig.from_mapping(
             {
-                "schemaVersion": "eval-external-adapter-config-v1",
+                "schemaVersion": "eval-external-adapter-config-v2",
                 "command": [sys.executable, "adapter.py"],
                 "cwd": "link/work",
                 "envAllowlist": [],
                 "timeoutSeconds": 5,
                 "maxResponseBytes": 65_536,
                 "maxStderrBytes": 1_024,
-                "evaluationProvenance": "conformance",
             },
             base_dir=tmp_path,
         )
@@ -495,9 +517,7 @@ def test_external_adapter_kills_immediately_when_stderr_overflows(
     started = time.monotonic()
     with pytest.raises(ExternalAdapterProtocolError, match="stderr"):
         _invoke(
-            ExternalJsonAdapter(
-                _config(tmp_path, script, maxStderrBytes=128, timeoutSeconds=5)
-            )
+            ExternalJsonAdapter(_config(tmp_path, script, maxStderrBytes=128, timeoutSeconds=5))
         )
 
     assert time.monotonic() - started < 1
@@ -513,11 +533,7 @@ def test_external_adapter_timeout_kills_descendants_inheriting_pipes(
 
     started = time.monotonic()
     with pytest.raises(TimeoutError, match="timed out"):
-        _invoke(
-            ExternalJsonAdapter(
-                _config(tmp_path, script, timeoutSeconds=0.2)
-            )
-        )
+        _invoke(ExternalJsonAdapter(_config(tmp_path, script, timeoutSeconds=0.2)))
 
     assert time.monotonic() - started < 2
 
@@ -543,7 +559,6 @@ def test_external_adapter_timeout_applies_while_adapter_refuses_to_read_stdin(
             kind="core",
             evaluation_target="vulnerability-assessment",
             result_schema_version="prediction-v1",
-            task_id="eval-task-0123456789abcdef0123456789abcdef",
             run={"benchmarkProtocolId": "a" * 64},
             task={"packet": {"evidence": "x" * 2_000_000}},
             trial={"trialId": "trial-1", "seed": 101},
@@ -574,7 +589,6 @@ def test_external_adapter_request_id_binds_full_protocol_identity(
         kind="core",
         evaluation_target="vulnerability-assessment",
         result_schema_version="prediction-v1",
-        task_id="eval-task-0123456789abcdef0123456789abcdef",
         run=base_run,
         task={"packet": {"payload": {"evidence": "untrusted"}}},
         trial={"trialId": "trial-1", "seed": 101},
@@ -583,10 +597,158 @@ def test_external_adapter_request_id_binds_full_protocol_identity(
         kind="core",
         evaluation_target="vulnerability-assessment",
         result_schema_version="prediction-v1",
-        task_id="eval-task-0123456789abcdef0123456789abcdef",
         run={**base_run, "benchmarkProtocolId": "c" * 64},
         task={"packet": {"payload": {"evidence": "untrusted"}}},
         trial={"trialId": "trial-1", "seed": 101},
     )
 
     assert first.request_id != second.request_id
+
+
+def test_external_adapter_generates_fresh_unlinkable_task_id_for_every_invocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture = tmp_path / "request.json"
+    script = tmp_path / "adapter.py"
+    _adapter_script(script, capture_path=capture)
+    monkeypatch.setenv("EVAL_ALLOWED_MARKER", "visible")
+    adapter = ExternalJsonAdapter(_config(tmp_path, script))
+    suite = load_bundled_control_qualification_suite()
+    stable_digests = {
+        "1" * 64,
+        "2" * 64,
+        "3" * 64,
+        "4" * 64,
+        suite.suite_digest,
+        suite.corpus_digest,
+        suite.gold_digest,
+        suite.scorer_digest,
+        suite.packet_policy_digest,
+        suite.trusted_packet_set_digest,
+        *(fixture.tree_digest for fixture in suite.fixtures),
+        *(packet.packet_digest for packet in suite.trusted_packets),
+    }
+    run = {
+        "benchmarkProtocolId": "1" * 64,
+        "protocolInputs": {"controlSuite": "2" * 64},
+    }
+    task = {"packet": {"packetDigest": "3" * 64, "payload": {"text": "x"}}}
+    trial = {"trialId": "trial-1", "seed": 101}
+
+    first = adapter.invoke(
+        kind="core",
+        evaluation_target="vulnerability-assessment",
+        result_schema_version="prediction-v1",
+        run=run,
+        task=task,
+        trial=trial,
+    )
+    second = adapter.invoke(
+        kind="core",
+        evaluation_target="vulnerability-assessment",
+        result_schema_version="prediction-v1",
+        run=run,
+        task=task,
+        trial=trial,
+    )
+
+    assert first.task_id != second.task_id
+    assert first.request_id != second.request_id
+    for task_id in (first.task_id, second.task_id):
+        assert len(task_id) == 64
+        assert set(task_id) <= set("0123456789abcdef")
+        assert all(task_id not in digest and digest not in task_id for digest in stable_digests)
+    assert len(first.response_digest) == 64
+
+
+def test_scanner_executor_finalizes_digest_only_strict_transcript(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = tmp_path / "secret-fixture-name"
+    repository.mkdir()
+    (repository / "app.py").write_text("TOP-SECRET-REPOSITORY-TEXT\n", encoding="utf-8")
+    fixture_digest = fixture_tree_digest(repository)
+    script = tmp_path / "scanner-adapter.py"
+    _adapter_script(script)
+    monkeypatch.setenv("EVAL_ALLOWED_MARKER", "visible")
+    adapter = ExternalJsonAdapter(_config(tmp_path, script))
+    task = ScannerTask(
+        fixture_id="opaque-host-fixture",
+        fixture_digest=fixture_digest,
+        repository=repository,
+        cluster_id="host-cluster",
+    )
+    executor = ExternalScannerExecutor(adapter, _scanner_spec())
+
+    execution = executor.execute(task, trial=EvalTrialSpec("trial-1", 101))
+
+    document = executor.transcript.to_mapping()
+    assert document["schemaVersion"] == "external-execution-transcript-v1"
+    records = document["records"]
+    assert isinstance(records, list) and len(records) == 1
+    record = records[0]
+    assert set(record) == {
+        "taskId",
+        "kind",
+        "evaluationTarget",
+        "requestDigest",
+        "responseDigest",
+        "normalizedResultDigest",
+        "trialDigest",
+        "taskBindingDigest",
+        "status",
+        "telemetryDigest",
+    }
+    assert record["requestDigest"] == execution.request_digest
+    assert record["status"] == "completed"
+    assert all(
+        len(record[field]) == 64
+        for field in (
+            "requestDigest",
+            "responseDigest",
+            "normalizedResultDigest",
+            "trialDigest",
+            "taskBindingDigest",
+            "telemetryDigest",
+        )
+    )
+    serialized = json.dumps(document)
+    for forbidden in (
+        "TOP-SECRET-REPOSITORY-TEXT",
+        "secret-fixture-name",
+        "opaque-host-fixture",
+        fixture_digest,
+    ):
+        assert forbidden not in serialized
+    assert ExternalExecutionTranscript.from_mapping(document).to_mapping() == document
+
+
+def test_external_execution_transcript_rejects_unknown_fields_and_is_bounded() -> None:
+    record = {
+        "taskId": "a" * 64,
+        "kind": "core",
+        "evaluationTarget": "vulnerability-assessment",
+        "requestDigest": "b" * 64,
+        "responseDigest": "c" * 64,
+        "normalizedResultDigest": "d" * 64,
+        "trialDigest": "e" * 64,
+        "taskBindingDigest": "f" * 64,
+        "status": "completed",
+        "telemetryDigest": "0" * 64,
+    }
+
+    with pytest.raises(ExternalAdapterProtocolError, match="unknown fields"):
+        ExternalExecutionTranscript.from_mapping(
+            {
+                "schemaVersion": "external-execution-transcript-v1",
+                "records": [{**record, "rawResponse": "secret"}],
+            }
+        )
+    with pytest.raises(ExternalAdapterProtocolError, match="too many records"):
+        ExternalExecutionTranscript.from_mapping(
+            {
+                "schemaVersion": "external-execution-transcript-v1",
+                "records": [record] * 4_097,
+            }
+        )

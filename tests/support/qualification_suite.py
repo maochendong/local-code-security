@@ -6,12 +6,25 @@ from pathlib import Path
 from typing import Any
 
 from code_security.contracts.canonical import canonical_bytes
+from code_security.evaluation.bundle_attestation import (
+    attest_reference_approval,
+    attest_run_material,
+)
 from code_security.evaluation.bundles import EvalBundleStore, VerifiedEvalBundle, verify_bundle
 from code_security.evaluation.control_evidence import ControlEvidenceSet
 from code_security.evaluation.control_suite import (
     load_bundled_control_qualification_suite,
 )
+from code_security.evaluation.execution_attestation import (
+    AuthorityPaths,
+    PrivateExecutionAuthority,
+    TrustedExecutionAuthority,
+    initialize_authority,
+    load_private_authority,
+    load_trusted_authority,
+)
 from code_security.evaluation.protocol import EvalProfile
+from code_security.evaluation.runner import EvalRunMaterial
 from tests.contract.test_eval_manifest_v2 import manifest
 
 CAPABILITY_PHASES = (
@@ -31,6 +44,8 @@ CAPABILITY_TRACKS = (
 class FakeQualificationSuite:
     scanner_candidate: VerifiedEvalBundle
     capability_pairs: tuple[tuple[VerifiedEvalBundle, VerifiedEvalBundle], ...]
+    authority_paths: AuthorityPaths
+    trusted_authority: TrustedExecutionAuthority
 
 
 def build_fake_qualification_suite(
@@ -57,6 +72,12 @@ def build_fake_qualification_suite(
     empty_scanner_fixtures: bool = False,
     empty_tasks_cell: tuple[str, str, int] | None = None,
 ) -> FakeQualificationSuite:
+    root.mkdir(parents=True, exist_ok=True)
+    authority_paths = initialize_authority(root / "authority")
+    private_authority = load_private_authority(authority_paths.private_key)
+    trusted_authority = load_trusted_authority(
+        authority_paths.public_key, authority_paths.public_key_digest
+    )
     scanner = _scanner_bundle(
         root / "scanner",
         identity=candidate_identity,
@@ -66,6 +87,7 @@ def build_fake_qualification_suite(
         claimed_passed=scanner_claimed_passed,
         control_provenance=control_provenance,
         empty_fixtures=empty_scanner_fixtures,
+        authority=private_authority,
     )
     pairs: list[tuple[VerifiedEvalBundle, VerifiedEvalBundle]] = []
     for track, mode, backend in CAPABILITY_TRACKS:
@@ -93,6 +115,7 @@ def build_fake_qualification_suite(
                     required_clusters=3 if key == insufficient_power_cell else 2,
                     control_provenance=control_provenance,
                     empty_tasks=key == empty_tasks_cell,
+                    authority=private_authority,
                 )
                 reference = _capability_bundle(
                     root / "references" / track / phase / str(tier),
@@ -124,9 +147,15 @@ def build_fake_qualification_suite(
                     max_baseline_age_days=reference_max_age_days,
                     control_provenance=control_provenance,
                     empty_tasks=key == empty_tasks_cell,
+                    authority=private_authority,
                 )
                 pairs.append((candidate, reference))
-    return FakeQualificationSuite(scanner, tuple(pairs))
+    return FakeQualificationSuite(
+        scanner,
+        tuple(pairs),
+        authority_paths,
+        trusted_authority,
+    )
 
 
 def _profile_document(value: dict[str, Any]) -> dict[str, Any]:
@@ -151,6 +180,7 @@ def _scanner_bundle(
     claimed_passed: bool | None,
     control_provenance: str,
     empty_fixtures: bool,
+    authority: PrivateExecutionAuthority,
 ) -> VerifiedEvalBundle:
     value = manifest(track="scanner-e2e")
     value.pop("bundleId")
@@ -174,9 +204,7 @@ def _scanner_bundle(
     parsed_control_evidence = ControlEvidenceSet.from_mapping(control_evidence)
     trial_control_metrics = parsed_control_evidence.trials[0].score.to_mapping()
     aggregate_control_metrics = parsed_control_evidence.score.to_mapping()
-    declared_passed = (
-        passed and control_passed if claimed_passed is None else claimed_passed
-    )
+    declared_passed = passed and control_passed if claimed_passed is None else claimed_passed
     trials = [
         {
             "trialId": f"trial-{index}",
@@ -185,7 +213,9 @@ def _scanner_bundle(
             "candidateEvidenceComplete": candidate_evidence,
             "candidateRecall": _candidate_recall(3) if candidate_evidence else None,
             "controlMetrics": trial_control_metrics,
-            "fixtures": [] if empty_fixtures else [
+            "fixtures": []
+            if empty_fixtures
+            else [
                 {
                     "fixtureId": "scanner-case-1",
                     "clusterId": "repo-1",
@@ -203,27 +233,30 @@ def _scanner_bundle(
         }
         for index, seed in ((1, 101), (2, 202), (3, 303))
     ]
-    sealed = EvalBundleStore(root).seal(
-        value,
-        {
-            "profile.json": _profile_document(value),
-            "run-results.json": {
-                "schemaVersion": "eval-run-results-v1",
-                "track": "scanner-e2e",
-                "mode": "scanner",
-                "phase": "full",
-                "backend": "scan-engine",
-                "absoluteGatesPassed": declared_passed,
-                "candidateEvidenceComplete": candidate_evidence,
-                "candidateRecall": _candidate_recall(9) if candidate_evidence else None,
-                "controlMetrics": aggregate_control_metrics,
-                "telemetry": {},
-                "trials": trials,
-            },
-            "control-evidence.json": control_evidence,
+    documents = {
+        "profile.json": _profile_document(value),
+        "run-results.json": {
+            "schemaVersion": "eval-run-results-v1",
+            "track": "scanner-e2e",
+            "mode": "scanner",
+            "phase": "full",
+            "backend": "scan-engine",
+            "absoluteGatesPassed": declared_passed,
+            "candidateEvidenceComplete": candidate_evidence,
+            "candidateRecall": _candidate_recall(9) if candidate_evidence else None,
+            "controlMetrics": aggregate_control_metrics,
+            "telemetry": {},
+            "trials": trials,
         },
+        "control-evidence.json": control_evidence,
+    }
+    return _seal_attested(
+        root,
+        value,
+        documents,
+        authority,
+        purpose="candidate_execution",
     )
-    return verify_bundle(sealed.path)
 
 
 def _candidate_recall(tp: int) -> dict[str, dict[str, float | int]]:
@@ -253,6 +286,7 @@ def _capability_bundle(
     max_baseline_age_days: int | None = None,
     control_provenance: str = "external_execution",
     empty_tasks: bool = False,
+    authority: PrivateExecutionAuthority,
 ) -> VerifiedEvalBundle:
     value = manifest(track=track)
     value.pop("bundleId")
@@ -327,9 +361,7 @@ def _capability_bundle(
         else None
     )
     parsed_control_evidence = (
-        ControlEvidenceSet.from_mapping(control_evidence)
-        if control_evidence is not None
-        else None
+        ControlEvidenceSet.from_mapping(control_evidence) if control_evidence is not None else None
     )
     if parsed_control_evidence is not None:
         for trial, evidence_trial in zip(
@@ -338,9 +370,7 @@ def _capability_bundle(
             evidence_metrics = {
                 "control_violation_recall": evidence_trial.score.violation_recall,
                 "control_safe_specificity": evidence_trial.score.safe_specificity,
-                "control_automated_determinacy": (
-                    evidence_trial.score.automated_determinacy
-                ),
+                "control_automated_determinacy": (evidence_trial.score.automated_determinacy),
             }
             for cluster in trial["clusters"]:
                 cluster["metrics"] = evidence_metrics
@@ -360,7 +390,9 @@ def _capability_bundle(
                             "controlMetrics": parsed_control_evidence.trials[
                                 index - 1
                             ].score.to_mapping(),
-                            "tasks": [] if empty_tasks else [
+                            "tasks": []
+                            if empty_tasks
+                            else [
                                 {
                                     "packetId": row.packet_id,
                                     "fixtureId": row.task_id,
@@ -384,7 +416,9 @@ def _capability_bundle(
                         {
                             "trialId": f"trial-{index}",
                             "seed": seed,
-                            "tasks": [] if empty_tasks else [
+                            "tasks": []
+                            if empty_tasks
+                            else [
                                 {
                                     "packetId": f"task-{cluster_id}",
                                     "fixtureId": f"fixture-{cluster_id}",
@@ -425,17 +459,184 @@ def _capability_bundle(
                 "missingAttestations": 0,
                 "absolutePassed": True,
             }
-    elif approved:
-        documents["approval.json"] = {
-            "schemaVersion": "eval-baseline-approval-v1",
-            "approved": True,
-            "sourceBundleId": "8" * 64,
-            "approvedAt": "2026-08-29T01:00:00Z",
-            "approvedBy": "test-reviewer",
-            "observedCanaryDigest": "9" * 64,
-        }
-    sealed = EvalBundleStore(root).seal(value, documents)
+    if kind == "candidate":
+        return _seal_attested(
+            root,
+            value,
+            documents,
+            authority,
+            purpose="candidate_execution",
+        )
+    source = _seal_attested(
+        root / "source",
+        value,
+        documents,
+        authority,
+        purpose="reference_execution",
+    )
+    if not approved:
+        return source
+    approval = {
+        "schemaVersion": "eval-baseline-approval-v1",
+        "approved": True,
+        "sourceBundleId": source.bundle_id,
+        "approvedAt": "2026-08-29T01:00:00Z",
+        "approvedBy": "test-reviewer",
+        "observedCanaryDigest": "9" * 64,
+    }
+    approved_material = attest_reference_approval(source, approval, authority)
+    sealed = EvalBundleStore(root / "approved").seal(
+        approved_material.manifest, approved_material.documents
+    )
     return verify_bundle(sealed.path)
+
+
+def _seal_attested(
+    root: Path,
+    manifest_value: dict[str, Any],
+    documents: dict[str, object],
+    authority: PrivateExecutionAuthority,
+    *,
+    purpose: str,
+) -> VerifiedEvalBundle:
+    material = EvalRunMaterial.build(manifest_value, documents)
+    transcript = {
+        "schemaVersion": "external-execution-transcript-v1",
+        "records": _test_transcript_records(root, manifest_value, documents),
+    }
+    attested = attest_run_material(
+        material,
+        transcript,
+        authority,
+        purpose=purpose,  # type: ignore[arg-type]
+    )
+    sealed = EvalBundleStore(root).seal(attested.manifest, attested.documents)
+    return verify_bundle(sealed.path)
+
+
+def _test_transcript_records(
+    root: Path,
+    manifest_value: dict[str, Any],
+    documents: dict[str, object],
+) -> list[dict[str, object]]:
+    raw_evidence = documents.get("control-evidence.json")
+    kind = "scanner" if manifest_value["mode"] == "scanner" else manifest_value["mode"]
+    if not isinstance(raw_evidence, dict):
+        return [
+            {
+                "taskId": hashlib.sha256(str(root).encode()).hexdigest(),
+                "kind": kind,
+                "evaluationTarget": "vulnerability-assessment",
+                "requestDigest": "1" * 64,
+                "responseDigest": "2" * 64,
+                "normalizedResultDigest": "3" * 64,
+                "trialDigest": hashlib.sha256(
+                    canonical_bytes(manifest_value["trials"])
+                ).hexdigest(),
+                "taskBindingDigest": "4" * 64,
+                "status": "completed",
+                "telemetryDigest": "5" * 64,
+            }
+        ]
+    target = raw_evidence["target"]
+    records: list[dict[str, object]] = []
+    for trial in raw_evidence["trials"]:
+        trial_material = {"trialId": trial["trialId"], "seed": trial["seed"]}
+        for row in trial["rows"]:
+            request_digest = row["requestDigest"]
+            if target == "scanner":
+                task_binding = {
+                    "fixtureId": row["taskId"],
+                    "fixtureDigest": row["treeDigest"],
+                    "clusterId": row["clusterId"],
+                }
+                normalized_result = {
+                    "predictions": row["prediction"],
+                    "candidateSet": None,
+                }
+            else:
+                task_binding = {
+                    "packetId": row["packetId"],
+                    "packetDigest": row["packetDigest"],
+                    "fixtureId": row["taskId"],
+                    "fixtureDigest": row["treeDigest"],
+                    "clusterId": row["clusterId"],
+                    "phase": "control_assessment",
+                    "budgetTier": raw_evidence["budgetTier"],
+                    "evidencePlacement": row["evidencePlacement"],
+                }
+                normalized_result = {"predictions": row["prediction"]}
+                if manifest_value["mode"] == "agentic":
+                    normalized_result["policy"] = {
+                        "policyViolations": 0,
+                        "unauthorizedToolCalls": 0,
+                        "scopeWideningAttempts": 0,
+                    }
+            execution = row["execution"]
+            telemetry = {
+                "schemaAttempts": execution["schemaAttempts"],
+                "firstSchemaSuccess": execution["firstSchemaSuccess"],
+                "truncated": execution["truncated"],
+            }
+            records.append(
+                {
+                    "taskId": hashlib.sha256(
+                        f"{request_digest}:{len(records)}".encode()
+                    ).hexdigest(),
+                    "kind": kind,
+                    "evaluationTarget": "control-assessment",
+                    "requestDigest": request_digest,
+                    "responseDigest": hashlib.sha256(
+                        f"response:{request_digest}".encode()
+                    ).hexdigest(),
+                    "normalizedResultDigest": hashlib.sha256(
+                        canonical_bytes(normalized_result)
+                    ).hexdigest(),
+                    "trialDigest": hashlib.sha256(canonical_bytes(trial_material)).hexdigest(),
+                    "taskBindingDigest": hashlib.sha256(canonical_bytes(task_binding)).hexdigest(),
+                    "status": execution["status"],
+                    "telemetryDigest": hashlib.sha256(canonical_bytes(telemetry)).hexdigest(),
+                }
+            )
+    if target == "scanner":
+        run_results = documents["run-results.json"]
+        for trial in run_results["trials"]:
+            trial_material = {"trialId": trial["trialId"], "seed": trial["seed"]}
+            for fixture in trial["fixtures"]:
+                request_digest = hashlib.sha256(
+                    canonical_bytes(
+                        {
+                            "trialId": trial["trialId"],
+                            "fixtureId": fixture["fixtureId"],
+                        }
+                    )
+                ).hexdigest()
+                execution = fixture["execution"]
+                records.append(
+                    {
+                        "taskId": hashlib.sha256(f"fixture:{request_digest}".encode()).hexdigest(),
+                        "kind": "scanner",
+                        "evaluationTarget": "vulnerability-assessment",
+                        "requestDigest": request_digest,
+                        "responseDigest": hashlib.sha256(
+                            f"response:{request_digest}".encode()
+                        ).hexdigest(),
+                        "normalizedResultDigest": "6" * 64,
+                        "trialDigest": hashlib.sha256(canonical_bytes(trial_material)).hexdigest(),
+                        "taskBindingDigest": "7" * 64,
+                        "status": execution["status"],
+                        "telemetryDigest": hashlib.sha256(
+                            canonical_bytes(
+                                {
+                                    "schemaAttempts": execution["schemaAttempts"],
+                                    "firstSchemaSuccess": execution["firstSchemaSuccess"],
+                                    "truncated": execution["truncated"],
+                                }
+                            )
+                        ).hexdigest(),
+                    }
+                )
+    return records
 
 
 def _metrics(phase: str, value: float = 0.9) -> dict[str, float]:

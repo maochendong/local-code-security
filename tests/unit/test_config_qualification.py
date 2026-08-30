@@ -16,6 +16,7 @@ from code_security.config import (
     load_config,
 )
 from code_security.evaluation.bundles import EvalBundleStore, verify_bundle
+from code_security.evaluation.execution_attestation import initialize_authority
 from code_security.evaluation.protocol import (
     BootstrapResult,
     EvalProfile,
@@ -85,19 +86,21 @@ def _input_bundle(
         }
     profile = EvalProfile.from_mapping(_profile_document(value))
     value["benchmarkProtocolId"] = profile.benchmark_protocol_id
-    return EvalBundleStore(root).seal(
-        value,
-        {"profile.json": _profile_document(value)},
-    ).path
+    return (
+        EvalBundleStore(root)
+        .seal(
+            value,
+            {"profile.json": _profile_document(value)},
+        )
+        .path
+    )
 
 
 def _assessment(status: QualificationStatus) -> QualificationAssessment:
     if status is not QualificationStatus.BENCHMARK_QUALIFIED:
         return QualificationAssessment(status, ("qualification gate did not pass",), (), ())
     trials = (("trial-1", 0.9), ("trial-2", 0.9), ("trial-3", 0.9))
-    summary = MetricTrialSummary(
-        "discovery_recall", trials, trials, 0.9, 0.9, 0.9, 0.9
-    )
+    summary = MetricTrialSummary("discovery_recall", trials, trials, 0.9, 0.9, 0.9, 0.9)
     comparison = MetricComparison(
         "discovery_recall",
         BootstrapResult("discovery_recall", 0, 0, 0.95, 2, 3, 100, 0),
@@ -149,10 +152,9 @@ def _aggregate_receipt(
     )
     return seal_aggregate_qualification_receipt(
         EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(
-            suite.scanner_candidate, suite.capability_pairs
-        ),
+        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
         bootstrap_iterations=20,
     ).path
 
@@ -164,6 +166,8 @@ def _config_text(
     identity: dict[str, str] | None = None,
     tokenizer: str | None = None,
     profile_lines: str = "",
+    authority_public_key: str | None = None,
+    authority_digest: str | None = None,
 ) -> str:
     exact = identity or LOCAL_IDENTITY
     bundle_line = (
@@ -171,19 +175,29 @@ def _config_text(
         if qualification_bundle is not None
         else ""
     )
+    authority_table = (
+        ""
+        if authority_public_key is None or authority_digest is None
+        else f'''[qualification_authority]
+public_key = "{authority_public_key}"
+sha256 = "{authority_digest}"
+'''
+    )
     return f"""
 selected_model = "local"
 
+{authority_table}
+
 [models.local]
 base_url = "http://127.0.0.1:8000/v1"
-model = "{exact['modelId']}"
-provider = "{exact['provider']}"
-artifact_revision = "{exact['artifactRevision']}"
-artifact_digest = "{exact['artifactDigest']}"
-quantization = "{exact['quantization']}"
-server_version = "{exact['serverVersion']}"
-tokenizer_digest = "{exact['tokenizerDigest']}"
-chat_template_digest = "{exact['chatTemplateDigest']}"
+model = "{exact["modelId"]}"
+provider = "{exact["provider"]}"
+artifact_revision = "{exact["artifactRevision"]}"
+artifact_digest = "{exact["artifactDigest"]}"
+quantization = "{exact["quantization"]}"
+server_version = "{exact["serverVersion"]}"
+tokenizer_digest = "{exact["tokenizerDigest"]}"
+chat_template_digest = "{exact["chatTemplateDigest"]}"
 qualification = "{qualification}"
 {bundle_line}
 {profile_lines}
@@ -200,6 +214,8 @@ def _write_config(
     profile_lines: str = "",
     tokenizer_bytes: bytes = TOKENIZER_BYTES,
     tokenizer_kind: str = "file",
+    authority_dir: Path | None = None,
+    include_authority: bool = True,
 ) -> Path:
     tokenizer_path = tmp_path / "tokenizer.json"
     tokenizer_path.parent.mkdir(parents=True, exist_ok=True)
@@ -211,10 +227,22 @@ def _write_config(
         else '{ type = "conservative" }'
     )
     path = tmp_path / "config.toml"
+    inferred_authority = authority_dir or (
+        bundle.parent.parent / "evidence" / "authority"
+        if bundle is not None
+        else tmp_path / "qualification-authority"
+    )
+    if not (inferred_authority / "public.key").exists():
+        inferred_authority.parent.mkdir(parents=True, exist_ok=True)
+        initialize_authority(inferred_authority)
+    authority_public = inferred_authority / "public.key"
+    authority_digest = hashlib.sha256(authority_public.read_bytes()).hexdigest()
     relative = (
         bundle.relative_to(tmp_path).as_posix()
         if bundle is not None and bundle.is_relative_to(tmp_path)
-        else str(bundle) if bundle is not None else None
+        else str(bundle)
+        if bundle is not None
+        else None
     )
     path.write_text(
         _config_text(
@@ -223,6 +251,16 @@ def _write_config(
             identity=identity,
             tokenizer=tokenizer,
             profile_lines=profile_lines,
+            authority_public_key=(
+                (
+                    authority_public.relative_to(tmp_path).as_posix()
+                    if authority_public.is_relative_to(tmp_path)
+                    else str(authority_public)
+                )
+                if include_authority
+                else None
+            ),
+            authority_digest=authority_digest if include_authority else None,
         ),
         encoding="utf-8",
     )
@@ -235,9 +273,7 @@ def _direct_profile(bundle: Path | None, **changes: Any) -> ModelProfile:
     else:
         tokenizer_path = bundle.parent / "tokenizer.json"
         tokenizer_path.write_bytes(TOKENIZER_BYTES)
-        tokenizer = TokenizerConfig(
-            kind="file", path=tokenizer_path, sha256=TOKENIZER_DIGEST
-        )
+        tokenizer = TokenizerConfig(kind="file", path=tokenizer_path, sha256=TOKENIZER_DIGEST)
     values: dict[str, Any] = {
         "name": "local",
         "base_url": "http://127.0.0.1:8000/v1",
@@ -266,6 +302,44 @@ def test_toml_cannot_self_report_benchmark_qualification_without_receipt(
         load_config(config)
 
 
+def test_installation_authority_is_required_and_rotation_invalidates_receipt(
+    tmp_path: Path,
+) -> None:
+    receipt = _aggregate_receipt(tmp_path / "receipt")
+    missing = _write_config(
+        tmp_path / "missing",
+        bundle=receipt,
+        include_authority=False,
+    )
+    rotated_dir = tmp_path / "rotated-authority"
+    rotated_dir.parent.mkdir(parents=True, exist_ok=True)
+    initialize_authority(rotated_dir)
+    rotated = _write_config(
+        tmp_path / "rotated",
+        bundle=receipt,
+        authority_dir=rotated_dir,
+    )
+
+    with pytest.raises(ConfigError, match="qualification_authority"):
+        load_config(missing)
+    with pytest.raises(ConfigError, match=r"authority|signature"):
+        load_config(rotated)
+
+
+def test_model_profile_cannot_select_a_self_consistent_authority(
+    tmp_path: Path,
+) -> None:
+    receipt = _aggregate_receipt(tmp_path)
+    config = _write_config(
+        tmp_path,
+        bundle=receipt,
+        profile_lines=f'qualification_authority_sha256 = "{"f" * 64}"',
+    )
+
+    with pytest.raises(ConfigError, match="cannot select"):
+        load_config(config)
+
+
 def test_config_rejects_tampered_or_not_evaluable_receipt(tmp_path: Path) -> None:
     tampered = _aggregate_receipt(tmp_path / "tampered")
     document = tampered / "aggregate-qualification.json"
@@ -277,13 +351,9 @@ def test_config_rejects_tampered_or_not_evaluable_receipt(tmp_path: Path) -> Non
     with pytest.raises(ConfigError, match=r"qualification bundle|receipt"):
         load_config(_write_config(tmp_path / "tampered", bundle=tampered))
 
-    not_evaluable = _receipt(
-        tmp_path / "not-evaluable", status=QualificationStatus.NOT_EVALUABLE
-    )
+    not_evaluable = _receipt(tmp_path / "not-evaluable", status=QualificationStatus.NOT_EVALUABLE)
     with pytest.raises(ConfigError, match=r"valid|aggregate"):
-        load_config(
-            _write_config(tmp_path / "not-evaluable", bundle=not_evaluable)
-        )
+        load_config(_write_config(tmp_path / "not-evaluable", bundle=not_evaluable))
 
 
 @pytest.mark.parametrize(
@@ -337,7 +407,7 @@ def test_valid_relative_sealed_receipt_binds_exact_evaluation_identity(
     assert profile.public_dict()["qualification_bundle"] == str(receipt.resolve())
 
 
-def test_direct_model_profile_validation_enforces_same_receipt_binding(
+def test_direct_model_profile_validation_defers_receipt_trust_to_app_config(
     tmp_path: Path,
 ) -> None:
     valid = _aggregate_receipt(tmp_path / "valid")
@@ -347,10 +417,7 @@ def test_direct_model_profile_validation_enforces_same_receipt_binding(
         _direct_profile(None).validate()
     with pytest.raises(ConfigError, match="lowercase sha256"):
         _direct_profile(valid, artifact_digest="A" * 64).validate()
-    with pytest.raises(ConfigError, match="does not grant"):
-        _direct_profile(
-            valid, chat_template_digest="d" * 64
-        ).validate()
+    _direct_profile(valid, chat_template_digest="d" * 64).validate()
 
 
 def test_non_benchmark_status_rejects_qualification_bundle_to_avoid_ambiguity(
@@ -393,9 +460,7 @@ def test_receipt_location_never_changes_model_evaluation_identity(
         "reasoning_request = { chat_template_kwargs = { enable_thinking = true } }",
     ),
 )
-def test_config_rejects_execution_profile_drift(
-    tmp_path: Path, profile_lines: str
-) -> None:
+def test_config_rejects_execution_profile_drift(tmp_path: Path, profile_lines: str) -> None:
     receipt = _aggregate_receipt(tmp_path)
 
     with pytest.raises(ConfigError, match=r"execution profile|does not grant"):

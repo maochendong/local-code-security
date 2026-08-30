@@ -11,6 +11,7 @@ requires-python = ">=3.11,<3.14"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Local Code Security contributors" }]
 dependencies = [
+  "cryptography>=50,<51",
   "httpx>=0.28,<1",
   "jsonschema>=4.23,<5",
   "mcp>=2.1.1,<2.2",

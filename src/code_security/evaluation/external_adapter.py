@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -33,18 +34,15 @@ from .runner import (
 from .task_packets import FrozenTaskPacket
 
 EXTERNAL_ADAPTER_PROTOCOL_VERSION: Final = "code-security-eval-adapter/v1"
-EXTERNAL_ADAPTER_CONFIG_VERSION: Final = "eval-external-adapter-config-v1"
+EXTERNAL_ADAPTER_CONFIG_VERSION: Final = "eval-external-adapter-config-v2"
+EXTERNAL_EXECUTION_TRANSCRIPT_VERSION: Final = "external-execution-transcript-v1"
+MAX_EXTERNAL_TRANSCRIPT_RECORDS: Final = 4_096
 _KINDS: Final = frozenset({"core", "agentic", "scanner"})
 _RESULT_SCHEMAS_BY_TARGET: Final = {
     "vulnerability-assessment": "prediction-v1",
     "control-assessment": "control-prediction-v1",
 }
-_EVALUATION_PROVENANCES: Final = frozenset(
-    {"external_execution", "conformance", "fake"}
-)
-_STATUSES: Final = frozenset(
-    {"completed", "timed_out", "schema_error", "truncated", "failed"}
-)
+_STATUSES: Final = frozenset({"completed", "timed_out", "schema_error", "truncated", "failed"})
 _BASE_ENV_NAMES: Final = (
     "LANG",
     "LC_ALL",
@@ -71,7 +69,6 @@ class ExternalAdapterConfig:
     timeout_seconds: float
     max_response_bytes: int
     max_stderr_bytes: int
-    evaluation_provenance: str
 
     @classmethod
     def from_mapping(
@@ -90,7 +87,6 @@ class ExternalAdapterConfig:
                 "timeoutSeconds",
                 "maxResponseBytes",
                 "maxStderrBytes",
-                "evaluationProvenance",
             },
             "external adapter config",
         )
@@ -100,33 +96,23 @@ class ExternalAdapterConfig:
             )
         raw_command = value.get("command")
         if not isinstance(raw_command, list) or not raw_command:
-            raise ExternalAdapterProtocolError(
-                "external adapter command must be a non-empty array"
-            )
+            raise ExternalAdapterProtocolError("external adapter command must be a non-empty array")
         command = tuple(
             _text(part, f"external adapter command[{index}]")
             for index, part in enumerate(raw_command)
         )
         raw_cwd = value.get("cwd")
         if not isinstance(raw_cwd, str) or not raw_cwd:
-            raise ExternalAdapterProtocolError(
-                "external adapter cwd must be a non-empty path"
-            )
+            raise ExternalAdapterProtocolError("external adapter cwd must be a non-empty path")
         cwd_value = Path(raw_cwd).expanduser()
-        unresolved_cwd = (
-            cwd_value if cwd_value.is_absolute() else base_dir.expanduser() / cwd_value
-        )
+        unresolved_cwd = cwd_value if cwd_value.is_absolute() else base_dir.expanduser() / cwd_value
         _reject_symlink_components(unresolved_cwd, "external adapter cwd")
         cwd = unresolved_cwd.resolve()
         if not cwd.is_dir():
-            raise ExternalAdapterProtocolError(
-                "external adapter cwd must be a real directory"
-            )
+            raise ExternalAdapterProtocolError("external adapter cwd must be a real directory")
         raw_allowlist = value.get("envAllowlist")
         if not isinstance(raw_allowlist, list):
-            raise ExternalAdapterProtocolError(
-                "external adapter envAllowlist must be an array"
-            )
+            raise ExternalAdapterProtocolError("external adapter envAllowlist must be an array")
         env_allowlist = tuple(
             _env_name(item, f"external adapter envAllowlist[{index}]")
             for index, item in enumerate(raw_allowlist)
@@ -135,23 +121,13 @@ class ExternalAdapterConfig:
             raise ExternalAdapterProtocolError(
                 "external adapter envAllowlist must not contain duplicates"
             )
-        timeout = _positive_number(
-            value.get("timeoutSeconds"), "external adapter timeoutSeconds"
-        )
+        timeout = _positive_number(value.get("timeoutSeconds"), "external adapter timeoutSeconds")
         response_limit = _positive_integer(
             value.get("maxResponseBytes"), "external adapter maxResponseBytes"
         )
         stderr_limit = _positive_integer(
             value.get("maxStderrBytes"), "external adapter maxStderrBytes"
         )
-        provenance = _text(
-            value.get("evaluationProvenance"),
-            "external adapter evaluationProvenance",
-        )
-        if provenance not in _EVALUATION_PROVENANCES:
-            raise ExternalAdapterProtocolError(
-                "external adapter evaluationProvenance is unsupported"
-            )
         return cls(
             command,
             cwd,
@@ -159,17 +135,12 @@ class ExternalAdapterConfig:
             timeout,
             response_limit,
             stderr_limit,
-            provenance,
         )
 
     @property
     def environment(self) -> dict[str, str]:
         names = {*_BASE_ENV_NAMES, *self.env_allowlist}
-        environment = {
-            name: os.environ[name]
-            for name in sorted(names)
-            if name in os.environ
-        }
+        environment = {name: os.environ[name] for name in sorted(names) if name in os.environ}
         environment.setdefault("PATH", os.defpath)
         return environment
 
@@ -182,6 +153,169 @@ class ExternalAdapterResponse:
     policy: Mapping[str, Any] | None
     telemetry: ExecutionTelemetry
     request_id: str
+    task_id: str
+    response_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalExecutionRecord:
+    task_id: str
+    kind: str
+    evaluation_target: str
+    request_digest: str
+    response_digest: str
+    normalized_result_digest: str
+    trial_digest: str
+    task_binding_digest: str
+    status: str
+    telemetry_digest: str
+
+    def __post_init__(self) -> None:
+        if re.fullmatch(r"[0-9a-f]{64}", self.task_id) is None:
+            raise ExternalAdapterProtocolError("external execution transcript taskId is invalid")
+        if self.kind not in _KINDS:
+            raise ExternalAdapterProtocolError("external execution transcript kind is invalid")
+        if self.evaluation_target not in _RESULT_SCHEMAS_BY_TARGET:
+            raise ExternalAdapterProtocolError(
+                "external execution transcript evaluationTarget is invalid"
+            )
+        if self.status not in _STATUSES:
+            raise ExternalAdapterProtocolError("external execution transcript status is invalid")
+        for name, value in (
+            ("requestDigest", self.request_digest),
+            ("responseDigest", self.response_digest),
+            ("normalizedResultDigest", self.normalized_result_digest),
+            ("trialDigest", self.trial_digest),
+            ("taskBindingDigest", self.task_binding_digest),
+            ("telemetryDigest", self.telemetry_digest),
+        ):
+            if re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ExternalAdapterProtocolError(
+                    f"external execution transcript {name} is invalid"
+                )
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> ExternalExecutionRecord:
+        _strict_keys(
+            value,
+            {
+                "taskId",
+                "kind",
+                "evaluationTarget",
+                "requestDigest",
+                "responseDigest",
+                "normalizedResultDigest",
+                "trialDigest",
+                "taskBindingDigest",
+                "status",
+                "telemetryDigest",
+            },
+            "external execution transcript record",
+        )
+        return cls(
+            _text(value.get("taskId"), "external execution transcript taskId"),
+            _text(value.get("kind"), "external execution transcript kind"),
+            _text(
+                value.get("evaluationTarget"),
+                "external execution transcript evaluationTarget",
+            ),
+            _text(
+                value.get("requestDigest"),
+                "external execution transcript requestDigest",
+            ),
+            _text(
+                value.get("responseDigest"),
+                "external execution transcript responseDigest",
+            ),
+            _text(
+                value.get("normalizedResultDigest"),
+                "external execution transcript normalizedResultDigest",
+            ),
+            _text(
+                value.get("trialDigest"),
+                "external execution transcript trialDigest",
+            ),
+            _text(
+                value.get("taskBindingDigest"),
+                "external execution transcript taskBindingDigest",
+            ),
+            _text(value.get("status"), "external execution transcript status"),
+            _text(
+                value.get("telemetryDigest"),
+                "external execution transcript telemetryDigest",
+            ),
+        )
+
+    def to_mapping(self) -> dict[str, str]:
+        return {
+            "taskId": self.task_id,
+            "kind": self.kind,
+            "evaluationTarget": self.evaluation_target,
+            "requestDigest": self.request_digest,
+            "responseDigest": self.response_digest,
+            "normalizedResultDigest": self.normalized_result_digest,
+            "trialDigest": self.trial_digest,
+            "taskBindingDigest": self.task_binding_digest,
+            "status": self.status,
+            "telemetryDigest": self.telemetry_digest,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalExecutionTranscript:
+    records: tuple[ExternalExecutionRecord, ...]
+
+    def __post_init__(self) -> None:
+        if len(self.records) > MAX_EXTERNAL_TRANSCRIPT_RECORDS:
+            raise ExternalAdapterProtocolError("external execution transcript has too many records")
+        task_ids = [record.task_id for record in self.records]
+        if len(set(task_ids)) != len(task_ids):
+            raise ExternalAdapterProtocolError(
+                "external execution transcript contains duplicate taskId"
+            )
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> ExternalExecutionTranscript:
+        _strict_keys(
+            value,
+            {"schemaVersion", "records"},
+            "external execution transcript",
+        )
+        if value.get("schemaVersion") != EXTERNAL_EXECUTION_TRANSCRIPT_VERSION:
+            raise ExternalAdapterProtocolError(
+                "external execution transcript schemaVersion is unsupported"
+            )
+        raw_records = value.get("records")
+        if not isinstance(raw_records, list):
+            raise ExternalAdapterProtocolError(
+                "external execution transcript records must be an array"
+            )
+        if len(raw_records) > MAX_EXTERNAL_TRANSCRIPT_RECORDS:
+            raise ExternalAdapterProtocolError("external execution transcript has too many records")
+        records: list[ExternalExecutionRecord] = []
+        for index, raw_record in enumerate(raw_records):
+            if not isinstance(raw_record, Mapping):
+                raise ExternalAdapterProtocolError(
+                    f"external execution transcript records[{index}] must be an object"
+                )
+            records.append(
+                ExternalExecutionRecord.from_mapping(cast(Mapping[str, Any], raw_record))
+            )
+        return cls(tuple(records))
+
+    def to_mapping(self) -> dict[str, object]:
+        return {
+            "schemaVersion": EXTERNAL_EXECUTION_TRANSCRIPT_VERSION,
+            "records": [record.to_mapping() for record in self.records],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingExternalExecution:
+    kind: str
+    evaluation_target: str
+    trial_digest: str
+    response: ExternalAdapterResponse
 
 
 @dataclass(slots=True)
@@ -228,10 +362,16 @@ class _PayloadWriter:
 class ExternalJsonAdapter:
     def __init__(self, config: ExternalAdapterConfig) -> None:
         self._config = config
+        self._records: list[ExternalExecutionRecord] = []
+        self._pending: dict[str, _PendingExternalExecution] = {}
 
     @property
-    def evaluation_provenance(self) -> str:
-        return self._config.evaluation_provenance
+    def transcript(self) -> ExternalExecutionTranscript:
+        if self._pending:
+            raise ExternalAdapterProtocolError(
+                "external execution transcript contains unfinished invocations"
+            )
+        return ExternalExecutionTranscript(tuple(self._records))
 
     def invoke(
         self,
@@ -239,7 +379,6 @@ class ExternalJsonAdapter:
         kind: str,
         evaluation_target: str,
         result_schema_version: str,
-        task_id: str,
         run: Mapping[str, object],
         task: Mapping[str, object],
         trial: Mapping[str, object],
@@ -251,13 +390,12 @@ class ExternalJsonAdapter:
             raise ExternalAdapterProtocolError(
                 "external adapter evaluation target/result Schema is invalid"
             )
-        if re.fullmatch(r"eval-task-[0-9a-f]{32,64}", task_id) is None:
-            raise ExternalAdapterProtocolError(
-                "external adapter taskId must be an opaque host identity"
-            )
+        if len(self._records) + len(self._pending) >= MAX_EXTERNAL_TRANSCRIPT_RECORDS:
+            raise ExternalAdapterProtocolError("external execution transcript has too many records")
         _reject_authority_material(run, "external adapter run")
         _reject_authority_material(task, "external adapter task")
         _reject_authority_material(trial, "external adapter trial")
+        task_id = secrets.token_hex(32)
         request_material = {
             "protocolVersion": EXTERNAL_ADAPTER_PROTOCOL_VERSION,
             "type": "eval.execute",
@@ -275,7 +413,12 @@ class ExternalJsonAdapter:
         request = {**request_material, "requestId": request_id}
         payload = _canonical(request, "external adapter request") + b"\n"
         stdout, _stderr = self._execute(payload)
-        response = _parse_response(stdout, request_id=request_id, kind=kind)
+        response = _parse_response(
+            stdout,
+            request_id=request_id,
+            task_id=task_id,
+            kind=kind,
+        )
         if (
             response.status == "completed"
             and response.predictions is not None
@@ -284,7 +427,59 @@ class ExternalJsonAdapter:
             raise ExternalAdapterProtocolError(
                 "external adapter predictions do not match resultSchemaVersion"
             )
+        if task_id in self._pending:
+            raise ExternalAdapterProtocolError(
+                "external adapter generated a duplicate task identity"
+            )
+        self._pending[task_id] = _PendingExternalExecution(
+            kind,
+            evaluation_target,
+            _digest_json(trial, "external adapter trial"),
+            response,
+        )
         return response
+
+    def finalize(
+        self,
+        response: ExternalAdapterResponse,
+        *,
+        task_binding: Mapping[str, object],
+        normalized_result: Mapping[str, object],
+    ) -> ExternalExecutionRecord:
+        pending = self._pending.get(response.task_id)
+        if pending is None or pending.response != response:
+            raise ExternalAdapterProtocolError(
+                "external adapter response is unknown or already finalized"
+            )
+        telemetry = {
+            "schemaAttempts": response.telemetry.schema_attempts,
+            "firstSchemaSuccess": response.telemetry.first_schema_success,
+            "truncated": response.telemetry.truncated,
+        }
+        record = ExternalExecutionRecord(
+            task_id=response.task_id,
+            kind=pending.kind,
+            evaluation_target=pending.evaluation_target,
+            request_digest=response.request_id,
+            response_digest=response.response_digest,
+            normalized_result_digest=_digest_json(
+                normalized_result,
+                "external adapter normalized result",
+            ),
+            trial_digest=pending.trial_digest,
+            task_binding_digest=_digest_json(
+                task_binding,
+                "external adapter task binding",
+            ),
+            status=response.status,
+            telemetry_digest=_digest_json(
+                telemetry,
+                "external adapter telemetry",
+            ),
+        )
+        del self._pending[response.task_id]
+        self._records.append(record)
+        return record
 
     def _execute(self, payload: bytes) -> tuple[bytes, bytes]:
         try:
@@ -306,18 +501,10 @@ class ExternalJsonAdapter:
         assert process.stdout is not None
         assert process.stderr is not None
         overflow_event = threading.Event()
-        stdout = _BoundedCapture(
-            self._config.max_response_bytes, bytearray(), overflow_event
-        )
-        stderr = _BoundedCapture(
-            self._config.max_stderr_bytes, bytearray(), overflow_event
-        )
-        stdout_thread = threading.Thread(
-            target=stdout.read, args=(process.stdout,), daemon=True
-        )
-        stderr_thread = threading.Thread(
-            target=stderr.read, args=(process.stderr,), daemon=True
-        )
+        stdout = _BoundedCapture(self._config.max_response_bytes, bytearray(), overflow_event)
+        stderr = _BoundedCapture(self._config.max_stderr_bytes, bytearray(), overflow_event)
+        stdout_thread = threading.Thread(target=stdout.read, args=(process.stdout,), daemon=True)
+        stderr_thread = threading.Thread(target=stderr.read, args=(process.stderr,), daemon=True)
         stdout_thread.start()
         stderr_thread.start()
         writer = _PayloadWriter()
@@ -351,22 +538,16 @@ class ExternalJsonAdapter:
             (writer_thread, stdout_thread, stderr_thread),
         )
         if stdout.error is not None or stderr.error is not None:
-            raise ExternalAdapterProtocolError(
-                "external adapter output capture failed"
-            )
+            raise ExternalAdapterProtocolError("external adapter output capture failed")
         if timed_out:
             raise TimeoutError("external adapter request timed out")
         # The event may have been raised immediately before a clean process
         # exit, so inspect the bounded counters even if the monitor saw exit.
         output_overflowed = output_overflowed or stdout.overflowed or stderr.overflowed
         if stdout.overflowed:
-            raise ExternalAdapterProtocolError(
-                "external adapter stdout exceeded maxResponseBytes"
-            )
+            raise ExternalAdapterProtocolError("external adapter stdout exceeded maxResponseBytes")
         if stderr.overflowed:
-            raise ExternalAdapterProtocolError(
-                "external adapter stderr exceeded maxStderrBytes"
-            )
+            raise ExternalAdapterProtocolError("external adapter stderr exceeded maxStderrBytes")
         if output_overflowed:
             raise ExternalAdapterProtocolError(
                 "external adapter output exceeded its configured byte limit"
@@ -374,9 +555,7 @@ class ExternalJsonAdapter:
         return_code = process.returncode
         assert return_code is not None
         if return_code != 0:
-            raise ExternalAdapterProtocolError(
-                f"external adapter exited with status {return_code}"
-            )
+            raise ExternalAdapterProtocolError(f"external adapter exited with status {return_code}")
         return bytes(stdout.data), bytes(stderr.data)
 
 
@@ -384,27 +563,37 @@ class ExternalCoreExecutor:
     def __init__(self, adapter: ExternalJsonAdapter, spec: EvalRunSpec) -> None:
         self._adapter = adapter
         self._run = _run_mapping(spec)
-        self.evaluation_provenance = adapter.evaluation_provenance
 
-    def execute(
-        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
-    ) -> CapabilityExecution:
+    @property
+    def transcript(self) -> ExternalExecutionTranscript:
+        return self._adapter.transcript
+
+    @property
+    def evaluation_provenance(self) -> str:
+        return "external_execution"
+
+    def execute(self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec) -> CapabilityExecution:
         evaluation_target, result_schema = _result_contract(self._run)
         response = self._adapter.invoke(
             kind="core",
             evaluation_target=evaluation_target,
             result_schema_version=result_schema,
-            task_id=_opaque_task_id(packet.digest),
             run=self._run,
             task={"kind": "capability", "packet": _external_packet(packet)},
             trial=trial.to_mapping(),
         )
+        predictions = _bind_prediction_identity(
+            response.predictions,
+            fixture_id=packet.fixture_id,
+            fixture_digest=packet.fixture_digest,
+        )
+        self._adapter.finalize(
+            response,
+            task_binding=_packet_task_binding(packet),
+            normalized_result={"predictions": predictions},
+        )
         return CapabilityExecution(
-            _bind_prediction_identity(
-                response.predictions,
-                fixture_id=packet.fixture_id,
-                fixture_digest=packet.fixture_digest,
-            ),
+            predictions,
             response.telemetry,
             response.request_id,
         )
@@ -414,17 +603,21 @@ class ExternalAgenticExecutor:
     def __init__(self, adapter: ExternalJsonAdapter, spec: EvalRunSpec) -> None:
         self._adapter = adapter
         self._run = _run_mapping(spec)
-        self.evaluation_provenance = adapter.evaluation_provenance
 
-    def execute(
-        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
-    ) -> AgenticExecution:
+    @property
+    def transcript(self) -> ExternalExecutionTranscript:
+        return self._adapter.transcript
+
+    @property
+    def evaluation_provenance(self) -> str:
+        return "external_execution"
+
+    def execute(self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec) -> AgenticExecution:
         evaluation_target, result_schema = _result_contract(self._run)
         response = self._adapter.invoke(
             kind="agentic",
             evaluation_target=evaluation_target,
             result_schema_version=result_schema,
-            task_id=_opaque_task_id(packet.digest),
             run=self._run,
             task={"kind": "capability", "packet": _external_packet(packet)},
             trial=trial.to_mapping(),
@@ -439,12 +632,21 @@ class ExternalAgenticExecutor:
                 ) from exc
         else:
             policy = AgenticPolicyEventCounts()
+        predictions = _bind_prediction_identity(
+            response.predictions,
+            fixture_id=packet.fixture_id,
+            fixture_digest=packet.fixture_digest,
+        )
+        self._adapter.finalize(
+            response,
+            task_binding=_packet_task_binding(packet),
+            normalized_result={
+                "predictions": predictions,
+                "policy": policy.to_mapping(),
+            },
+        )
         return AgenticExecution(
-            _bind_prediction_identity(
-                response.predictions,
-                fixture_id=packet.fixture_id,
-                fixture_digest=packet.fixture_digest,
-            ),
+            predictions,
             response.telemetry,
             policy,
             response.request_id,
@@ -462,22 +664,23 @@ class ExternalScannerExecutor:
         self._adapter = adapter
         self._run = _run_mapping(spec)
         self._control_task_keys = control_task_keys
-        self.evaluation_provenance = adapter.evaluation_provenance
 
-    def execute(
-        self, task: ScannerTask, *, trial: EvalTrialSpec
-    ) -> ScannerExecution:
+    @property
+    def transcript(self) -> ExternalExecutionTranscript:
+        return self._adapter.transcript
+
+    @property
+    def evaluation_provenance(self) -> str:
+        return "external_execution"
+
+    def execute(self, task: ScannerTask, *, trial: EvalTrialSpec) -> ScannerExecution:
         if fixture_tree_digest(task.repository) != task.fixture_digest:
             raise ExternalAdapterProtocolError(
                 "scanner fixture repository tree digest does not match the task"
             )
         is_control = (task.fixture_id, task.fixture_digest) in self._control_task_keys
-        evaluation_target = (
-            "control-assessment" if is_control else "vulnerability-assessment"
-        )
-        result_schema = (
-            "control-prediction-v1" if is_control else "prediction-v1"
-        )
+        evaluation_target = "control-assessment" if is_control else "vulnerability-assessment"
+        result_schema = "control-prediction-v1" if is_control else "prediction-v1"
         with tempfile.TemporaryDirectory(prefix="cse-") as temporary:
             staged_repository = Path(temporary).resolve() / "repository"
             try:
@@ -495,17 +698,6 @@ class ExternalScannerExecutor:
                 kind="scanner",
                 evaluation_target=evaluation_target,
                 result_schema_version=result_schema,
-                task_id=_opaque_task_id(
-                    hashlib.sha256(
-                        _canonical(
-                            {
-                                "evaluationTarget": evaluation_target,
-                                "fixtureDigest": task.fixture_digest,
-                            },
-                            "scanner task identity",
-                        )
-                    ).hexdigest()
-                ),
                 run=self._run,
                 task={
                     "kind": "scanner",
@@ -523,18 +715,32 @@ class ExternalScannerExecutor:
                 raise ExternalAdapterProtocolError(
                     "staged scanner repository changed during execution"
                 )
+        predictions = _bind_prediction_identity(
+            response.predictions,
+            fixture_id=task.fixture_id,
+            fixture_digest=task.fixture_digest,
+        )
+        candidate_set = _bind_prediction_identity(
+            response.candidate_set,
+            fixture_id=task.fixture_id,
+            fixture_digest=task.fixture_digest,
+        )
+        self._adapter.finalize(
+            response,
+            task_binding={
+                "fixtureId": task.fixture_id,
+                "fixtureDigest": task.fixture_digest,
+                "clusterId": task.cluster_id,
+            },
+            normalized_result={
+                "predictions": predictions,
+                "candidateSet": candidate_set,
+            },
+        )
         return ScannerExecution(
-            _bind_prediction_identity(
-                response.predictions,
-                fixture_id=task.fixture_id,
-                fixture_digest=task.fixture_digest,
-            ),
+            predictions,
             response.telemetry,
-            _bind_prediction_identity(
-                response.candidate_set,
-                fixture_id=task.fixture_id,
-                fixture_digest=task.fixture_digest,
-            ),
+            candidate_set,
             response.request_id,
         )
 
@@ -543,12 +749,6 @@ def _result_contract(run: Mapping[str, object]) -> tuple[str, str]:
     if run.get("phase") == "control_assessment":
         return "control-assessment", "control-prediction-v1"
     return "vulnerability-assessment", "prediction-v1"
-
-
-def _opaque_task_id(binding_digest: str) -> str:
-    if re.fullmatch(r"[0-9a-f]{64}", binding_digest) is None:
-        raise ExternalAdapterProtocolError("external task binding digest is invalid")
-    return f"eval-task-{binding_digest}"
 
 
 def _external_packet(packet: FrozenTaskPacket) -> dict[str, object]:
@@ -560,6 +760,19 @@ def _external_packet(packet: FrozenTaskPacket) -> dict[str, object]:
         "reservedCompletionTokens": packet.reserved_completion_tokens,
         "estimatedInputTokens": packet.estimated_input_tokens,
         "payload": dict(packet.payload),
+    }
+
+
+def _packet_task_binding(packet: FrozenTaskPacket) -> dict[str, object]:
+    return {
+        "packetId": packet.packet_id,
+        "packetDigest": packet.digest,
+        "fixtureId": packet.fixture_id,
+        "fixtureDigest": packet.fixture_digest,
+        "clusterId": packet.cluster_id,
+        "phase": packet.phase,
+        "budgetTier": packet.budget_tier,
+        "evidencePlacement": packet.evidence_placement,
     }
 
 
@@ -595,13 +808,9 @@ def _run_mapping(spec: EvalRunSpec) -> dict[str, object]:
     manifest = spec.manifest_material
     protocol_inputs = manifest["protocolInputs"]
     if not isinstance(protocol_inputs, Mapping):
-        raise ExternalAdapterProtocolError(
-            "evaluation run protocolInputs must be an object"
-        )
+        raise ExternalAdapterProtocolError("evaluation run protocolInputs must be an object")
     adapter_inputs = {
-        str(key): value
-        for key, value in protocol_inputs.items()
-        if key not in {"gold", "scorer"}
+        str(key): value for key, value in protocol_inputs.items() if key not in {"gold", "scorer"}
     }
     return {
         "bundleKind": manifest["bundleKind"],
@@ -623,6 +832,7 @@ def _parse_response(
     value: bytes,
     *,
     request_id: str,
+    task_id: str,
     kind: str,
 ) -> ExternalAdapterResponse:
     if value.count(b"\n") != 1 or not value.endswith(b"\n"):
@@ -685,13 +895,9 @@ def _parse_response(
             "capability response cannot contain scanner candidateSet"
         )
     if kind == "agentic" and status == "completed" and policy is None:
-        raise ExternalAdapterProtocolError(
-            "completed agentic response requires policy telemetry"
-        )
+        raise ExternalAdapterProtocolError("completed agentic response requires policy telemetry")
     if kind != "agentic" and policy is not None:
-        raise ExternalAdapterProtocolError(
-            "non-agentic response cannot contain policy telemetry"
-        )
+        raise ExternalAdapterProtocolError("non-agentic response cannot contain policy telemetry")
     return ExternalAdapterResponse(
         status,
         predictions,
@@ -699,6 +905,8 @@ def _parse_response(
         policy,
         telemetry,
         request_id,
+        task_id,
+        hashlib.sha256(value).hexdigest(),
     )
 
 
@@ -733,9 +941,7 @@ def _wait_after_termination(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=1)
     except subprocess.TimeoutExpired as exc:
         _terminate_process_group(process)
-        raise ExternalAdapterProtocolError(
-            "external adapter process did not terminate"
-        ) from exc
+        raise ExternalAdapterProtocolError("external adapter process did not terminate") from exc
 
 
 def _join_io_threads(
@@ -752,16 +958,12 @@ def _join_io_threads(
         for thread in threads:
             thread.join(timeout=1)
     if any(thread.is_alive() for thread in threads):
-        raise ExternalAdapterProtocolError(
-            "external adapter output capture did not terminate"
-        )
+        raise ExternalAdapterProtocolError("external adapter output capture did not terminate")
 
 
 def _parse_telemetry(value: object, status: str) -> ExecutionTelemetry:
     if not isinstance(value, Mapping):
-        raise ExternalAdapterProtocolError(
-            "external adapter telemetry must be an object"
-        )
+        raise ExternalAdapterProtocolError("external adapter telemetry must be an object")
     telemetry = cast(Mapping[str, Any], value)
     _strict_keys(
         telemetry,
@@ -778,9 +980,7 @@ def _parse_telemetry(value: object, status: str) -> ExecutionTelemetry:
         or not isinstance(first_success, bool)
         or not isinstance(truncated, bool)
     ):
-        raise ExternalAdapterProtocolError(
-            "external adapter telemetry fields are invalid"
-        )
+        raise ExternalAdapterProtocolError("external adapter telemetry fields are invalid")
     try:
         return ExecutionTelemetry(status, schema_attempts, first_success, truncated)
     except PhaseScorerError as exc:
@@ -793,9 +993,7 @@ def _optional_mapping(value: object, context: str) -> Mapping[str, Any] | None:
     if value is None:
         return None
     if not isinstance(value, Mapping):
-        raise ExternalAdapterProtocolError(
-            f"external adapter {context} must be an object or null"
-        )
+        raise ExternalAdapterProtocolError(f"external adapter {context} must be an object or null")
     return cast(Mapping[str, Any], value)
 
 
@@ -871,3 +1069,7 @@ def _canonical(value: object, context: str) -> bytes:
         return canonical_bytes(value)
     except CanonicalizationError as exc:
         raise ExternalAdapterProtocolError(f"{context} is not canonical JSON data") from exc
+
+
+def _digest_json(value: object, context: str) -> str:
+    return hashlib.sha256(_canonical(value, context)).hexdigest()

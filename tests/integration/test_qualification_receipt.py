@@ -17,6 +17,10 @@ from code_security.evaluation.bundles import (
     EvalBundleStore,
     verify_bundle,
 )
+from code_security.evaluation.execution_attestation import (
+    initialize_authority,
+    load_trusted_authority,
+)
 from code_security.evaluation.protocol import (
     BootstrapResult,
     EvalProfile,
@@ -73,10 +77,14 @@ def _input_bundle(root: Path, *, kind: str, model_id: str) -> Path:
         }
     profile = EvalProfile.from_mapping(_profile_document(value))
     value["benchmarkProtocolId"] = profile.benchmark_protocol_id
-    return EvalBundleStore(root).seal(
-        value,
-        {"profile.json": _profile_document(value)},
-    ).path
+    return (
+        EvalBundleStore(root)
+        .seal(
+            value,
+            {"profile.json": _profile_document(value)},
+        )
+        .path
+    )
 
 
 def _assessment(
@@ -171,9 +179,7 @@ def test_not_evaluable_receipt_never_grants_benchmark_status(tmp_path: Path) -> 
 def test_receipt_rejects_non_qualification_bundle(
     tmp_path: Path,
 ) -> None:
-    candidate_path = _input_bundle(
-        tmp_path / "candidate", kind="candidate", model_id="local"
-    )
+    candidate_path = _input_bundle(tmp_path / "candidate", kind="candidate", model_id="local")
     with pytest.raises(QualificationReceiptError, match="bundleKind"):
         verify_qualification_receipt(candidate_path)
 
@@ -191,9 +197,7 @@ def test_receipt_rejects_inconsistent_candidate_protocol_or_model_digest(
     invalid_digest: str,
     message: str,
 ) -> None:
-    candidate_path = _input_bundle(
-        tmp_path / "candidate", kind="candidate", model_id="local"
-    )
+    candidate_path = _input_bundle(tmp_path / "candidate", kind="candidate", model_id="local")
     candidate = verify_bundle(candidate_path)
 
     core = {
@@ -283,13 +287,14 @@ def test_complete_aggregate_receipt_is_the_only_model_authorization(
 
     receipt = seal_aggregate_qualification_receipt(
         EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(
-            suite.scanner_candidate, suite.capability_pairs
-        ),
+        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
         bootstrap_iterations=100,
     )
-    verified = verify_aggregate_qualification_receipt(receipt.path)
+    verified = verify_aggregate_qualification_receipt(
+        receipt.path, trusted_authority=suite.trusted_authority
+    )
 
     assert verified.grants_benchmark_qualification is True
     assert verified.grants_benchmark_for(identity, verified.execution_profile)
@@ -303,7 +308,7 @@ def test_complete_aggregate_receipt_is_the_only_model_authorization(
     assert len(verified.matrix_digest) == 64
 
 
-def test_conformance_control_predictions_never_grant_model_qualification(
+def test_perfect_fake_matrix_cannot_choose_its_own_authority_or_survive_rotation(
     tmp_path: Path,
 ) -> None:
     identity = {
@@ -322,18 +327,63 @@ def test_conformance_control_predictions_never_grant_model_qualification(
         control_provenance="conformance",
     )
 
+    installation = initialize_authority(tmp_path / "installation-authority")
+    rotated = load_trusted_authority(installation.public_key, installation.public_key_digest)
+
+    with pytest.raises(QualificationReceiptError, match=r"authority|signature"):
+        seal_aggregate_qualification_receipt(
+            EvalBundleStore(tmp_path / "qualification-bundles"),
+            evidence=AggregateQualificationEvidence(
+                suite.scanner_candidate, suite.capability_pairs
+            ),
+            evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+            trusted_authority=rotated,
+            bootstrap_iterations=100,
+        )
+
     receipt = seal_aggregate_qualification_receipt(
-        EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(
-            suite.scanner_candidate, suite.capability_pairs
-        ),
+        EvalBundleStore(tmp_path / "trusted-qualification-bundles"),
+        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
         bootstrap_iterations=100,
     )
-
     assert receipt.status is QualificationStatus.NOT_QUALIFIED
-    assert receipt.grants_benchmark_qualification is False
     assert any("provenance" in reason for reason in receipt.reasons)
+    assert receipt.grants_benchmark_qualification is False
+    assert (
+        verify_aggregate_qualification_receipt(receipt.path).grants_benchmark_qualification is False
+    )
+    with pytest.raises(QualificationReceiptError, match="authority"):
+        verify_aggregate_qualification_receipt(receipt.path, trusted_authority=rotated)
+
+
+def test_aggregate_rejects_one_bundle_from_a_different_local_authority(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "provider": "local-vllm",
+        "modelId": "qwen3-8b",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4_k_m",
+        "serverVersion": "vllm-1.0",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    trusted = build_fake_qualification_suite(tmp_path / "trusted", candidate_identity=identity)
+    foreign = build_fake_qualification_suite(tmp_path / "foreign", candidate_identity=identity)
+    mixed_pairs = list(trusted.capability_pairs)
+    mixed_pairs[0] = (foreign.capability_pairs[0][0], mixed_pairs[0][1])
+
+    with pytest.raises(QualificationReceiptError, match=r"authority|signature"):
+        seal_aggregate_qualification_receipt(
+            EvalBundleStore(tmp_path / "qualification-bundles"),
+            evidence=AggregateQualificationEvidence(trusted.scanner_candidate, tuple(mixed_pairs)),
+            evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+            trusted_authority=trusted.trusted_authority,
+            bootstrap_iterations=100,
+        )
 
 
 @pytest.mark.parametrize(
@@ -380,6 +430,7 @@ def test_empty_summary_only_rows_cannot_grant_qualification(
                 suite.scanner_candidate, suite.capability_pairs
             ),
             evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+            trusted_authority=suite.trusted_authority,
             bootstrap_iterations=100,
         )
 
@@ -428,7 +479,7 @@ def test_empty_summary_only_rows_cannot_grant_qualification(
         ),
         (
             {"unapproved_cell": ("model-capability-core", "discovery", 32_768)},
-            "approved",
+            "approval",
         ),
         ({"scanner_candidate_evidence": False}, "candidate evidence"),
     ),
@@ -459,6 +510,7 @@ def test_aggregate_rejects_incomplete_or_untrusted_evidence(
                 suite.scanner_candidate, suite.capability_pairs
             ),
             evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+            trusted_authority=suite.trusted_authority,
             bootstrap_iterations=100,
         )
 
@@ -484,14 +536,15 @@ def test_aggregate_seals_scanner_gate_failure_as_not_qualified(
 
     receipt = seal_aggregate_qualification_receipt(
         EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(
-            suite.scanner_candidate, suite.capability_pairs
-        ),
+        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
         bootstrap_iterations=100,
     )
 
-    verified = verify_aggregate_qualification_receipt(receipt.path)
+    verified = verify_aggregate_qualification_receipt(
+        receipt.path, trusted_authority=suite.trusted_authority
+    )
     assert verified.status is QualificationStatus.NOT_QUALIFIED
     assert verified.grants_benchmark_qualification is False
     assert any("Scanner E2E" in reason for reason in verified.reasons)
@@ -519,14 +572,15 @@ def test_aggregate_recomputes_scanner_control_gate_instead_of_trusting_pass_bool
 
     receipt = seal_aggregate_qualification_receipt(
         EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(
-            suite.scanner_candidate, suite.capability_pairs
-        ),
+        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
         bootstrap_iterations=100,
     )
 
-    verified = verify_aggregate_qualification_receipt(receipt.path)
+    verified = verify_aggregate_qualification_receipt(
+        receipt.path, trusted_authority=suite.trusted_authority
+    )
     assert verified.status is QualificationStatus.NOT_QUALIFIED
     assert not verified.grants_benchmark_qualification
     assert any("control" in reason.lower() for reason in verified.reasons)
@@ -557,14 +611,15 @@ def test_aggregate_recomputes_control_capability_absolute_gate(
 
     receipt = seal_aggregate_qualification_receipt(
         EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(
-            suite.scanner_candidate, suite.capability_pairs
-        ),
+        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
         bootstrap_iterations=100,
     )
 
-    verified = verify_aggregate_qualification_receipt(receipt.path)
+    verified = verify_aggregate_qualification_receipt(
+        receipt.path, trusted_authority=suite.trusted_authority
+    )
     assert verified.status is QualificationStatus.NOT_QUALIFIED
     assert any("control" in reason.lower() for reason in verified.reasons)
 
@@ -582,9 +637,7 @@ def test_aggregate_rejects_control_counts_that_do_not_recompute_from_trials(
         "tokenizerDigest": "b" * 64,
         "chatTemplateDigest": "c" * 64,
     }
-    suite = build_fake_qualification_suite(
-        tmp_path / "evidence", candidate_identity=identity
-    )
+    suite = build_fake_qualification_suite(tmp_path / "evidence", candidate_identity=identity)
     pairs = list(suite.capability_pairs)
     pair_index = next(
         index
@@ -608,13 +661,12 @@ def test_aggregate_rejects_control_counts_that_do_not_recompute_from_trials(
     )
     pairs[pair_index] = (verify_bundle(forged_ref.path), reference)
 
-    with pytest.raises(QualificationReceiptError, match="do not match its trials"):
+    with pytest.raises(QualificationReceiptError, match="content binding"):
         seal_aggregate_qualification_receipt(
             EvalBundleStore(tmp_path / "qualification-bundles"),
-            evidence=AggregateQualificationEvidence(
-                suite.scanner_candidate, tuple(pairs)
-            ),
+            evidence=AggregateQualificationEvidence(suite.scanner_candidate, tuple(pairs)),
             evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+            trusted_authority=suite.trusted_authority,
             bootstrap_iterations=100,
         )
 
@@ -632,9 +684,7 @@ def test_receipt_rejects_resealed_control_packet_digest_not_in_trust_root(
         "tokenizerDigest": "b" * 64,
         "chatTemplateDigest": "c" * 64,
     }
-    suite = build_fake_qualification_suite(
-        tmp_path / "evidence", candidate_identity=identity
-    )
+    suite = build_fake_qualification_suite(tmp_path / "evidence", candidate_identity=identity)
     pairs = list(suite.capability_pairs)
     pair_index = next(
         index
@@ -653,18 +703,15 @@ def test_receipt_rejects_resealed_control_packet_digest_not_in_trust_root(
     trials = evidence["trials"]
     assert isinstance(trials, list)
     trials[0]["rows"][0]["packetDigest"] = "f" * 64
-    forged_ref = EvalBundleStore(tmp_path / "forged-packet").seal(
-        forged_manifest, forged_documents
-    )
+    forged_ref = EvalBundleStore(tmp_path / "forged-packet").seal(forged_manifest, forged_documents)
     pairs[pair_index] = (verify_bundle(forged_ref.path), reference)
 
-    with pytest.raises(QualificationReceiptError, match="trusted packet manifest"):
+    with pytest.raises(QualificationReceiptError, match="host evidence"):
         seal_aggregate_qualification_receipt(
             EvalBundleStore(tmp_path / "qualification-bundles"),
-            evidence=AggregateQualificationEvidence(
-                suite.scanner_candidate, tuple(pairs)
-            ),
+            evidence=AggregateQualificationEvidence(suite.scanner_candidate, tuple(pairs)),
             evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+            trusted_authority=suite.trusted_authority,
             bootstrap_iterations=100,
         )
 
@@ -712,23 +759,21 @@ def test_aggregate_seals_capability_quality_and_power_results(
 
     receipt = seal_aggregate_qualification_receipt(
         EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(
-            suite.scanner_candidate, suite.capability_pairs
-        ),
+        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
         bootstrap_iterations=100,
     )
 
-    verified = verify_aggregate_qualification_receipt(receipt.path)
+    verified = verify_aggregate_qualification_receipt(
+        receipt.path, trusted_authority=suite.trusted_authority
+    )
     assert verified.status is expected_status
     assert verified.grants_benchmark_qualification is False
     assert any(reason_fragment in reason for reason in verified.reasons)
     cell_assessments = verified.assessment["capabilityCells"]
     assert isinstance(cell_assessments, list)
-    assert any(
-        cell["assessment"]["status"] == expected_status.value
-        for cell in cell_assessments
-    )
+    assert any(cell["assessment"]["status"] == expected_status.value for cell in cell_assessments)
 
 
 @pytest.mark.parametrize("pair_index", (0, 3, -1))
@@ -752,10 +797,9 @@ def test_aggregate_verifier_rechecks_all_local_source_bundles(
     )
     receipt = seal_aggregate_qualification_receipt(
         EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(
-            suite.scanner_candidate, suite.capability_pairs
-        ),
+        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
         bootstrap_iterations=100,
     )
 
@@ -766,7 +810,9 @@ def test_aggregate_verifier_rechecks_all_local_source_bundles(
     source.write_text(json.dumps(value), encoding="utf-8")
 
     with pytest.raises(EvalBundleError, match=r"digest|size|canonical"):
-        verify_aggregate_qualification_receipt(receipt.path)
+        verify_aggregate_qualification_receipt(
+            receipt.path, trusted_authority=suite.trusted_authority
+        )
 
 
 def test_aggregate_receipt_expires_against_current_time_not_evaluation_time(
@@ -790,18 +836,21 @@ def test_aggregate_receipt_expires_against_current_time_not_evaluation_time(
     )
     receipt = seal_aggregate_qualification_receipt(
         EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(
-            suite.scanner_candidate, suite.capability_pairs
-        ),
+        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
         bootstrap_iterations=100,
     )
 
     assert receipt.expires_at == datetime(2026, 9, 28, tzinfo=UTC)
     assert verify_aggregate_qualification_receipt(
-        receipt.path, now=datetime(2026, 9, 28, tzinfo=UTC)
+        receipt.path,
+        now=datetime(2026, 9, 28, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
     ).grants_benchmark_qualification
     with pytest.raises(QualificationReceiptError, match="expired"):
         verify_aggregate_qualification_receipt(
-            receipt.path, now=datetime(2026, 9, 28, 0, 0, 1, tzinfo=UTC)
+            receipt.path,
+            now=datetime(2026, 9, 28, 0, 0, 1, tzinfo=UTC),
+            trusted_authority=suite.trusted_authority,
         )

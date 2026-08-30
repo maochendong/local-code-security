@@ -13,6 +13,7 @@ from typing import Any, Final, cast
 
 from code_security.contracts.canonical import CanonicalizationError, canonical_bytes
 
+from .bundle_attestation import BundleAttestationError, verify_execution_attestation
 from .bundles import EvalBundleStore, VerifiedEvalBundle, verify_bundle
 from .control_evidence import ControlEvidenceError, ControlEvidenceSet
 from .control_scorer import (
@@ -20,6 +21,7 @@ from .control_scorer import (
     ControlAggregateScore,
 )
 from .control_suite import load_bundled_control_qualification_suite
+from .execution_attestation import TrustedExecutionAuthority
 from .protocol import (
     EvalProfile,
     EvalProtocolError,
@@ -30,12 +32,8 @@ from .protocol import (
 from .qualification import BaselineState, QualificationAssessment, qualify_profile
 
 QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "qualification-receipt-v1"
-AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = (
-    "aggregate-qualification-receipt-v1"
-)
-AGGREGATE_QUALIFICATION_TRUST_BOUNDARY: Final = (
-    "local-content-addressed-bundle-store-v1"
-)
+AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "aggregate-qualification-receipt-v1"
+AGGREGATE_QUALIFICATION_TRUST_BOUNDARY: Final = "local-content-addressed-bundle-store-v1"
 _CAPABILITY_PHASES: Final = (
     "discovery",
     "control_assessment",
@@ -159,15 +157,15 @@ class VerifiedAggregateQualificationReceipt:
     scanner_candidate_bundle_id: str
     capability_cells: tuple[AggregateCapabilityCell, ...]
     evidence_bundle_ids: tuple[str, ...]
+    authority_digest: str
+    authority_verified: bool
 
     @property
     def grants_benchmark_qualification(self) -> bool:
         return (
-            self.status is QualificationStatus.BENCHMARK_QUALIFIED
-            and (
-                self.expires_at is None
-                or datetime.now(UTC) <= self.expires_at
-            )
+            self.authority_verified
+            and self.status is QualificationStatus.BENCHMARK_QUALIFIED
+            and (self.expires_at is None or datetime.now(UTC) <= self.expires_at)
         )
 
     def matches_model_profile(self, identity: Mapping[str, object] | str) -> bool:
@@ -221,6 +219,7 @@ def seal_aggregate_qualification_receipt(
     *,
     evidence: AggregateQualificationEvidence,
     evaluated_at: datetime,
+    trusted_authority: TrustedExecutionAuthority,
     bootstrap_iterations: int = 10_000,
 ) -> VerifiedAggregateQualificationReceipt:
     """Seal the complete local qualification matrix.
@@ -234,11 +233,13 @@ def seal_aggregate_qualification_receipt(
         evidence,
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
+        trusted_authority=trusted_authority,
     )
     document = _aggregate_document(
         prepared,
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
+        authority_digest=trusted_authority.public_key_digest,
     )
     scanner = prepared.scanner_bundle
     manifest = {
@@ -249,13 +250,16 @@ def seal_aggregate_qualification_receipt(
     manifest["bundleKind"] = "qualification"
     manifest["referenceMetadata"] = None
     reference = store.seal(manifest, {"aggregate-qualification.json": document})
-    return verify_aggregate_qualification_receipt(reference.path)
+    return verify_aggregate_qualification_receipt(
+        reference.path, trusted_authority=trusted_authority
+    )
 
 
 def verify_aggregate_qualification_receipt(
     path: Path,
     *,
     now: datetime | None = None,
+    trusted_authority: TrustedExecutionAuthority | None = None,
 ) -> VerifiedAggregateQualificationReceipt:
     bundle = verify_bundle(path)
     if bundle.manifest.get("bundleKind") != "qualification":
@@ -264,8 +268,7 @@ def verify_aggregate_qualification_receipt(
         )
     if set(bundle.documents) != {"aggregate-qualification.json"}:
         raise QualificationReceiptError(
-            "aggregate qualification bundle must contain exactly "
-            "aggregate-qualification.json"
+            "aggregate qualification bundle must contain exactly aggregate-qualification.json"
         )
     document = _mapping(
         bundle.documents["aggregate-qualification.json"],
@@ -291,6 +294,7 @@ def verify_aggregate_qualification_receipt(
             "capabilityCells",
             "evidenceBundleIds",
             "matrixDigest",
+            "authorityDigest",
         },
         "aggregate qualification receipt",
     )
@@ -299,16 +303,21 @@ def verify_aggregate_qualification_receipt(
             "aggregate qualification receipt schemaVersion is unsupported"
         )
     status = _status(document.get("status"), "aggregate qualification status")
-    assessment = _mapping(
-        document.get("assessment"), "aggregate qualification assessment"
+    authority_digest = _digest(
+        document.get("authorityDigest"), "aggregate qualification authority digest"
     )
+    if trusted_authority is not None and not hmac.compare_digest(
+        authority_digest, trusted_authority.public_key_digest
+    ):
+        raise QualificationReceiptError(
+            "aggregate qualification authority does not match the installation trust anchor"
+        )
+    assessment = _mapping(document.get("assessment"), "aggregate qualification assessment")
     if document.get("trustBoundary") != AGGREGATE_QUALIFICATION_TRUST_BOUNDARY:
         raise QualificationReceiptError(
             "aggregate qualification receipt trust boundary is unsupported"
         )
-    evaluated_at = _datetime(
-        document.get("evaluatedAt"), "aggregate qualification evaluatedAt"
-    )
+    evaluated_at = _datetime(document.get("evaluatedAt"), "aggregate qualification evaluatedAt")
     raw_expires_at = document.get("expiresAt")
     expires_at = (
         None
@@ -355,11 +364,13 @@ def verify_aggregate_qualification_receipt(
         AggregateQualificationEvidence(scanner, tuple(pairs)),
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
+        trusted_authority=trusted_authority,
     )
     expected_document = _aggregate_document(
         prepared,
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
+        authority_digest=authority_digest,
     )
     if _canonical(document, "aggregate qualification receipt") != _canonical(
         expected_document, "reconstructed aggregate qualification receipt"
@@ -378,9 +389,7 @@ def verify_aggregate_qualification_receipt(
             "aggregate reference model profile digest does not match evidence"
         )
     if reference_suite_digest != prepared.reference_suite_digest:
-        raise QualificationReceiptError(
-            "aggregate reference suite digest does not match evidence"
-        )
+        raise QualificationReceiptError("aggregate reference suite digest does not match evidence")
     if execution_profile_digest != prepared.execution_profile_digest:
         raise QualificationReceiptError(
             "aggregate execution profile digest does not match evidence"
@@ -388,19 +397,19 @@ def verify_aggregate_qualification_receipt(
     if _canonical(execution_profile, "aggregate execution profile") != _canonical(
         prepared.execution_profile, "reconstructed aggregate execution profile"
     ):
-        raise QualificationReceiptError(
-            "aggregate execution profile does not match evidence"
-        )
+        raise QualificationReceiptError("aggregate execution profile does not match evidence")
     if expires_at != prepared.expires_at:
-        raise QualificationReceiptError(
-            "aggregate qualification expiry does not match evidence"
-        )
+        raise QualificationReceiptError("aggregate qualification expiry does not match evidence")
     if required_tracks != _REQUIRED_TRACK_NAMES:
         raise QualificationReceiptError("aggregate required track matrix is incomplete")
     manifest_model = bundle.manifest.get("modelProfile")
-    if not isinstance(manifest_model, Mapping) or hashlib.sha256(
-        _canonical(manifest_model, "aggregate manifest model profile")
-    ).hexdigest() != model_digest:
+    if (
+        not isinstance(manifest_model, Mapping)
+        or hashlib.sha256(
+            _canonical(manifest_model, "aggregate manifest model profile")
+        ).hexdigest()
+        != model_digest
+    ):
         raise QualificationReceiptError(
             "aggregate receipt model profile does not match its manifest"
         )
@@ -445,6 +454,8 @@ def verify_aggregate_qualification_receipt(
         scanner.bundle_id,
         tuple(parsed_cells),
         prepared.evidence_bundle_ids,
+        authority_digest,
+        trusted_authority is not None,
     )
 
 
@@ -453,6 +464,7 @@ def _prepare_aggregate_evidence(
     *,
     evaluated_at: datetime,
     bootstrap_iterations: int,
+    trusted_authority: TrustedExecutionAuthority | None = None,
 ) -> _PreparedAggregateEvidence:
     if evaluated_at.tzinfo is None:
         raise QualificationReceiptError(
@@ -460,6 +472,8 @@ def _prepare_aggregate_evidence(
         )
     _positive_integer(bootstrap_iterations, "aggregate bootstrapIterations")
     scanner = evidence.scanner_candidate
+    if trusted_authority is not None:
+        _verify_aggregate_execution_attestations(evidence, trusted_authority)
     scanner_profile = _verified_profile(scanner, expected_kind="candidate")
     _require_control_protocol_bindings(scanner_profile, context="Scanner E2E")
     if (
@@ -474,9 +488,7 @@ def _prepare_aggregate_evidence(
         )
     scanner_assessment = _scanner_assessment(scanner)
     model_digest = scanner_profile.model_profile_digest
-    execution_profile = _execution_profile_from_manifest(
-        scanner.manifest, "Scanner E2E candidate"
-    )
+    execution_profile = _execution_profile_from_manifest(scanner.manifest, "Scanner E2E candidate")
     execution_profile_digest = hashlib.sha256(
         _canonical(execution_profile, "Scanner E2E execution profile")
     ).hexdigest()
@@ -509,9 +521,7 @@ def _prepare_aggregate_evidence(
             bootstrap_iterations=bootstrap_iterations,
         )
         if cell.key in seen:
-            raise QualificationReceiptError(
-                f"duplicate aggregate capability cell {cell.key}"
-            )
+            raise QualificationReceiptError(f"duplicate aggregate capability cell {cell.key}")
         seen.add(cell.key)
         if candidate_model_digest != model_digest:
             raise QualificationReceiptError(
@@ -562,9 +572,7 @@ def _prepare_aggregate_evidence(
         )
     )
     if len(evidence_ids) != 1 + len(ordered_cells) * 2:
-        raise QualificationReceiptError(
-            "aggregate qualification evidence bundles must be distinct"
-        )
+        raise QualificationReceiptError("aggregate qualification evidence bundles must be distinct")
     matrix_material = {
         "requiredTracks": _required_tracks_document(),
         "scannerEvidence": {
@@ -577,9 +585,7 @@ def _prepare_aggregate_evidence(
     matrix_digest = hashlib.sha256(
         _canonical(matrix_material, "aggregate qualification matrix")
     ).hexdigest()
-    ordered_assessments = tuple(
-        (cell, capability_assessments[cell.key]) for cell in ordered_cells
-    )
+    ordered_assessments = tuple((cell, capability_assessments[cell.key]) for cell in ordered_cells)
     statuses = (
         _status(scanner_assessment["status"], "Scanner E2E assessment status"),
         *(assessment.status for _cell, assessment in ordered_assessments),
@@ -597,9 +603,7 @@ def _prepare_aggregate_evidence(
     reasons = tuple(
         [
             _text(reason, "Scanner E2E assessment reason")
-            for reason in _array(
-                scanner_assessment["reasons"], "Scanner E2E assessment reasons"
-            )
+            for reason in _array(scanner_assessment["reasons"], "Scanner E2E assessment reasons")
         ]
         + [
             f"capability cell {cell.key}: {reason}"
@@ -643,6 +647,7 @@ def _aggregate_document(
     *,
     evaluated_at: datetime,
     bootstrap_iterations: int,
+    authority_digest: str,
 ) -> dict[str, object]:
     return {
         "schemaVersion": AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION,
@@ -652,11 +657,7 @@ def _aggregate_document(
         "referenceModelProfileDigest": prepared.reference_model_profile_digest,
         "referenceSuiteDigest": prepared.reference_suite_digest,
         "evaluatedAt": evaluated_at.isoformat(),
-        "expiresAt": (
-            prepared.expires_at.isoformat()
-            if prepared.expires_at is not None
-            else None
-        ),
+        "expiresAt": (prepared.expires_at.isoformat() if prepared.expires_at is not None else None),
         "executionProfile": prepared.execution_profile,
         "executionProfileDigest": prepared.execution_profile_digest,
         "bootstrapIterations": bootstrap_iterations,
@@ -669,7 +670,35 @@ def _aggregate_document(
         "capabilityCells": [cell.to_mapping() for cell in prepared.cells],
         "evidenceBundleIds": list(prepared.evidence_bundle_ids),
         "matrixDigest": prepared.matrix_digest,
+        "authorityDigest": _digest(authority_digest, "aggregate qualification authority digest"),
     }
+
+
+def _verify_aggregate_execution_attestations(
+    evidence: AggregateQualificationEvidence,
+    authority: TrustedExecutionAuthority,
+) -> None:
+    try:
+        verify_execution_attestation(
+            evidence.scanner_candidate,
+            authority,
+            expected_purpose="candidate_execution",
+        )
+        for candidate, reference in evidence.capability_pairs:
+            verify_execution_attestation(
+                candidate,
+                authority,
+                expected_purpose="candidate_execution",
+            )
+            verify_execution_attestation(
+                reference,
+                authority,
+                expected_purpose="reference_approval",
+            )
+    except BundleAttestationError as exc:
+        raise QualificationReceiptError(
+            f"aggregate execution evidence is not trusted: {exc}"
+        ) from exc
 
 
 def _required_tracks_document() -> list[dict[str, object]]:
@@ -749,13 +778,9 @@ def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
     failed_trial_ids: list[str] = []
     for trial in raw_trials:
         trial_mapping = _mapping(trial, "Scanner E2E trial")
-        fixture_rows = _array(
-            trial_mapping.get("fixtures"), "Scanner E2E trial fixture evidence"
-        )
+        fixture_rows = _array(trial_mapping.get("fixtures"), "Scanner E2E trial fixture evidence")
         if not fixture_rows:
-            raise QualificationReceiptError(
-                "Scanner E2E trial fixture evidence must not be empty"
-            )
+            raise QualificationReceiptError("Scanner E2E trial fixture evidence must not be empty")
         fixture_ids = tuple(
             _text(
                 _mapping(row, "Scanner E2E fixture row").get("fixtureId"),
@@ -787,13 +812,9 @@ def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
         )
         actual.add((trial_mapping.get("trialId"), trial_mapping.get("seed")))
     if actual != expected or len(actual) != 3:
-        raise QualificationReceiptError(
-            "Scanner E2E trial IDs or seeds do not match its manifest"
-        )
+        raise QualificationReceiptError("Scanner E2E trial IDs or seeds do not match its manifest")
     if results.get("candidateEvidenceComplete") is not True:
-        raise QualificationReceiptError(
-            "Scanner E2E candidate evidence is incomplete"
-        )
+        raise QualificationReceiptError("Scanner E2E candidate evidence is incomplete")
     aggregate = _candidate_recall_document(
         results.get("candidateRecall"), "Scanner E2E aggregate candidate recall"
     )
@@ -803,7 +824,7 @@ def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
         aggregate_tp, aggregate_fn, _recall = aggregate[origin]
         if (aggregate_tp, aggregate_fn) != (trial_tp, trial_fn):
             raise QualificationReceiptError(
-            "Scanner E2E aggregate candidate recall does not match its trials"
+                "Scanner E2E aggregate candidate recall does not match its trials"
             )
     declared_trials_passed = not failed_trial_ids
     if aggregate_passed is not declared_trials_passed:
@@ -814,8 +835,7 @@ def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
     reasons: tuple[str, ...] = ()
     if failed_trial_ids:
         reasons = (
-            "Scanner E2E absolute gates failed for trials: "
-            + ", ".join(sorted(failed_trial_ids)),
+            "Scanner E2E absolute gates failed for trials: " + ", ".join(sorted(failed_trial_ids)),
         )
     if not control_score.absolute_gates_pass():
         reasons = (
@@ -879,9 +899,7 @@ def _candidate_recall_document(
             normalized_recall: float | None = None
         else:
             if isinstance(recall, bool) or not isinstance(recall, (int, float)):
-                raise QualificationReceiptError(
-                    f"{context} {origin} recall must be numeric"
-                )
+                raise QualificationReceiptError(f"{context} {origin} recall must be numeric")
             normalized_recall = float(recall)
             if not math.isclose(
                 normalized_recall,
@@ -889,9 +907,7 @@ def _candidate_recall_document(
                 rel_tol=0,
                 abs_tol=1e-12,
             ):
-                raise QualificationReceiptError(
-                    f"{context} {origin} recall does not match tp/fn"
-                )
+                raise QualificationReceiptError(f"{context} {origin} recall does not match tp/fn")
         result[origin] = (tp, fn, normalized_recall)
     return result
 
@@ -903,17 +919,13 @@ def _control_metrics_evidence(
 ) -> tuple[ControlAggregateScore, Mapping[str, ControlAggregateScore]]:
     raw_trials = _array(results.get("trials"), f"{context} control trials")
     if len(raw_trials) != 3:
-        raise QualificationReceiptError(
-            f"{context} control evidence requires exactly three trials"
-        )
+        raise QualificationReceiptError(f"{context} control evidence requires exactly three trials")
     trial_scores: dict[str, ControlAggregateScore] = {}
     for raw_trial in raw_trials:
         trial = _mapping(raw_trial, f"{context} control trial")
         trial_id = _text(trial.get("trialId"), f"{context} control trial ID")
         if trial_id in trial_scores:
-            raise QualificationReceiptError(
-                f"duplicate {context} control trial ID"
-            )
+            raise QualificationReceiptError(f"duplicate {context} control trial ID")
         trial_scores[trial_id] = _control_metrics_document(
             trial.get("controlMetrics"),
             f"{context} control trial {trial_id}",
@@ -929,18 +941,10 @@ def _control_metrics_evidence(
         violation_false_negatives=sum(
             score.violation_false_negatives for score in trial_scores.values()
         ),
-        safe_true_negatives=sum(
-            score.safe_true_negatives for score in trial_scores.values()
-        ),
-        safe_false_positives=sum(
-            score.safe_false_positives for score in trial_scores.values()
-        ),
-        determinate_expected=sum(
-            score.determinate_expected for score in trial_scores.values()
-        ),
-        determinate_actual=sum(
-            score.determinate_actual for score in trial_scores.values()
-        ),
+        safe_true_negatives=sum(score.safe_true_negatives for score in trial_scores.values()),
+        safe_false_positives=sum(score.safe_false_positives for score in trial_scores.values()),
+        determinate_expected=sum(score.determinate_expected for score in trial_scores.values()),
+        determinate_actual=sum(score.determinate_actual for score in trial_scores.values()),
         detected_groups=tuple(
             group
             for group in CONTROL_REQUIRED_GROUPS
@@ -950,9 +954,9 @@ def _control_metrics_evidence(
             score.manual_assessments_legal for score in trial_scores.values()
         ),
     )
-    if _canonical(
-        aggregate.to_mapping(), f"{context} aggregate control metrics"
-    ) != _canonical(expected.to_mapping(), f"{context} expected control metrics"):
+    if _canonical(aggregate.to_mapping(), f"{context} aggregate control metrics") != _canonical(
+        expected.to_mapping(), f"{context} expected control metrics"
+    ):
         raise QualificationReceiptError(
             f"{context} aggregate control metrics do not match its trials"
         )
@@ -967,12 +971,8 @@ def _require_capability_task_evidence(
 ) -> None:
     raw_trials = _array(results.get("trials"), f"{context} task trials")
     if len(raw_trials) != 3:
-        raise QualificationReceiptError(
-            f"{context} requires exactly three task evidence trials"
-        )
-    manifest_trials = _array(
-        bundle.manifest.get("trials"), f"{context} manifest trials"
-    )
+        raise QualificationReceiptError(f"{context} requires exactly three task evidence trials")
+    manifest_trials = _array(bundle.manifest.get("trials"), f"{context} manifest trials")
     expected = {
         (
             _mapping(trial, f"{context} manifest trial").get("trialId"),
@@ -985,9 +985,7 @@ def _require_capability_task_evidence(
         trial = _mapping(raw_trial, f"{context} task trial")
         tasks = _array(trial.get("tasks"), f"{context} task evidence")
         if not tasks:
-            raise QualificationReceiptError(
-                f"{context} task evidence must not be empty"
-            )
+            raise QualificationReceiptError(f"{context} task evidence must not be empty")
         packet_ids = tuple(
             _text(
                 _mapping(task, f"{context} task row").get("packetId"),
@@ -996,9 +994,7 @@ def _require_capability_task_evidence(
             for task in tasks
         )
         if len(set(packet_ids)) != len(packet_ids):
-            raise QualificationReceiptError(
-                f"{context} task evidence contains duplicate packets"
-            )
+            raise QualificationReceiptError(f"{context} task evidence contains duplicate packets")
         actual.add((trial.get("trialId"), trial.get("seed")))
     if actual != expected or len(actual) != 3:
         raise QualificationReceiptError(
@@ -1017,13 +1013,9 @@ def _trusted_control_evidence(
             _bundle_document(bundle, "control-evidence.json")
         )
     except ControlEvidenceError as exc:
-        raise QualificationReceiptError(
-            f"{context} control evidence is invalid: {exc}"
-        ) from exc
+        raise QualificationReceiptError(f"{context} control evidence is invalid: {exc}") from exc
     if evidence.target != target:
-        raise QualificationReceiptError(
-            f"{context} control evidence target is incorrect"
-        )
+        raise QualificationReceiptError(f"{context} control evidence target is incorrect")
     if evidence.phase != bundle.manifest.get("phase"):
         raise QualificationReceiptError(
             f"{context} control evidence phase does not match its manifest"
@@ -1032,9 +1024,7 @@ def _trusted_control_evidence(
         raise QualificationReceiptError(
             f"{context} control evidence tier does not match its manifest"
         )
-    protocol_inputs = _mapping(
-        bundle.manifest.get("protocolInputs"), f"{context} protocol inputs"
-    )
+    protocol_inputs = _mapping(bundle.manifest.get("protocolInputs"), f"{context} protocol inputs")
     if (
         protocol_inputs.get("controlSuite") != evidence.suite_digest
         or protocol_inputs.get("packetPolicy") != evidence.packet_policy_digest
@@ -1051,9 +1041,7 @@ def _trusted_control_evidence(
         raise QualificationReceiptError(
             f"{context} control evidence corpus/gold/scorer/packet binding differs"
         )
-    manifest_trials = _array(
-        bundle.manifest.get("trials"), f"{context} manifest trials"
-    )
+    manifest_trials = _array(bundle.manifest.get("trials"), f"{context} manifest trials")
     manifest_trial_ids = tuple(
         sorted(
             (
@@ -1063,9 +1051,7 @@ def _trusted_control_evidence(
             for row in manifest_trials
         )
     )
-    evidence_trial_ids = tuple(
-        (trial.trial_id, trial.seed) for trial in evidence.trials
-    )
+    evidence_trial_ids = tuple((trial.trial_id, trial.seed) for trial in evidence.trials)
     if manifest_trial_ids != evidence_trial_ids:
         raise QualificationReceiptError(
             f"{context} control evidence trials do not match its manifest"
@@ -1073,9 +1059,7 @@ def _trusted_control_evidence(
     return evidence
 
 
-def _require_control_protocol_bindings(
-    profile: EvalProfile, *, context: str
-) -> None:
+def _require_control_protocol_bindings(profile: EvalProfile, *, context: str) -> None:
     suite = load_bundled_control_qualification_suite()
     inputs = profile.protocol_inputs
     if (
@@ -1094,25 +1078,19 @@ def _require_control_score_parity(
     *,
     context: str,
 ) -> None:
-    recomputed_trials = {
-        trial.trial_id: trial.score for trial in evidence.trials
-    }
+    recomputed_trials = {trial.trial_id: trial.score for trial in evidence.trials}
     if set(trials) != set(recomputed_trials):
         raise QualificationReceiptError(
             f"{context} declared control trial set differs from evidence"
         )
-    if _canonical(
-        aggregate.to_mapping(), f"{context} declared control aggregate"
-    ) != _canonical(
+    if _canonical(aggregate.to_mapping(), f"{context} declared control aggregate") != _canonical(
         evidence.score.to_mapping(), f"{context} recomputed control aggregate"
     ):
         raise QualificationReceiptError(
             f"{context} declared control metrics differ from fixture evidence"
         )
     for trial_id, score in trials.items():
-        if _canonical(
-            score.to_mapping(), f"{context} declared trial {trial_id}"
-        ) != _canonical(
+        if _canonical(score.to_mapping(), f"{context} declared trial {trial_id}") != _canonical(
             recomputed_trials[trial_id].to_mapping(),
             f"{context} recomputed trial {trial_id}",
         ):
@@ -1142,12 +1120,8 @@ def _control_metrics_document(value: object, context: str) -> ControlAggregateSc
         context,
     )
     raw_groups = _array(mapping.get("detectedGroups"), f"{context} detectedGroups")
-    groups = tuple(
-        _text(group, f"{context} detectedGroups") for group in raw_groups
-    )
-    expected_group_order = tuple(
-        group for group in CONTROL_REQUIRED_GROUPS if group in set(groups)
-    )
+    groups = tuple(_text(group, f"{context} detectedGroups") for group in raw_groups)
+    expected_group_order = tuple(group for group in CONTROL_REQUIRED_GROUPS if group in set(groups))
     if groups != expected_group_order:
         raise QualificationReceiptError(
             f"{context} detectedGroups must be a sorted unique frozen subset"
@@ -1155,9 +1129,7 @@ def _control_metrics_document(value: object, context: str) -> ControlAggregateSc
     manual_legal = mapping.get("manualAssessmentsLegal")
     declared_passed = mapping.get("absolutePassed")
     if not isinstance(manual_legal, bool) or not isinstance(declared_passed, bool):
-        raise QualificationReceiptError(
-            f"{context} control gate flags must be boolean"
-        )
+        raise QualificationReceiptError(f"{context} control gate flags must be boolean")
     score = ControlAggregateScore(
         violation_true_positives=_non_negative_integer(
             mapping.get("violationTruePositives"),
@@ -1183,12 +1155,8 @@ def _control_metrics_document(value: object, context: str) -> ControlAggregateSc
         manual_assessments_legal=manual_legal,
     )
     if score.determinate_actual > score.determinate_expected:
-        raise QualificationReceiptError(
-            f"{context} determinateActual exceeds determinateExpected"
-        )
-    if _canonical(mapping, context) != _canonical(
-        score.to_mapping(), f"{context} recomputed"
-    ):
+        raise QualificationReceiptError(f"{context} determinateActual exceeds determinateExpected")
+    if _canonical(mapping, context) != _canonical(score.to_mapping(), f"{context} recomputed"):
         raise QualificationReceiptError(
             f"{context} ratios or absolute gate do not match their counts"
         )
@@ -1215,17 +1183,11 @@ def _require_control_trial_metric_parity(
         for metric_name, attribute in metric_accessors:
             expected = cast(float | None, getattr(score, attribute))
             if expected is None:
-                raise QualificationReceiptError(
-                    f"{context} {metric_name} cannot be null"
-                )
+                raise QualificationReceiptError(f"{context} {metric_name} cannot be null")
             try:
-                actual = fmean(
-                    cluster.metric(metric_name) for cluster in trial.clusters
-                )
+                actual = fmean(cluster.metric(metric_name) for cluster in trial.clusters)
             except EvalProtocolError as exc:
-                raise QualificationReceiptError(
-                    f"{context} is missing {metric_name}"
-                ) from exc
+                raise QualificationReceiptError(f"{context} is missing {metric_name}") from exc
             if not math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-12):
                 raise QualificationReceiptError(
                     f"{context} {metric_name} does not match control counts"
@@ -1249,12 +1211,8 @@ def _qualify_capability_pair(
 ]:
     candidate_profile = _verified_profile(candidate, expected_kind="candidate")
     reference_profile = _verified_profile(reference, expected_kind="reference")
-    _require_control_protocol_bindings(
-        candidate_profile, context="candidate capability"
-    )
-    _require_control_protocol_bindings(
-        reference_profile, context="reference capability"
-    )
+    _require_control_protocol_bindings(candidate_profile, context="candidate capability")
+    _require_control_protocol_bindings(reference_profile, context="reference capability")
     tier = candidate.manifest.get("budgetTier")
     if isinstance(tier, bool) or not isinstance(tier, int):
         raise QualificationReceiptError("capability candidate budgetTier is invalid")
@@ -1281,13 +1239,9 @@ def _qualify_capability_pair(
         candidate_profile.backend,
         tier,
     ):
-        raise QualificationReceiptError(
-            "candidate and reference capability matrix cells differ"
-        )
+        raise QualificationReceiptError("candidate and reference capability matrix cells differ")
     if candidate_profile.benchmark_protocol_id != reference_profile.benchmark_protocol_id:
-        raise QualificationReceiptError(
-            "candidate and reference capability protocols differ"
-        )
+        raise QualificationReceiptError("candidate and reference capability protocols differ")
     _require_reference_execution_parity(candidate.manifest, reference.manifest)
     analyzer = candidate_profile.protocol_inputs.get("analyzer")
     reference_analyzer = reference_profile.protocol_inputs.get("analyzer")
@@ -1297,9 +1251,7 @@ def _qualify_capability_pair(
         or not isinstance(reference_analyzer, Mapping)
         or reference_analyzer.get("mode") != "disabled"
     ):
-        raise QualificationReceiptError(
-            "capability qualification must disable analyzer injection"
-        )
+        raise QualificationReceiptError("capability qualification must disable analyzer injection")
 
     run_results = _bundle_document(candidate, "run-results.json")
     _require_capability_task_evidence(
@@ -1315,9 +1267,7 @@ def _qualify_capability_pair(
     )
     absolute_gates = run_results.get("absoluteGatesPassed")
     if not isinstance(absolute_gates, bool):
-        raise QualificationReceiptError(
-            "capability absolute gate result must be boolean"
-        )
+        raise QualificationReceiptError("capability absolute gate result must be boolean")
     control_score: ControlAggregateScore | None = None
     control_trial_scores: Mapping[str, ControlAggregateScore] = {}
     reference_control_score: ControlAggregateScore | None = None
@@ -1325,18 +1275,15 @@ def _qualify_capability_pair(
     control_provenance_authorizing = True
     if candidate_profile.phase == "control_assessment":
         control_context = (
-            "candidate capability cell "
-            f"{(candidate_profile.track, candidate_profile.phase, tier)}"
+            f"candidate capability cell {(candidate_profile.track, candidate_profile.phase, tier)}"
         )
         declared_control_score, declared_control_trials = _control_metrics_evidence(
             run_results,
             context=control_context,
         )
-        declared_reference_score, declared_reference_trials = (
-            _control_metrics_evidence(
-                reference_run_results,
-                context=f"reference {control_context}",
-            )
+        declared_reference_score, declared_reference_trials = _control_metrics_evidence(
+            reference_run_results,
+            context=f"reference {control_context}",
         )
         candidate_evidence = _trusted_control_evidence(
             candidate,
@@ -1361,16 +1308,13 @@ def _qualify_capability_pair(
             context=f"reference {control_context}",
         )
         control_score = candidate_evidence.score
-        control_trial_scores = {
-            trial.trial_id: trial.score for trial in candidate_evidence.trials
-        }
+        control_trial_scores = {trial.trial_id: trial.score for trial in candidate_evidence.trials}
         reference_control_score = reference_evidence.score
         reference_control_trial_scores = {
             trial.trial_id: trial.score for trial in reference_evidence.trials
         }
         control_provenance_authorizing = (
-            candidate_evidence.authorizing_provenance
-            and reference_evidence.authorizing_provenance
+            candidate_evidence.authorizing_provenance and reference_evidence.authorizing_provenance
         )
     if candidate_profile.mode == "agentic":
         _require_zero_agentic_policy(candidate)
@@ -1380,9 +1324,7 @@ def _qualify_capability_pair(
     if not isinstance(reference_metadata, Mapping):
         raise QualificationReceiptError("approved reference metadata is missing")
     captured_at = _datetime(reference_metadata.get("capturedAt"), "reference capturedAt")
-    sealed_canary = _digest(
-        reference_metadata.get("canaryDigest"), "reference canary digest"
-    )
+    sealed_canary = _digest(reference_metadata.get("canaryDigest"), "reference canary digest")
     observed_canary = _digest(
         approval.get("observedCanaryDigest"), "approval observed canary digest"
     )
@@ -1402,13 +1344,8 @@ def _qualify_capability_pair(
         "serverFingerprint": reference_metadata.get("serverFingerprint"),
         "canaryDigest": reference_metadata.get("canaryDigest"),
     }
-    if any(
-        not isinstance(value, str) or not value
-        for value in reference_suite_material.values()
-    ):
-        raise QualificationReceiptError(
-            "reference provider snapshot identity is incomplete"
-        )
+    if any(not isinstance(value, str) or not value for value in reference_suite_material.values()):
+        raise QualificationReceiptError("reference provider snapshot identity is incomplete")
     reference_suite_digest = hashlib.sha256(
         _canonical(reference_suite_material, "reference provider snapshot identity")
     ).hexdigest()
@@ -1427,9 +1364,7 @@ def _qualify_capability_pair(
             context="reference control capability",
         )
         if not reference_control_score.absolute_gates_pass():
-            raise QualificationReceiptError(
-                "reference control capability absolute gates failed"
-            )
+            raise QualificationReceiptError("reference control capability absolute gates failed")
     power = _power_analysis(candidate)
     assessment = qualify_profile(
         candidate_profile,
@@ -1457,10 +1392,7 @@ def _qualify_capability_pair(
     )
     if (
         control_score is not None
-        and (
-            not control_score.absolute_gates_pass()
-            or not control_provenance_authorizing
-        )
+        and (not control_score.absolute_gates_pass() or not control_provenance_authorizing)
         and assessment.status is QualificationStatus.NOT_QUALIFIED
     ):
         assessment = QualificationAssessment(
@@ -1479,8 +1411,7 @@ def _qualify_capability_pair(
     cell_key = (candidate_profile.track, candidate_profile.phase, tier)
     if assessment.status is QualificationStatus.NOT_EVALUABLE:
         raise QualificationReceiptError(
-            f"capability cell {cell_key} is {assessment.status.value}: "
-            f"{list(assessment.reasons)}"
+            f"capability cell {cell_key} is {assessment.status.value}: {list(assessment.reasons)}"
         )
     candidate_execution_profile = _execution_profile_from_manifest(
         candidate.manifest, f"candidate capability cell {cell_key}"
@@ -1513,14 +1444,10 @@ def _qualify_capability_pair(
     )
 
 
-def _execution_profile_from_manifest(
-    manifest: Mapping[str, Any], context: str
-) -> dict[str, Any]:
+def _execution_profile_from_manifest(manifest: Mapping[str, Any], context: str) -> dict[str, Any]:
     budgets = _mapping(manifest.get("budgets"), f"{context} budgets")
     decoding = _mapping(manifest.get("decoding"), f"{context} decoding")
-    model_profile = _mapping(
-        manifest.get("modelProfile"), f"{context} model profile"
-    )
+    model_profile = _mapping(manifest.get("modelProfile"), f"{context} model profile")
     return _execution_profile_document(
         {
             "schemaVersion": "model-execution-profile-v1",
@@ -1547,12 +1474,8 @@ def _require_reference_execution_parity(
 ) -> None:
     candidate_budgets = _mapping(candidate.get("budgets"), "candidate budgets")
     reference_budgets = _mapping(reference.get("budgets"), "reference budgets")
-    candidate_decoding = dict(
-        _mapping(candidate.get("decoding"), "candidate decoding")
-    )
-    reference_decoding = dict(
-        _mapping(reference.get("decoding"), "reference decoding")
-    )
+    candidate_decoding = dict(_mapping(candidate.get("decoding"), "candidate decoding"))
+    reference_decoding = dict(_mapping(reference.get("decoding"), "reference decoding"))
     # Tokenizer implementations are model/provider-specific. Everything that
     # changes visible input limits, generation, reasoning, or retries must be
     # byte-for-byte comparable across the paired candidate/reference cell.
@@ -1560,12 +1483,10 @@ def _require_reference_execution_parity(
     reference_decoding.pop("tokenizerKind", None)
     if _canonical(candidate_budgets, "candidate capability budgets") != _canonical(
         reference_budgets, "reference capability budgets"
-    ) or _canonical(
-        candidate_decoding, "candidate capability decoding"
-    ) != _canonical(reference_decoding, "reference capability decoding"):
-        raise QualificationReceiptError(
-            "candidate and reference execution settings differ"
-        )
+    ) or _canonical(candidate_decoding, "candidate capability decoding") != _canonical(
+        reference_decoding, "reference capability decoding"
+    ):
+        raise QualificationReceiptError("candidate and reference execution settings differ")
 
 
 def _execution_profile_document(value: object, context: str) -> dict[str, Any]:
@@ -1589,15 +1510,9 @@ def _execution_profile_document(value: object, context: str) -> dict[str, Any]:
     )
     if profile.get("schemaVersion") != "model-execution-profile-v1":
         raise QualificationReceiptError(f"{context} schemaVersion is unsupported")
-    context_window = _positive_integer(
-        profile.get("contextWindow"), f"{context} contextWindow"
-    )
-    working_context = _positive_integer(
-        profile.get("workingContext"), f"{context} workingContext"
-    )
-    max_output = _positive_integer(
-        profile.get("maxOutputTokens"), f"{context} maxOutputTokens"
-    )
+    context_window = _positive_integer(profile.get("contextWindow"), f"{context} contextWindow")
+    working_context = _positive_integer(profile.get("workingContext"), f"{context} workingContext")
+    max_output = _positive_integer(profile.get("maxOutputTokens"), f"{context} maxOutputTokens")
     if not max_output <= working_context <= context_window:
         raise QualificationReceiptError(
             f"{context} requires maxOutputTokens <= workingContext <= contextWindow"
@@ -1615,32 +1530,22 @@ def _execution_profile_document(value: object, context: str) -> dict[str, Any]:
         or not 0 < top_p <= 1
     ):
         raise QualificationReceiptError(f"{context} decoding values are invalid")
-    structured_output = _text(
-        profile.get("structuredOutput"), f"{context} structuredOutput"
-    )
+    structured_output = _text(profile.get("structuredOutput"), f"{context} structuredOutput")
     if structured_output not in {"json_schema", "json_object", "grammar"}:
         raise QualificationReceiptError(f"{context} structuredOutput is invalid")
-    reasoning_mode = _text(
-        profile.get("reasoningMode"), f"{context} reasoningMode"
-    )
+    reasoning_mode = _text(profile.get("reasoningMode"), f"{context} reasoningMode")
     if reasoning_mode not in {"disabled", "enabled"}:
         raise QualificationReceiptError(f"{context} reasoningMode is invalid")
-    reasoning_request = _mapping(
-        profile.get("reasoningRequest"), f"{context} reasoningRequest"
-    )
+    reasoning_request = _mapping(profile.get("reasoningRequest"), f"{context} reasoningRequest")
     retries = profile.get("maxSchemaRetries")
     if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 2:
-        raise QualificationReceiptError(
-            f"{context} maxSchemaRetries must be between zero and two"
-        )
+        raise QualificationReceiptError(f"{context} maxSchemaRetries must be between zero and two")
     tokenizer = _mapping(profile.get("tokenizer"), f"{context} tokenizer")
     _exact_keys(tokenizer, {"kind", "digest"}, f"{context} tokenizer")
     tokenizer_kind = _text(tokenizer.get("kind"), f"{context} tokenizer kind")
     if tokenizer_kind not in {"file", "endpoint", "conservative"}:
         raise QualificationReceiptError(f"{context} tokenizer kind is invalid")
-    tokenizer_digest = _digest(
-        tokenizer.get("digest"), f"{context} tokenizer digest"
-    )
+    tokenizer_digest = _digest(tokenizer.get("digest"), f"{context} tokenizer digest")
     normalized = {
         "schemaVersion": "model-execution-profile-v1",
         "contextWindow": context_window,
@@ -1666,9 +1571,7 @@ def _require_capability_execution_profile(
     tier: int,
     cell: tuple[str, str, int],
 ) -> None:
-    expected = json.loads(
-        _canonical(scanner_profile, "Scanner E2E execution profile")
-    )
+    expected = json.loads(_canonical(scanner_profile, "Scanner E2E execution profile"))
     assert isinstance(expected, dict)
     expected["workingContext"] = tier
     if _canonical(
@@ -1679,9 +1582,7 @@ def _require_capability_execution_profile(
         )
 
 
-def _verified_profile(
-    bundle: VerifiedEvalBundle, *, expected_kind: str
-) -> EvalProfile:
+def _verified_profile(bundle: VerifiedEvalBundle, *, expected_kind: str) -> EvalProfile:
     if bundle.manifest.get("bundleKind") != expected_kind:
         raise QualificationReceiptError(
             f"qualification evidence bundleKind must be {expected_kind}"
@@ -1779,15 +1680,11 @@ def _validated_approval(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
 def _bundle_document(bundle: VerifiedEvalBundle, path: str) -> Mapping[str, Any]:
     value = bundle.documents.get(path)
     if not isinstance(value, Mapping):
-        raise QualificationReceiptError(
-            f"qualification evidence is missing {path}"
-        )
+        raise QualificationReceiptError(f"qualification evidence is missing {path}")
     return cast(Mapping[str, Any], value)
 
 
-def _load_evidence_bundle(
-    evidence: Mapping[str, Any], context: str
-) -> VerifiedEvalBundle:
+def _load_evidence_bundle(evidence: Mapping[str, Any], context: str) -> VerifiedEvalBundle:
     bundle_id = _digest(evidence.get("bundleId"), f"{context} bundle ID")
     path = _evidence_path(evidence.get("path"), f"{context} path")
     bundle = verify_bundle(path)
@@ -1884,9 +1781,7 @@ def seal_qualification_receipt(
     model_profile = candidate.manifest.get("modelProfile")
     if not isinstance(model_profile, Mapping):
         raise QualificationReceiptError("candidate modelProfile is missing")
-    model_digest = hashlib.sha256(
-        _canonical(model_profile, "candidate modelProfile")
-    ).hexdigest()
+    model_digest = hashlib.sha256(_canonical(model_profile, "candidate modelProfile")).hexdigest()
     document = {
         "schemaVersion": QUALIFICATION_RECEIPT_SCHEMA_VERSION,
         "scope": "capability_cell",
@@ -1913,9 +1808,7 @@ def seal_qualification_receipt(
 def verify_qualification_receipt(path: Path) -> VerifiedQualificationReceipt:
     bundle = verify_bundle(path)
     if bundle.manifest.get("bundleKind") != "qualification":
-        raise QualificationReceiptError(
-            "qualification receipt bundleKind must be qualification"
-        )
+        raise QualificationReceiptError("qualification receipt bundleKind must be qualification")
     if set(bundle.documents) != {"qualification.json"}:
         raise QualificationReceiptError(
             "qualification bundle must contain exactly qualification.json"
@@ -1941,9 +1834,7 @@ def verify_qualification_receipt(path: Path) -> VerifiedQualificationReceipt:
         "qualification receipt",
     )
     if document.get("schemaVersion") != QUALIFICATION_RECEIPT_SCHEMA_VERSION:
-        raise QualificationReceiptError(
-            "qualification receipt schemaVersion is unsupported"
-        )
+        raise QualificationReceiptError("qualification receipt schemaVersion is unsupported")
     if (
         document.get("scope") != "capability_cell"
         or document.get("authorizesModelProfile") is not False
@@ -1952,15 +1843,9 @@ def verify_qualification_receipt(path: Path) -> VerifiedQualificationReceipt:
             "single comparison receipt must be non-authorizing capability_cell evidence"
         )
     status = _status(document.get("status"), "qualification receipt status")
-    candidate_bundle_id = _digest(
-        document.get("candidateBundleId"), "candidate bundle ID"
-    )
-    baseline_bundle_id = _digest(
-        document.get("baselineBundleId"), "baseline bundle ID"
-    )
-    protocol_id = _digest(
-        document.get("benchmarkProtocolId"), "qualification benchmarkProtocolId"
-    )
+    candidate_bundle_id = _digest(document.get("candidateBundleId"), "candidate bundle ID")
+    baseline_bundle_id = _digest(document.get("baselineBundleId"), "baseline bundle ID")
+    protocol_id = _digest(document.get("benchmarkProtocolId"), "qualification benchmarkProtocolId")
     manifest_protocol = _digest(
         bundle.manifest.get("benchmarkProtocolId"), "manifest benchmarkProtocolId"
     )
@@ -2002,9 +1887,7 @@ def verify_qualification_receipt(path: Path) -> VerifiedQualificationReceipt:
     )
 
 
-def _validate_manifest_profile(
-    manifest: Mapping[str, Any], protocol_id: str
-) -> None:
+def _validate_manifest_profile(manifest: Mapping[str, Any], protocol_id: str) -> None:
     try:
         profile = EvalProfile.from_mapping(
             {
@@ -2027,18 +1910,14 @@ def _validate_manifest_profile(
         )
 
 
-def _validate_assessment(
-    value: Mapping[str, Any], status: QualificationStatus
-) -> None:
+def _validate_assessment(value: Mapping[str, Any], status: QualificationStatus) -> None:
     _exact_keys(
         value,
         {"status", "reasons", "summaries", "comparisons"},
         "qualification assessment",
     )
     if _status(value.get("status"), "assessment status") is not status:
-        raise QualificationReceiptError(
-            "qualification receipt and assessment statuses differ"
-        )
+        raise QualificationReceiptError("qualification receipt and assessment statuses differ")
     reasons = _array(value.get("reasons"), "assessment reasons")
     for reason in reasons:
         _text(reason, "assessment reason")
@@ -2077,9 +1956,7 @@ def _validate_summary(value: object) -> str:
     candidate_ids = _validate_summary_side(mapping.get("candidate"), "candidate summary")
     reference_ids = _validate_summary_side(mapping.get("reference"), "reference summary")
     if candidate_ids != reference_ids:
-        raise QualificationReceiptError(
-            "candidate and reference summary trial IDs differ"
-        )
+        raise QualificationReceiptError("candidate and reference summary trial IDs differ")
     return metric
 
 
@@ -2129,9 +2006,7 @@ def _validate_comparison(value: object) -> tuple[str, bool]:
         raise QualificationReceiptError("comparison passed must be boolean")
     _bounded_number(mapping.get("pointDifference"), "comparison pointDifference", -1, 1)
     _bounded_number(mapping.get("lowerBound"), "comparison lowerBound", -1, 1)
-    confidence = _bounded_number(
-        mapping.get("confidence"), "comparison confidence", 0, 1
-    )
+    confidence = _bounded_number(mapping.get("confidence"), "comparison confidence", 0, 1)
     if confidence in {0.0, 1.0}:
         raise QualificationReceiptError("comparison confidence must be between zero and one")
     _positive_integer(mapping.get("clusterCount"), "comparison clusterCount")
@@ -2174,8 +2049,10 @@ def _status(value: object, context: str) -> QualificationStatus:
 
 
 def _digest(value: object, context: str) -> str:
-    if not isinstance(value, str) or len(value) != 64 or any(
-        character not in "0123456789abcdef" for character in value
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
     ):
         raise QualificationReceiptError(f"{context} must be a sha256 digest")
     return value
@@ -2187,9 +2064,7 @@ def _datetime(value: object, context: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise QualificationReceiptError(
-            f"{context} must be an RFC 3339 datetime"
-        ) from exc
+        raise QualificationReceiptError(f"{context} must be an RFC 3339 datetime") from exc
     if parsed.tzinfo is None:
         raise QualificationReceiptError(f"{context} must include a timezone")
     return parsed

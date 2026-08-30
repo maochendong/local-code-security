@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from .control_scorer import ControlEvalDataError, ControlGoldFixture
-from .external_adapter import ExternalAdapterConfig
+from .external_adapter import ExternalAdapterConfig, ExternalAdapterProtocolError
 from .protocol import EvalProfile, EvalProtocolError, PowerAnalysis
 from .runner import EvalRunnerError, EvalRunSpec, EvalTrialSpec, ScannerTask
 from .scorer import EvalDataError, GoldFixture
@@ -164,10 +164,13 @@ def load_scanner_tasks(path: Path) -> tuple[ScannerTask, ...]:
 
 
 def load_external_adapter_config(path: Path) -> ExternalAdapterConfig:
-    return ExternalAdapterConfig.from_mapping(
-        _json_object(path, "external adapter config"),
-        base_dir=path.expanduser().resolve().parent,
-    )
+    try:
+        return ExternalAdapterConfig.from_mapping(
+            _json_object(path, "external adapter config"),
+            base_dir=path.expanduser().resolve().parent,
+        )
+    except ExternalAdapterProtocolError as exc:
+        raise EvalRunInputError(f"external adapter config is invalid: {exc}") from exc
 
 
 def _json_object(path: Path, context: str) -> Mapping[str, Any]:

@@ -12,16 +12,27 @@ from typing import Any
 
 import pytest
 
-from code_security.evaluation.bundles import EvalBundleStore
+from code_security.evaluation import cli as eval_cli
+from code_security.evaluation.bundle_attestation import (
+    attest_run_material,
+    verify_execution_attestation,
+)
+from code_security.evaluation.bundles import EvalBundleStore, verify_bundle
 from code_security.evaluation.control_suite import (
     load_bundled_control_qualification_suite,
+)
+from code_security.evaluation.execution_attestation import (
+    PrivateExecutionAuthority,
+    initialize_authority,
+    load_private_authority,
+    load_trusted_authority,
 )
 from code_security.evaluation.protocol import EvalProfile
 from code_security.evaluation.qualification_receipt import (
     verify_aggregate_qualification_receipt,
     verify_qualification_receipt,
 )
-from code_security.evaluation.runner import EvalRunSpec
+from code_security.evaluation.runner import EvalRunMaterial, EvalRunSpec
 from tests.contract.test_eval_manifest_v2 import manifest
 from tests.integration.test_eval_runner_fake import (
     GOLD_PATH,
@@ -69,6 +80,7 @@ def _bundle(
     model_id: str,
     metric: float,
     include_power: bool = True,
+    authority: PrivateExecutionAuthority | None = None,
 ) -> Path:
     value = manifest()
     value.pop("bundleId")
@@ -128,6 +140,31 @@ def _bundle(
             "requiredClusters": 2,
             "trialIds": ["trial-1", "trial-2", "trial-3"],
         }
+    if authority is not None:
+        material = attest_run_material(
+            EvalRunMaterial.build(value, documents),
+            {
+                "schemaVersion": "external-execution-transcript-v1",
+                "records": [
+                    {
+                        "taskId": hashlib.sha256(str(root).encode()).hexdigest(),
+                        "kind": "core",
+                        "evaluationTarget": "vulnerability-assessment",
+                        "requestDigest": "1" * 64,
+                        "responseDigest": "2" * 64,
+                        "normalizedResultDigest": "3" * 64,
+                        "trialDigest": "4" * 64,
+                        "taskBindingDigest": "5" * 64,
+                        "status": "completed",
+                        "telemetryDigest": "6" * 64,
+                    }
+                ],
+            },
+            authority,
+            purpose=("candidate_execution" if kind == "candidate" else "reference_execution"),
+        )
+        value = material.manifest
+        documents = material.documents
     return EvalBundleStore(root).seal(value, documents).path
 
 
@@ -152,9 +189,7 @@ def _run_spec_document(spec: EvalRunSpec) -> dict[str, object]:
         "trials": [trial.to_mapping() for trial in spec.trials],
         "runtime": dict(spec.runtime),
         "referenceMetadata": (
-            dict(spec.reference_metadata)
-            if spec.reference_metadata is not None
-            else None
+            dict(spec.reference_metadata) if spec.reference_metadata is not None else None
         ),
         "powerAnalysis": (
             {
@@ -188,17 +223,14 @@ def _write_external_adapter_inputs(
     scanner: bool = False,
     prediction_path: Path = PREDICTION_PATH,
     control_prediction_paths: dict[str, str] | None = None,
-    control_prediction_task_ids: dict[str, str] | None = None,
-    evaluation_provenance: str = "conformance",
+    control_prediction_evidence_digests: dict[str, str] | None = None,
 ) -> dict[str, Path]:
     spec_path = tmp_path / "spec.json"
     spec_path.write_text(json.dumps(_run_spec_document(spec)), encoding="utf-8")
     packet_path = tmp_path / "packets.json"
     packet_path.write_text(
         json.dumps(
-            _packet_set_document(
-                trusted_control=spec.profile.phase == "control_assessment"
-            )
+            _packet_set_document(trusted_control=spec.profile.phase == "control_assessment")
         ),
         encoding="utf-8",
     )
@@ -237,7 +269,7 @@ def _write_external_adapter_inputs(
                 "assert len(request['run']['benchmarkProtocolId']) == 64",
                 "assert isinstance(request['run']['protocolInputs'], dict)",
                 "assert isinstance(request['run']['runtime'], dict)",
-                "assert re.fullmatch(r'eval-task-[0-9a-f]{32,64}', request['taskId'])",
+                "assert re.fullmatch(r'[0-9a-f]{64}', request['taskId'])",
                 "assert 'fixtureid' not in json.dumps(request['task']).lower()",
                 "assert 'fixturedigest' not in json.dumps(request['task']).lower()",
                 "assert 'clusterid' not in json.dumps(request['task']).lower()",
@@ -258,18 +290,19 @@ def _write_external_adapter_inputs(
                     else "control_predictions = None"
                 ),
                 (
-                    f"control_prediction_tasks = {control_prediction_task_ids!r}"
-                    if control_prediction_task_ids is not None
-                    else "control_prediction_tasks = None"
+                    f"control_prediction_evidence = {control_prediction_evidence_digests!r}"
+                    if control_prediction_evidence_digests is not None
+                    else "control_prediction_evidence = None"
                 ),
                 (
-                    "prediction_path = (control_prediction_tasks[request['taskId']] "
-                    "if control_prediction_tasks is not None else "
+                    "prediction_path = (control_prediction_evidence["
+                    "request['task']['packet']['payload']['evidenceAnchor']['sha256']] "
+                    "if control_prediction_evidence is not None else "
                     "control_predictions[hashlib.sha256("
                     "(repository / 'app.py').read_bytes()).hexdigest()]) "
                     f"if is_control else {str(prediction_path)!r}"
                     if control_prediction_paths is not None
-                    or control_prediction_task_ids is not None
+                    or control_prediction_evidence_digests is not None
                     else f"prediction_path = {str(prediction_path)!r}"
                 ),
                 "prediction = json.load(open(prediction_path, encoding='utf-8'))",
@@ -317,14 +350,13 @@ def _write_external_adapter_inputs(
     adapter_config.write_text(
         json.dumps(
             {
-                "schemaVersion": "eval-external-adapter-config-v1",
+                "schemaVersion": "eval-external-adapter-config-v2",
                 "command": [sys.executable, str(adapter_script)],
                 "cwd": str(tmp_path),
                 "envAllowlist": [],
                 "timeoutSeconds": 5,
                 "maxResponseBytes": 1_000_000,
                 "maxStderrBytes": 65_536,
-                "evaluationProvenance": evaluation_provenance,
             }
         ),
         encoding="utf-8",
@@ -349,6 +381,47 @@ def test_eval_cli_run_never_uses_fixtures_as_a_real_adapter() -> None:
     error = json.loads(result.stderr)["error"]
     assert error["code"] == "NOT_EVALUABLE"
     assert "adapter" in error["message"]
+
+
+def test_authority_init_is_explicit_and_never_overwrites(tmp_path: Path) -> None:
+    key_dir = tmp_path / "authority"
+
+    created = _run("authority", "init", "--key-dir", str(key_dir))
+    repeated = _run("authority", "init", "--key-dir", str(key_dir))
+
+    assert created.returncode == 0, created.stderr
+    payload = json.loads(created.stdout)
+    assert payload["authorityDigest"]
+    assert (key_dir / "private.key").stat().st_mode & 0o777 == 0o600
+    assert repeated.returncode == 2
+    assert json.loads(repeated.stderr)["error"]["code"] == "NOT_EVALUABLE"
+
+
+def test_in_process_handler_cannot_obtain_execution_attestation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    authority_paths = initialize_authority(tmp_path / "authority")
+    called = False
+
+    def injected_handler(_track: str) -> EvalRunMaterial:
+        nonlocal called
+        called = True
+        raise AssertionError("injected handler must not execute")
+
+    result = eval_cli.main(
+        [
+            "run",
+            "core",
+            "--attestation-private-key",
+            str(authority_paths.private_key),
+        ],
+        run_handler=injected_handler,
+    )
+
+    assert result == 2
+    assert called is False
+    assert "cannot receive execution attestations" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -397,9 +470,7 @@ def test_installed_eval_run_executes_explicit_external_adapter_without_gold_leak
     assert run_results["telemetry"]["completedTaskCount"] == 9
     if track_alias == "agentic":
         policy = json.loads(
-            (Path(payload["path"]) / "policy-telemetry.json").read_text(
-                encoding="utf-8"
-            )
+            (Path(payload["path"]) / "policy-telemetry.json").read_text(encoding="utf-8")
         )
         assert policy["absolutePassed"] is True
 
@@ -423,6 +494,7 @@ def test_control_capability_adapter_receives_packets_but_never_gold_or_scores(
     track_alias: str,
     profile_changes: dict[str, str],
 ) -> None:
+    authority_paths = initialize_authority(tmp_path / "authority")
     profile = _profile(phase="control_assessment", **profile_changes)
     spec = _run_spec(profile)
     fixture_root = GOLD_PATH.parents[2]
@@ -432,16 +504,15 @@ def test_control_capability_adapter_receives_packets_but_never_gold_or_scores(
     for prediction_path in control_prediction_dir.glob("*.json"):
         prediction = json.loads(prediction_path.read_text(encoding="utf-8"))
         prediction_by_fixture[prediction["fixtureId"]] = str(prediction_path)
-    prediction_by_task_id = {
-        f"eval-task-{packet.digest}": prediction_by_fixture[packet.fixture_id]
+    prediction_by_evidence = {
+        packet.payload["evidenceAnchor"]["sha256"]: prediction_by_fixture[packet.fixture_id]
         for packet in _trusted_control_packet_set().packets
         if packet.phase == "control_assessment" and packet.budget_tier == 32_768
     }
     inputs = _write_external_adapter_inputs(
         tmp_path,
         spec,
-        control_prediction_task_ids=prediction_by_task_id,
-        evaluation_provenance="external_execution",
+        control_prediction_evidence_digests=prediction_by_evidence,
     )
 
     result = _run(
@@ -457,6 +528,8 @@ def test_control_capability_adapter_receives_packets_but_never_gold_or_scores(
         str(inputs["packets"]),
         "--store",
         str(tmp_path / "control-bundles"),
+        "--attestation-private-key",
+        str(authority_paths.private_key),
     )
 
     assert result.returncode == 0, result.stderr
@@ -468,11 +541,15 @@ def test_control_capability_adapter_receives_packets_but_never_gold_or_scores(
     assert run_results["controlMetrics"]["safeSpecificity"] == 1.0
     assert run_results["controlMetrics"]["absolutePassed"] is True
     control_evidence = json.loads(
-        (Path(payload["path"]) / "control-evidence.json").read_text(
-            encoding="utf-8"
-        )
+        (Path(payload["path"]) / "control-evidence.json").read_text(encoding="utf-8")
     )
     assert control_evidence["provenance"] == "external_execution"
+    verified = verify_execution_attestation(
+        verify_bundle(Path(payload["path"])),
+        load_trusted_authority(authority_paths.public_key, authority_paths.public_key_digest),
+        expected_purpose="candidate_execution",
+    )
+    assert verified.transcript_records == 216
 
 
 def test_installed_scanner_eval_reports_host_scored_candidate_origins(
@@ -519,6 +596,7 @@ def test_installed_scanner_eval_reports_host_scored_candidate_origins(
 def test_installed_scanner_eval_executes_external_control_corpus_without_identity_leak(
     tmp_path: Path,
 ) -> None:
+    authority_paths = initialize_authority(tmp_path / "authority")
     profile = _profile(
         track="scanner-e2e",
         mode="scanner",
@@ -546,12 +624,8 @@ def test_installed_scanner_eval_executes_external_control_corpus_without_identit
                 "clusterId": trusted.cluster_id,
             }
         )
-        content_digest = hashlib.sha256(
-            (repository / "app.py").read_bytes()
-        ).hexdigest()
-        control_predictions[content_digest] = str(
-            control_prediction_dir / gold_path.name
-        )
+        content_digest = hashlib.sha256((repository / "app.py").read_bytes()).hexdigest()
+        control_predictions[content_digest] = str(control_prediction_dir / gold_path.name)
     control_task_path = tmp_path / "control-scanner-tasks.json"
     control_task_path.write_text(
         json.dumps(
@@ -567,7 +641,6 @@ def test_installed_scanner_eval_executes_external_control_corpus_without_identit
         spec,
         scanner=True,
         control_prediction_paths=control_predictions,
-        evaluation_provenance="external_execution",
     )
 
     result = _run(
@@ -587,6 +660,8 @@ def test_installed_scanner_eval_executes_external_control_corpus_without_identit
         str(control_task_path),
         "--store",
         str(tmp_path / "bundles"),
+        "--attestation-private-key",
+        str(authority_paths.private_key),
     )
 
     assert result.returncode == 0, result.stderr
@@ -598,16 +673,21 @@ def test_installed_scanner_eval_executes_external_control_corpus_without_identit
     assert run_results["controlMetrics"]["violationRecall"] == 1.0
     assert run_results["controlMetrics"]["safeSpecificity"] == 1.0
     control_evidence = json.loads(
-        (Path(payload["path"]) / "control-evidence.json").read_text(
-            encoding="utf-8"
-        )
+        (Path(payload["path"]) / "control-evidence.json").read_text(encoding="utf-8")
     )
     assert control_evidence["provenance"] == "external_execution"
+    verified = verify_execution_attestation(
+        verify_bundle(Path(payload["path"])),
+        load_trusted_authority(authority_paths.public_key, authority_paths.public_key_digest),
+        expected_purpose="candidate_execution",
+    )
+    assert verified.transcript_records == 75
 
 
 def test_installed_baseline_refresh_executes_only_after_explicit_network_gate(
     tmp_path: Path,
 ) -> None:
+    authority_paths = initialize_authority(tmp_path / "authority")
     candidate_spec = _run_spec(_profile())
     reference_spec = replace(
         candidate_spec,
@@ -642,6 +722,8 @@ def test_installed_baseline_refresh_executes_only_after_explicit_network_gate(
         str(inputs["packets"]),
         "--store",
         str(tmp_path / "references"),
+        "--attestation-private-key",
+        str(authority_paths.private_key),
     )
 
     assert result.returncode == 0, result.stderr
@@ -651,13 +733,13 @@ def test_installed_baseline_refresh_executes_only_after_explicit_network_gate(
         (Path(payload["path"]) / "manifest.json").read_text(encoding="utf-8")
     )
     assert manifest_value["bundleKind"] == "reference"
+    assert (Path(payload["path"]) / "execution-attestation.json").is_file()
+    assert (Path(payload["path"]) / "execution-transcript.json").is_file()
 
 
 def test_baseline_refresh_requires_explicit_network_authorization() -> None:
     denied = _run("baseline", "refresh")
-    authorized_without_adapter = _run(
-        "baseline", "refresh", "--allow-reference-network"
-    )
+    authorized_without_adapter = _run("baseline", "refresh", "--allow-reference-network")
 
     assert denied.returncode == 2
     assert json.loads(denied.stderr)["error"]["code"] == "REFERENCE_NETWORK_NOT_AUTHORIZED"
@@ -668,16 +750,34 @@ def test_baseline_refresh_requires_explicit_network_authorization() -> None:
 def test_verify_approve_and_qualify_use_only_sealed_approved_snapshot(
     tmp_path: Path,
 ) -> None:
+    authority_paths = initialize_authority(tmp_path / "authority")
+    authority = load_private_authority(authority_paths.private_key)
     candidate = _bundle(
-        tmp_path / "candidate", kind="candidate", model_id="local", metric=0.88
+        tmp_path / "candidate",
+        kind="candidate",
+        model_id="local",
+        metric=0.88,
+        authority=authority,
     )
     reference = _bundle(
-        tmp_path / "reference", kind="reference", model_id="reference", metric=0.90
+        tmp_path / "reference",
+        kind="reference",
+        model_id="reference",
+        metric=0.90,
+        authority=authority,
     )
 
     verified = _run("verify", str(candidate))
     unapproved = _run(
-        "qualify", "--candidate", str(candidate), "--baseline", str(reference)
+        "qualify",
+        "--candidate",
+        str(candidate),
+        "--baseline",
+        str(reference),
+        "--trusted-authority-public-key",
+        str(authority_paths.public_key),
+        "--trusted-authority-sha256",
+        authority_paths.public_key_digest,
     )
     approved = _run(
         "baseline",
@@ -687,18 +787,14 @@ def test_verify_approve_and_qualify_use_only_sealed_approved_snapshot(
         "2026-08-29T01:00:00Z",
         "--observed-canary-digest",
         "9" * 64,
+        "--attestation-private-key",
+        str(authority_paths.private_key),
     )
 
     assert verified.returncode == 0
     assert json.loads(verified.stdout)["status"] == "verified"
     assert unapproved.returncode == 2
-    unapproved_payload = json.loads(unapproved.stdout)
-    assert unapproved_payload["status"] == "not_evaluable"
-    unapproved_receipt = verify_qualification_receipt(
-        Path(unapproved_payload["qualificationBundlePath"])
-    )
-    assert unapproved_receipt.path.parent == tmp_path / "qualification-bundles"
-    assert unapproved_receipt.grants_benchmark_qualification is False
+    assert json.loads(unapproved.stderr)["error"]["code"] == "NOT_EVALUABLE"
     assert approved.returncode == 0
     approved_path = Path(json.loads(approved.stdout)["path"])
     assert approved_path != reference
@@ -716,6 +812,10 @@ def test_verify_approve_and_qualify_use_only_sealed_approved_snapshot(
         "2026-08-29T02:00:00Z",
         "--bootstrap-iterations",
         "100",
+        "--trusted-authority-public-key",
+        str(authority_paths.public_key),
+        "--trusted-authority-sha256",
+        authority_paths.public_key_digest,
     )
 
     assert qualified.returncode == 0
@@ -730,9 +830,7 @@ def test_verify_approve_and_qualify_use_only_sealed_approved_snapshot(
     assert receipt.path.parent == tmp_path / "explicit-qualification-store"
     assert receipt.grants_benchmark_qualification is False
     assert receipt.matches_model_profile(
-        json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))[
-            "modelProfile"
-        ]
+        json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))["modelProfile"]
     )
 
 
@@ -750,15 +848,22 @@ def test_nonpassing_qualification_statuses_are_still_sealed(
     expected_status: str,
     expected_exit: int,
 ) -> None:
+    authority_paths = initialize_authority(tmp_path / "authority")
+    authority = load_private_authority(authority_paths.private_key)
     candidate = _bundle(
         tmp_path / "candidate",
         kind="candidate",
         model_id="local",
         metric=metric,
         include_power=include_power,
+        authority=authority,
     )
     reference = _bundle(
-        tmp_path / "reference", kind="reference", model_id="reference", metric=0.90
+        tmp_path / "reference",
+        kind="reference",
+        model_id="reference",
+        metric=0.90,
+        authority=authority,
     )
     approved = _run(
         "baseline",
@@ -768,6 +873,8 @@ def test_nonpassing_qualification_statuses_are_still_sealed(
         "2026-08-29T01:00:00Z",
         "--observed-canary-digest",
         "9" * 64,
+        "--attestation-private-key",
+        str(authority_paths.private_key),
     )
     approved_path = Path(json.loads(approved.stdout)["path"])
 
@@ -781,6 +888,10 @@ def test_nonpassing_qualification_statuses_are_still_sealed(
         "2026-08-29T02:00:00Z",
         "--bootstrap-iterations",
         "100",
+        "--trusted-authority-public-key",
+        str(authority_paths.public_key),
+        "--trusted-authority-sha256",
+        authority_paths.public_key_digest,
     )
 
     assert result.returncode == expected_exit
@@ -792,8 +903,13 @@ def test_nonpassing_qualification_statuses_are_still_sealed(
 
 
 def test_approval_does_not_overwrite_historical_baseline(tmp_path: Path) -> None:
+    authority_paths = initialize_authority(tmp_path / "authority")
     reference = _bundle(
-        tmp_path / "reference", kind="reference", model_id="reference", metric=0.90
+        tmp_path / "reference",
+        kind="reference",
+        model_id="reference",
+        metric=0.90,
+        authority=load_private_authority(authority_paths.private_key),
     )
     original_manifest = deepcopy(
         json.loads((reference / "manifest.json").read_text(encoding="utf-8"))
@@ -807,21 +923,20 @@ def test_approval_does_not_overwrite_historical_baseline(tmp_path: Path) -> None
         "2026-08-29T01:00:00Z",
         "--observed-canary-digest",
         "9" * 64,
+        "--attestation-private-key",
+        str(authority_paths.private_key),
     )
 
     assert result.returncode == 0
     assert (
-        json.loads((reference / "manifest.json").read_text(encoding="utf-8"))
-        == original_manifest
+        json.loads((reference / "manifest.json").read_text(encoding="utf-8")) == original_manifest
     )
 
 
 def test_baseline_approval_requires_independent_matching_canary_observation(
     tmp_path: Path,
 ) -> None:
-    reference = _bundle(
-        tmp_path / "reference", kind="reference", model_id="reference", metric=0.90
-    )
+    reference = _bundle(tmp_path / "reference", kind="reference", model_id="reference", metric=0.90)
 
     mismatch = _run(
         "baseline",
@@ -849,9 +964,7 @@ def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
         "tokenizerDigest": "b" * 64,
         "chatTemplateDigest": "c" * 64,
     }
-    suite = build_fake_qualification_suite(
-        tmp_path / "evidence", candidate_identity=identity
-    )
+    suite = build_fake_qualification_suite(tmp_path / "evidence", candidate_identity=identity)
     index = tmp_path / "suite.json"
     index.write_text(
         json.dumps(
@@ -877,6 +990,10 @@ def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
         "2026-08-29T02:00:00Z",
         "--bootstrap-iterations",
         "20",
+        "--trusted-authority-public-key",
+        str(suite.authority_paths.public_key),
+        "--trusted-authority-sha256",
+        suite.authority_paths.public_key_digest,
     )
 
     assert result.returncode == 0, result.stderr
@@ -885,7 +1002,8 @@ def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
     assert payload["authorizesModelProfile"] is True
     assert payload["matrixDigest"]
     receipt = verify_aggregate_qualification_receipt(
-        Path(payload["qualificationBundlePath"])
+        Path(payload["qualificationBundlePath"]),
+        trusted_authority=suite.trusted_authority,
     )
     assert receipt.grants_benchmark_for(identity, receipt.execution_profile)
     assert len(receipt.capability_cells) == 24
@@ -978,6 +1096,10 @@ def test_qualify_suite_seals_quality_outcomes_with_status_exit_code(
         "2026-08-29T02:00:00Z",
         "--bootstrap-iterations",
         "20",
+        "--trusted-authority-public-key",
+        str(suite.authority_paths.public_key),
+        "--trusted-authority-sha256",
+        suite.authority_paths.public_key_digest,
     )
 
     assert result.returncode == expected_exit, result.stderr
@@ -985,7 +1107,8 @@ def test_qualify_suite_seals_quality_outcomes_with_status_exit_code(
     assert payload["status"] == expected_status
     assert payload["authorizesModelProfile"] is False
     receipt = verify_aggregate_qualification_receipt(
-        Path(payload["qualificationBundlePath"])
+        Path(payload["qualificationBundlePath"]),
+        trusted_authority=suite.trusted_authority,
     )
     assert receipt.status.value == expected_status
     assert receipt.reasons
@@ -1045,9 +1168,7 @@ def test_qualify_suite_missing_matrix_cell_is_not_evaluable_and_not_sealed(
 def test_qualify_suite_rejects_symlinked_index_parent_and_evidence_path(
     tmp_path: Path,
 ) -> None:
-    candidate = _bundle(
-        tmp_path / "candidate", kind="candidate", model_id="local", metric=0.9
-    )
+    candidate = _bundle(tmp_path / "candidate", kind="candidate", model_id="local", metric=0.9)
     evidence_link = tmp_path / "candidate-link"
     evidence_link.symlink_to(candidate, target_is_directory=True)
     real_index_dir = tmp_path / "real-index"
@@ -1080,8 +1201,6 @@ def test_qualify_suite_rejects_symlinked_index_parent_and_evidence_path(
     )
     linked_parent = tmp_path / "linked-index"
     linked_parent.symlink_to(real_index_dir, target_is_directory=True)
-    parent_result = _run(
-        "qualify-suite", "--index", str(linked_parent / "suite.json")
-    )
+    parent_result = _run("qualify-suite", "--index", str(linked_parent / "suite.json"))
     assert parent_result.returncode == 2
     assert "symbolic link" in json.loads(parent_result.stderr)["error"]["message"]

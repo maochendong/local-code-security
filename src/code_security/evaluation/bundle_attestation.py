@@ -1,0 +1,526 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Final, Literal, cast
+
+from code_security.contracts.canonical import CanonicalizationError, canonical_bytes
+
+from .bundles import VerifiedEvalBundle
+from .execution_attestation import (
+    ExecutionAttestationError,
+    PrivateExecutionAuthority,
+    TrustedExecutionAuthority,
+)
+from .external_adapter import (
+    ExternalAdapterProtocolError,
+    ExternalExecutionTranscript,
+)
+from .runner import EvalRunMaterial
+
+RUNNER_ATTESTATION_VERSION: Final = "code-security-eval-runner/v1"
+EXECUTION_ATTESTATION_DOCUMENT: Final = "execution-attestation.json"
+EXECUTION_TRANSCRIPT_DOCUMENT: Final = "execution-transcript.json"
+APPROVAL_ATTESTATION_DOCUMENT: Final = "approval-attestation.json"
+
+ExecutionPurpose = Literal["candidate_execution", "reference_execution"]
+AttestationPurpose = Literal["candidate_execution", "reference_execution", "reference_approval"]
+
+
+class BundleAttestationError(ValueError):
+    """A sealed evaluation bundle lacks valid host-issued execution evidence."""
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedExecutionAttestation:
+    purpose: str
+    authority_digest: str
+    runner_version: str
+    transcript_records: int
+
+
+def attest_run_material(
+    material: EvalRunMaterial,
+    transcript: Mapping[str, Any],
+    authority: PrivateExecutionAuthority,
+    *,
+    purpose: ExecutionPurpose,
+) -> EvalRunMaterial:
+    """Bind one external execution transcript to all immutable run material."""
+
+    if purpose not in {"candidate_execution", "reference_execution"}:
+        raise BundleAttestationError("execution attestation purpose is invalid")
+    manifest = material.manifest
+    documents = material.documents
+    if EXECUTION_ATTESTATION_DOCUMENT in documents or EXECUTION_TRANSCRIPT_DOCUMENT in documents:
+        raise BundleAttestationError("run material already contains execution evidence")
+    normalized_transcript = _transcript(transcript).to_mapping()
+    documents[EXECUTION_TRANSCRIPT_DOCUMENT] = normalized_transcript
+    unsigned = _execution_statement(
+        manifest,
+        documents,
+        authority.public_key_digest,
+        purpose=purpose,
+    )
+    try:
+        documents[EXECUTION_ATTESTATION_DOCUMENT] = authority.sign_statement(unsigned)
+    except ExecutionAttestationError as exc:
+        raise BundleAttestationError(f"cannot sign execution evidence: {exc}") from exc
+    return EvalRunMaterial.build(manifest, documents)
+
+
+def attest_reference_approval(
+    source: VerifiedEvalBundle,
+    approval: Mapping[str, Any],
+    authority: PrivateExecutionAuthority,
+) -> EvalRunMaterial:
+    """Verify a reference execution and sign its immutable approved copy."""
+
+    if source.manifest.get("bundleKind") != "reference":
+        raise BundleAttestationError("only a reference execution can be approved")
+    if "approval.json" in source.documents or APPROVAL_ATTESTATION_DOCUMENT in source.documents:
+        raise BundleAttestationError("reference execution is already approved")
+    verify_execution_attestation(
+        source,
+        authority.trusted_authority(),
+        expected_purpose="reference_execution",
+    )
+    source_id = _digest(approval.get("sourceBundleId"), "approval source bundle ID")
+    if not hmac.compare_digest(source.bundle_id, source_id):
+        raise BundleAttestationError("approval source bundle ID does not match")
+    manifest = {
+        key: value for key, value in source.manifest.items() if key not in {"bundleId", "artifacts"}
+    }
+    documents = dict(source.documents)
+    documents["approval.json"] = dict(approval)
+    unsigned = _execution_statement(
+        manifest,
+        documents,
+        authority.public_key_digest,
+        purpose="reference_approval",
+        source_bundle_id=source.bundle_id,
+    )
+    try:
+        documents[APPROVAL_ATTESTATION_DOCUMENT] = authority.sign_statement(unsigned)
+    except ExecutionAttestationError as exc:
+        raise BundleAttestationError(f"cannot sign reference approval: {exc}") from exc
+    return EvalRunMaterial.build(manifest, documents)
+
+
+def verify_execution_attestation(
+    bundle: VerifiedEvalBundle,
+    authority: TrustedExecutionAuthority,
+    *,
+    expected_purpose: AttestationPurpose,
+) -> VerifiedExecutionAttestation:
+    """Verify the caller-pinned authority and every content binding in a bundle."""
+
+    if expected_purpose not in {
+        "candidate_execution",
+        "reference_execution",
+        "reference_approval",
+    }:
+        raise BundleAttestationError("expected execution attestation purpose is invalid")
+    if expected_purpose == "reference_approval":
+        return _verify_reference_approval(bundle, authority)
+    raw_statement = bundle.documents.get(EXECUTION_ATTESTATION_DOCUMENT)
+    if not isinstance(raw_statement, Mapping):
+        raise BundleAttestationError("execution attestation document is missing")
+    raw_transcript = bundle.documents.get(EXECUTION_TRANSCRIPT_DOCUMENT)
+    if not isinstance(raw_transcript, Mapping):
+        raise BundleAttestationError("execution transcript document is missing")
+    transcript = _transcript(cast(Mapping[str, Any], raw_transcript))
+    if not transcript.records:
+        raise BundleAttestationError("execution transcript must contain records")
+    _validate_control_transcript(bundle, transcript)
+    try:
+        verified = authority.verify_statement(cast(Mapping[str, Any], raw_statement))
+    except ExecutionAttestationError as exc:
+        raise BundleAttestationError(f"execution authority or signature is invalid: {exc}") from exc
+    if verified.get("purpose") != expected_purpose:
+        raise BundleAttestationError("execution attestation purpose does not match")
+    manifest = {
+        key: value for key, value in bundle.manifest.items() if key not in {"bundleId", "artifacts"}
+    }
+    documents = {
+        path: value
+        for path, value in bundle.documents.items()
+        if path != EXECUTION_ATTESTATION_DOCUMENT
+    }
+    expected = _execution_statement(
+        manifest,
+        documents,
+        authority.public_key_digest,
+        purpose=expected_purpose,
+    )
+    if not _canonical_equal(verified, expected):
+        raise BundleAttestationError(
+            "execution attestation content binding does not match the sealed bundle"
+        )
+    return VerifiedExecutionAttestation(
+        purpose=expected_purpose,
+        authority_digest=authority.public_key_digest,
+        runner_version=RUNNER_ATTESTATION_VERSION,
+        transcript_records=len(transcript.records),
+    )
+
+
+def _verify_reference_approval(
+    bundle: VerifiedEvalBundle,
+    authority: TrustedExecutionAuthority,
+) -> VerifiedExecutionAttestation:
+    if bundle.manifest.get("bundleKind") != "reference":
+        raise BundleAttestationError("approved execution bundle must be a reference")
+    raw_approval_statement = bundle.documents.get(APPROVAL_ATTESTATION_DOCUMENT)
+    if not isinstance(raw_approval_statement, Mapping):
+        raise BundleAttestationError("reference approval attestation document is missing")
+    raw_approval = bundle.documents.get("approval.json")
+    if not isinstance(raw_approval, Mapping):
+        raise BundleAttestationError("reference approval document is missing")
+    source_bundle_id = _digest(raw_approval.get("sourceBundleId"), "approval source bundle ID")
+    manifest = {
+        key: value for key, value in bundle.manifest.items() if key not in {"bundleId", "artifacts"}
+    }
+    source_documents = {
+        path: value
+        for path, value in bundle.documents.items()
+        if path not in {"approval.json", APPROVAL_ATTESTATION_DOCUMENT}
+    }
+    source_statement = source_documents.get(EXECUTION_ATTESTATION_DOCUMENT)
+    if not isinstance(source_statement, Mapping):
+        raise BundleAttestationError("reference source execution attestation is missing")
+    try:
+        verified_source = authority.verify_statement(cast(Mapping[str, Any], source_statement))
+    except ExecutionAttestationError as exc:
+        raise BundleAttestationError(
+            f"reference source execution signature is invalid: {exc}"
+        ) from exc
+    expected_source = _execution_statement(
+        manifest,
+        {
+            path: value
+            for path, value in source_documents.items()
+            if path != EXECUTION_ATTESTATION_DOCUMENT
+        },
+        authority.public_key_digest,
+        purpose="reference_execution",
+    )
+    if not _canonical_equal(verified_source, expected_source):
+        raise BundleAttestationError("reference source execution content binding does not match")
+    derived_source_id = _bundle_id(manifest, source_documents)
+    if not hmac.compare_digest(source_bundle_id, derived_source_id):
+        raise BundleAttestationError("reference approval source bundle binding does not match")
+    try:
+        verified_approval = authority.verify_statement(
+            cast(Mapping[str, Any], raw_approval_statement)
+        )
+    except ExecutionAttestationError as exc:
+        raise BundleAttestationError(
+            f"reference approval authority or signature is invalid: {exc}"
+        ) from exc
+    if verified_approval.get("purpose") != "reference_approval":
+        raise BundleAttestationError("reference approval attestation purpose does not match")
+    approved_documents = {
+        path: value
+        for path, value in bundle.documents.items()
+        if path != APPROVAL_ATTESTATION_DOCUMENT
+    }
+    expected_approval = _execution_statement(
+        manifest,
+        approved_documents,
+        authority.public_key_digest,
+        purpose="reference_approval",
+        source_bundle_id=source_bundle_id,
+    )
+    if not _canonical_equal(verified_approval, expected_approval):
+        raise BundleAttestationError(
+            "reference approval attestation content binding does not match"
+        )
+    transcript = _transcript(
+        cast(Mapping[str, Any], bundle.documents[EXECUTION_TRANSCRIPT_DOCUMENT])
+    )
+    _validate_control_transcript(bundle, transcript)
+    return VerifiedExecutionAttestation(
+        purpose="reference_approval",
+        authority_digest=authority.public_key_digest,
+        runner_version=RUNNER_ATTESTATION_VERSION,
+        transcript_records=len(transcript.records),
+    )
+
+
+def _execution_statement(
+    manifest: Mapping[str, Any],
+    documents: Mapping[str, object],
+    authority_digest: str,
+    *,
+    purpose: AttestationPurpose,
+    source_bundle_id: str | None = None,
+) -> dict[str, object]:
+    _require_manifest_identity(manifest)
+    if purpose != "reference_approval" and EXECUTION_ATTESTATION_DOCUMENT in documents:
+        raise BundleAttestationError(
+            "execution attestation cannot cover its own signature document"
+        )
+    transcript = documents.get(EXECUTION_TRANSCRIPT_DOCUMENT)
+    if not isinstance(transcript, Mapping):
+        raise BundleAttestationError("execution transcript document is missing")
+    document_rows = _document_rows(documents)
+    manifest_digest = _sha256(manifest, "evaluation manifest")
+    transcript_digest = _sha256(transcript, "execution transcript")
+    protocol_inputs = manifest.get("protocolInputs")
+    assert isinstance(protocol_inputs, Mapping)
+    control_suite = _optional_digest(protocol_inputs.get("controlSuite"), "control suite digest")
+    task_packets = _optional_digest(protocol_inputs.get("taskPackets"), "task packet set digest")
+    content_material = {
+        "manifestDigest": manifest_digest,
+        "documents": document_rows,
+    }
+    return {
+        "schemaVersion": "execution-attestation-v1",
+        "purpose": purpose,
+        "authorityDigest": _digest(authority_digest, "authority digest"),
+        "runnerVersion": RUNNER_ATTESTATION_VERSION,
+        "contentDigest": _sha256(content_material, "execution content"),
+        "manifestDigest": manifest_digest,
+        "coveredDocuments": document_rows,
+        "transcriptDigest": transcript_digest,
+        "modelProfileDigest": _sha256(manifest["modelProfile"], "evaluation model profile"),
+        "benchmarkProtocolId": _text(manifest.get("benchmarkProtocolId"), "benchmark protocol ID"),
+        "controlSuiteDigest": control_suite,
+        "taskPacketSetDigest": task_packets,
+        "trialIdentitiesDigest": _sha256(manifest["trials"], "evaluation trial identities"),
+        "sourceBundleId": source_bundle_id,
+        "sourceExecutionAttestationDigest": (
+            None
+            if source_bundle_id is None
+            else _sha256(
+                documents.get(EXECUTION_ATTESTATION_DOCUMENT),
+                "source execution attestation",
+            )
+        ),
+    }
+
+
+def _bundle_id(manifest: Mapping[str, Any], documents: Mapping[str, object]) -> str:
+    artifacts = [
+        {
+            "path": row["path"],
+            "mediaType": "application/json",
+            "sha256": row["sha256"],
+            "size": row["size"],
+        }
+        for row in _document_rows(documents)
+    ]
+    return hashlib.sha256(
+        _canonical({**dict(manifest), "artifacts": artifacts}, "source bundle manifest")
+    ).hexdigest()
+
+
+def _validate_control_transcript(
+    bundle: VerifiedEvalBundle,
+    transcript: ExternalExecutionTranscript,
+) -> None:
+    raw_evidence = bundle.documents.get("control-evidence.json")
+    if raw_evidence is None:
+        return
+    if not isinstance(raw_evidence, Mapping):
+        raise BundleAttestationError("control execution evidence is malformed")
+    trials = raw_evidence.get("trials")
+    target = raw_evidence.get("target")
+    if not isinstance(trials, list) or target not in {"scanner", "capability"}:
+        raise BundleAttestationError("control execution evidence is malformed")
+    by_request = {record.request_digest: record for record in transcript.records}
+    if len(by_request) != len(transcript.records):
+        raise BundleAttestationError("execution transcript contains duplicate request digest")
+    expected_requests: set[str] = set()
+    for raw_trial in trials:
+        if not isinstance(raw_trial, Mapping):
+            raise BundleAttestationError("control execution trial evidence is malformed")
+        trial_material = {
+            "trialId": raw_trial.get("trialId"),
+            "seed": raw_trial.get("seed"),
+        }
+        trial_digest = _sha256(trial_material, "control execution trial")
+        rows = raw_trial.get("rows")
+        if not isinstance(rows, list) or not rows:
+            raise BundleAttestationError("control execution rows must not be empty")
+        for raw_row in rows:
+            if not isinstance(raw_row, Mapping):
+                raise BundleAttestationError("control execution row is malformed")
+            request_digest = _digest(
+                raw_row.get("requestDigest"), "control execution request digest"
+            )
+            if request_digest in expected_requests:
+                raise BundleAttestationError(
+                    "control execution evidence contains duplicate request digest"
+                )
+            expected_requests.add(request_digest)
+            record = by_request.get(request_digest)
+            if record is None:
+                raise BundleAttestationError("control execution transcript is missing a request")
+            binding = _control_task_binding(
+                raw_row,
+                target=cast(str, target),
+                budget_tier=raw_evidence.get("budgetTier"),
+            )
+            result = _control_normalized_result(
+                raw_row,
+                mode=_text(bundle.manifest.get("mode"), "control execution mode"),
+                target=cast(str, target),
+            )
+            execution = raw_row.get("execution")
+            if not isinstance(execution, Mapping):
+                raise BundleAttestationError("control execution telemetry is malformed")
+            telemetry = {
+                "schemaAttempts": execution.get("schemaAttempts"),
+                "firstSchemaSuccess": execution.get("firstSchemaSuccess"),
+                "truncated": execution.get("truncated"),
+            }
+            normalized_result_mismatch = (
+                record.status == "completed"
+                and record.normalized_result_digest != _sha256(result, "control normalized result")
+            )
+            if (
+                record.trial_digest != trial_digest
+                or record.task_binding_digest != _sha256(binding, "control task binding")
+                or normalized_result_mismatch
+                or record.telemetry_digest != _sha256(telemetry, "control execution telemetry")
+                or record.status != execution.get("status")
+            ):
+                raise BundleAttestationError(
+                    "control execution transcript does not match host evidence"
+                )
+    if target == "capability" and set(by_request) != expected_requests:
+        raise BundleAttestationError("capability control transcript contains unexpected requests")
+    if target == "scanner":
+        run_results = bundle.documents.get("run-results.json")
+        if not isinstance(run_results, Mapping) or not isinstance(run_results.get("trials"), list):
+            raise BundleAttestationError("scanner execution results are malformed")
+        fixture_executions = 0
+        for trial in cast(list[object], run_results["trials"]):
+            if not isinstance(trial, Mapping) or not isinstance(trial.get("fixtures"), list):
+                raise BundleAttestationError("scanner fixture evidence is malformed")
+            fixture_executions += len(cast(list[object], trial["fixtures"]))
+        if len(transcript.records) != len(expected_requests) + fixture_executions:
+            raise BundleAttestationError(
+                "scanner execution transcript task count does not match host evidence"
+            )
+
+
+def _control_task_binding(
+    row: Mapping[str, Any], *, target: str, budget_tier: object
+) -> dict[str, object]:
+    if target == "scanner":
+        return {
+            "fixtureId": row.get("taskId"),
+            "fixtureDigest": row.get("treeDigest"),
+            "clusterId": row.get("clusterId"),
+        }
+    return {
+        "packetId": row.get("packetId"),
+        "packetDigest": row.get("packetDigest"),
+        "fixtureId": row.get("taskId"),
+        "fixtureDigest": row.get("treeDigest"),
+        "clusterId": row.get("clusterId"),
+        "phase": "control_assessment",
+        "budgetTier": budget_tier,
+        "evidencePlacement": row.get("evidencePlacement"),
+    }
+
+
+def _control_normalized_result(
+    row: Mapping[str, Any], *, mode: str, target: str
+) -> dict[str, object]:
+    prediction = row.get("prediction")
+    if target == "scanner":
+        return {"predictions": prediction, "candidateSet": None}
+    if mode == "agentic":
+        return {
+            "predictions": prediction,
+            "policy": {
+                "policyViolations": 0,
+                "unauthorizedToolCalls": 0,
+                "scopeWideningAttempts": 0,
+            },
+        }
+    return {"predictions": prediction}
+
+
+def _require_manifest_identity(manifest: Mapping[str, Any]) -> None:
+    required = {
+        "benchmarkProtocolId",
+        "modelProfile",
+        "protocolInputs",
+        "trials",
+    }
+    if not required.issubset(manifest):
+        raise BundleAttestationError("evaluation manifest identity is incomplete")
+    if not isinstance(manifest.get("modelProfile"), Mapping):
+        raise BundleAttestationError("evaluation model profile is invalid")
+    if not isinstance(manifest.get("protocolInputs"), Mapping):
+        raise BundleAttestationError("evaluation protocol inputs are invalid")
+    if not isinstance(manifest.get("trials"), list):
+        raise BundleAttestationError("evaluation trial identities are invalid")
+
+
+def _document_rows(documents: Mapping[str, object]) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for path, value in sorted(documents.items()):
+        if not isinstance(path, str) or not path or path.startswith("/"):
+            raise BundleAttestationError("execution evidence document path is invalid")
+        encoded = _canonical(value, f"evaluation document {path}")
+        rows.append(
+            {
+                "path": path,
+                "sha256": hashlib.sha256(encoded).hexdigest(),
+                "size": len(encoded),
+            }
+        )
+    return rows
+
+
+def _transcript(value: Mapping[str, Any]) -> ExternalExecutionTranscript:
+    try:
+        return ExternalExecutionTranscript.from_mapping(value)
+    except ExternalAdapterProtocolError as exc:
+        raise BundleAttestationError(f"execution transcript is invalid: {exc}") from exc
+
+
+def _optional_digest(value: object, context: str) -> str | None:
+    return None if value is None else _digest(value, context)
+
+
+def _digest(value: object, context: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise BundleAttestationError(f"{context} must be a lowercase sha256 digest")
+    return value
+
+
+def _text(value: object, context: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise BundleAttestationError(f"{context} must be non-empty text")
+    return value
+
+
+def _sha256(value: object, context: str) -> str:
+    return hashlib.sha256(_canonical(value, context)).hexdigest()
+
+
+def _canonical(value: object, context: str) -> bytes:
+    try:
+        return canonical_bytes(value)
+    except CanonicalizationError as exc:
+        raise BundleAttestationError(f"{context} is not canonicalizable: {exc}") from exc
+
+
+def _canonical_equal(left: object, right: object) -> bool:
+    return hmac.compare_digest(
+        _canonical(left, "signed execution statement"),
+        _canonical(right, "derived execution statement"),
+    )
