@@ -34,6 +34,7 @@ from code_security.application.control_catalog import (
 from code_security.config import ControlConfig
 from code_security.contracts.registry import ContractError, SchemaRegistry
 from code_security.contracts.resources import ResourceRegistry
+from code_security.domain import digest_components
 
 
 def _repo(tmp_path: Path):
@@ -329,9 +330,15 @@ def test_unknown_control_and_wrong_digest_are_rejected(tmp_path: Path) -> None:
         "evidence_digest_mismatch",
     ]
     forged = result.rejected[0]
-    assert forged.control_id is None
+    assert not hasattr(forged, "control_id")
     assert forged.task_id == "control-pack-1"
-    assert forged.audit_id.startswith("control-rejection:")
+    assert forged.audit_id == "control-rejection:" + digest_components(
+        "control-observation-rejection-v1",
+        forged.task_id,
+        "0",
+        forged.reason,
+        forged.payload_digest,
+    )
     assert len(forged.payload_digest) == 64
     assert "MODEL-999" not in repr(forged)
     with pytest.raises(TypeError):

@@ -377,7 +377,7 @@ def test_control_observations_audit_accepted_and_redacted_rejected_rows(
         }
     ]
     accepted = ControlObservationEntry(
-        observation_id="control-observation:accepted",
+        observation_id="control-observation:" + sha256_text("accepted"),
         control_id="AC-003",
         kind="positive",
         accepted=True,
@@ -389,7 +389,7 @@ def test_control_observations_audit_accepted_and_redacted_rejected_rows(
         candidate_id=None,
     )
     rejected = ControlObservationEntry(
-        observation_id="control-rejection:audit-1",
+        observation_id="control-rejection:" + sha256_text("audit-1"),
         control_id=None,
         kind="insufficient",
         accepted=False,
@@ -427,6 +427,50 @@ def test_control_observations_audit_accepted_and_redacted_rejected_rows(
         )
 
 
+@pytest.mark.parametrize(
+    "observation_id",
+    (
+        "control-observation:",
+        "control-observation:" + "a" * 63,
+        "control-observation:" + "A" * 64,
+        "control-observation:" + "g" * 64,
+        "control-observation:" + "a" * 65,
+        "control-rejection:" + "a" * 63,
+        "control-rejection:" + "A" * 64,
+    ),
+)
+def test_control_observation_and_audit_ids_require_exact_sha256_suffix(
+    tmp_path: Path, observation_id: str
+) -> None:
+    repository = SQLiteScanRepository(tmp_path / "ledger.sqlite3")
+    repository.initialize(now=1.0)
+    lease = _claim_at_phase(repository, "scan-observation-id", ScanPhase.DISCOVERY)
+    rejected = observation_id.startswith("control-rejection:")
+    entry = ControlObservationEntry(
+        observation_id=observation_id,
+        control_id=None if rejected else "AC-003",
+        kind="insufficient",
+        accepted=not rejected,
+        rejection_reason="unknown_control_id" if rejected else None,
+        rationale=(
+            "rejected_model_observation" if rejected else "Evidence is insufficient."
+        ),
+        locations=(),
+        evidence_digest=canonical_sha256([]) if not rejected else "d" * 64,
+        task_id="control-pack-1",
+        candidate_id=None,
+    )
+
+    with pytest.raises(ValueError, match=r"observation ID|audit ID"):
+        repository.record_control_observations(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            entries=(entry,),
+            now=20.0,
+        )
+
+
 def test_rejected_control_observation_cannot_persist_a_forged_control_id(
     tmp_path: Path,
 ) -> None:
@@ -434,7 +478,7 @@ def test_rejected_control_observation_cannot_persist_a_forged_control_id(
     repository.initialize(now=1.0)
     lease = _claim_at_phase(repository, "scan-redaction", ScanPhase.DISCOVERY)
     forged = ControlObservationEntry(
-        observation_id="control-rejection:audit-1",
+        observation_id="control-rejection:" + sha256_text("audit-1"),
         control_id="MODEL-999",
         kind="insufficient",
         accepted=False,
@@ -484,7 +528,7 @@ def test_accepted_observation_rejects_unknown_catalog_control_and_candidate(
         ]
     )
     base = ControlObservationEntry(
-        observation_id="control-observation:accepted",
+        observation_id="control-observation:" + sha256_text("accepted"),
         control_id="AC-003",
         kind="positive",
         accepted=True,
@@ -548,13 +592,21 @@ def test_control_assessments_are_fenced_exact_and_update_progress(
         automatic_complete=False,
         now=20.0,
     )
+    _advance_existing_lease(repository, lease, ScanPhase.FINALIZATION, now=30.0)
+    assert repository.project_findings(
+        scan_id=lease.scan_id,
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        findings=(),
+        now=40.0,
+    )
     assert repository.record_control_assessments(
         scan_id=lease.scan_id,
         lease_id=lease.lease_id,
         generation=lease.generation,
         entries=entries,
         automatic_complete=False,
-        now=20.0,
+        now=41.0,
     )
     assert repository.record_control_assessments(
         scan_id=lease.scan_id,
@@ -562,7 +614,7 @@ def test_control_assessments_are_fenced_exact_and_update_progress(
         generation=lease.generation,
         entries=tuple(reversed(entries)),
         automatic_complete=False,
-        now=21.0,
+        now=42.0,
     )
     assert repository.control_assessments(lease.scan_id) == entries
     progress = repository.scan_progress(lease.scan_id)
@@ -579,7 +631,34 @@ def test_control_assessments_are_fenced_exact_and_update_progress(
             generation=lease.generation,
             entries=(replace(entries[0], reason="changed"), entries[1]),
             automatic_complete=False,
-            now=22.0,
+            now=43.0,
+        )
+
+
+def test_control_assessments_require_an_explicit_canonical_finding_projection(
+    tmp_path: Path,
+) -> None:
+    repository = SQLiteScanRepository(tmp_path / "ledger.sqlite3")
+    repository.initialize(now=1.0)
+    lease = _claim_at_phase(repository, "scan-assessment-projection", ScanPhase.COVERAGE)
+
+    with pytest.raises(RepositoryError, match="canonical projection"):
+        repository.record_control_assessments(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            entries=(
+                ControlAssessmentEntry(
+                    control_id="AC-003",
+                    disposition="not_applicable",
+                    observation_ids=(),
+                    candidate_ids=(),
+                    finding_ids=(),
+                    reason="The control is outside the detected profile.",
+                ),
+            ),
+            automatic_complete=True,
+            now=20.0,
         )
 
 
@@ -647,6 +726,51 @@ def test_preseal_assessment_rejects_unrelated_projected_finding_candidate(
             now=100.0,
         )
         assert result is not None
+    observation_ids = {
+        candidate_id: "control-observation:" + sha256_text(candidate_id)
+        for candidate_id in identities
+    }
+    location = ControlObservationLocationEntry(
+        path="src/app.py",
+        start_line=1,
+        end_line=2,
+        role="evidence",
+        digest=sha256_text(f"source:{scan_id}"),
+        symbol_id=_SYMBOL_ID,
+    )
+    evidence_digest = canonical_sha256(
+        [
+            {
+                "path": location.path,
+                "startLine": location.start_line,
+                "endLine": location.end_line,
+                "role": location.role,
+                "digest": location.digest,
+                "symbolId": location.symbol_id,
+            }
+        ]
+    )
+    assert repository.record_control_observations(
+        scan_id=scan_id,
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        entries=tuple(
+            ControlObservationEntry(
+                observation_id=observation_ids[candidate_id],
+                control_id="AC-003",
+                kind="violation",
+                accepted=True,
+                rejection_reason=None,
+                rationale=f"Candidate {candidate_id} violates the control.",
+                locations=(location,),
+                evidence_digest=evidence_digest,
+                task_id="control-pack-1",
+                candidate_id=candidate_id,
+            )
+            for candidate_id in sorted(identities)
+        ),
+        now=101.0,
+    )
     _advance_existing_lease(repository, lease, ScanPhase.VALIDATION, now=110.0)
     assert repository.record_validation(
         scan_id=scan_id,
@@ -713,7 +837,97 @@ def test_preseal_assessment_rejects_unrelated_projected_finding_candidate(
         now=160.0,
     )
 
-    with pytest.raises(RepositoryError, match="Finding-linked Candidate"):
+    with pytest.raises(RepositoryError, match="observation-linked Candidate"):
+        repository.record_control_assessments(
+            scan_id=scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            entries=(
+                ControlAssessmentEntry(
+                    control_id="AC-003",
+                    disposition="needs_follow_up",
+                    observation_ids=(observation_ids["candidate-a"],),
+                    candidate_ids=(),
+                    finding_ids=(),
+                    reason="The Candidate reference was omitted.",
+                ),
+            ),
+            automatic_complete=False,
+            now=169.0,
+        )
+    with pytest.raises(RepositoryError, match="observation-linked Candidate"):
+        repository.record_control_assessments(
+            scan_id=scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            entries=(
+                ControlAssessmentEntry(
+                    control_id="AC-003",
+                    disposition="violated",
+                    observation_ids=(observation_ids["candidate-a"],),
+                    candidate_ids=("candidate-a", "candidate-b"),
+                    finding_ids=(finding_id,),
+                    reason="An unrelated Candidate reference was added.",
+                ),
+            ),
+            automatic_complete=True,
+            now=169.05,
+        )
+    with pytest.raises(RepositoryError, match="exact projected Finding set"):
+        repository.record_control_assessments(
+            scan_id=scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            entries=(
+                ControlAssessmentEntry(
+                    control_id="AC-003",
+                    disposition="needs_follow_up",
+                    observation_ids=(observation_ids["candidate-a"],),
+                    candidate_ids=("candidate-a",),
+                    finding_ids=(),
+                    reason="The Finding reference was omitted.",
+                ),
+            ),
+            automatic_complete=False,
+            now=169.1,
+        )
+    with pytest.raises(RepositoryError, match="exact projected Finding set"):
+        repository.record_control_assessments(
+            scan_id=scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            entries=(
+                ControlAssessmentEntry(
+                    control_id="AC-003",
+                    disposition="violated",
+                    observation_ids=(observation_ids["candidate-b"],),
+                    candidate_ids=("candidate-b",),
+                    finding_ids=(finding_id,),
+                    reason="A projected Finding violates the control.",
+                ),
+            ),
+            automatic_complete=True,
+            now=170.0,
+        )
+    with pytest.raises(ValueError, match="violated disposition"):
+        repository.record_control_assessments(
+            scan_id=scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            entries=(
+                ControlAssessmentEntry(
+                    control_id="AC-003",
+                    disposition="met",
+                    observation_ids=(observation_ids["candidate-a"],),
+                    candidate_ids=("candidate-a",),
+                    finding_ids=(finding_id,),
+                    reason="A non-violated result cannot retain a Finding.",
+                ),
+            ),
+            automatic_complete=True,
+            now=171.0,
+        )
+    with pytest.raises(ValueError, match="violated disposition"):
         repository.record_control_assessments(
             scan_id=scan_id,
             lease_id=lease.lease_id,
@@ -723,14 +937,31 @@ def test_preseal_assessment_rejects_unrelated_projected_finding_candidate(
                     control_id="AC-003",
                     disposition="violated",
                     observation_ids=(),
-                    candidate_ids=("candidate-b",),
-                    finding_ids=(finding_id,),
-                    reason="A projected Finding violates the control.",
+                    candidate_ids=(),
+                    finding_ids=(),
+                    reason="A violated result cannot omit every Finding.",
                 ),
             ),
             automatic_complete=True,
-            now=170.0,
+            now=171.1,
         )
+    assert repository.record_control_assessments(
+        scan_id=scan_id,
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        entries=(
+            ControlAssessmentEntry(
+                control_id="AC-003",
+                disposition="violated",
+                observation_ids=(observation_ids["candidate-a"],),
+                candidate_ids=("candidate-a",),
+                finding_ids=(finding_id,),
+                reason="The exact projected Finding violates the control.",
+            ),
+        ),
+        automatic_complete=True,
+        now=172.0,
+    )
 
 
 def test_scan_ledger_sink_persists_control_snapshots_and_redacted_rejections(
@@ -762,7 +993,7 @@ def test_scan_ledger_sink_persists_control_snapshots_and_redacted_rejections(
         repository, lease, ScanPhase.DISCOVERY, now=110.0
     )
     accepted = ControlObservation(
-        observation_id="control-observation:insufficient",
+        observation_id="control-observation:" + sha256_text("insufficient"),
         control_id="AC-003",
         kind=ControlObservationKind.INSUFFICIENT,
         rationale="The selected chunks do not establish authorization behavior.",
@@ -777,17 +1008,8 @@ def test_scan_ledger_sink_persists_control_snapshots_and_redacted_rejections(
     rejection = ControlObservationRejection(
         index=1,
         reason=rejection_reason,
-        control_id=None,
         task_id=rejection_task_id,
         payload_digest=rejection_digest,
-        audit_id="control-rejection:"
-        + digest_components(
-            "control-observation-rejection-v1",
-            rejection_task_id,
-            "1",
-            rejection_reason,
-            rejection_digest,
-        ),
     )
     sink.record_control_observations((accepted,), rejected=(rejection,))
     stored_observations = repository.control_observations(lease.scan_id)
@@ -795,7 +1017,14 @@ def test_scan_ledger_sink_persists_control_snapshots_and_redacted_rejections(
     assert stored_observations[1].control_id is None
     assert stored_observations[1].rationale == "rejected_model_observation"
 
-    _advance_existing_lease(repository, lease, ScanPhase.COVERAGE, now=120.0)
+    _advance_existing_lease(repository, lease, ScanPhase.FINALIZATION, now=120.0)
+    assert repository.project_findings(
+        scan_id=lease.scan_id,
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        findings=(),
+        now=130.0,
+    )
     assessment = ControlAssessment(
         control_id="AC-003",
         disposition=ControlDisposition.NEEDS_FOLLOW_UP,
@@ -888,15 +1117,15 @@ def test_completed_rejects_follow_up_and_partial_seal_is_terminal_immutable(
         )
         for control_id in sorted(catalog.by_id)
     )
+    _close_for_seal(repository, lease)
     assert repository.record_control_assessments(
         scan_id=lease.scan_id,
         lease_id=lease.lease_id,
         generation=lease.generation,
         entries=assessments,
         automatic_complete=False,
-        now=120.0,
+        now=221.0,
     )
-    _close_for_seal(repository, lease)
 
     with pytest.raises(sqlite3.IntegrityError, match="control projection"):
         repository.seal(
@@ -965,16 +1194,16 @@ def test_manual_follow_up_does_not_make_automatic_coverage_partial(
         )
         for control_id in sorted(catalog.by_id)
     )
+    _close_for_seal(repository, lease)
     assert repository.record_control_assessments(
         scan_id=lease.scan_id,
         lease_id=lease.lease_id,
         generation=lease.generation,
         entries=assessments,
         automatic_complete=True,
-        now=120.0,
+        now=221.0,
     )
     assert repository.scan_progress(lease.scan_id)["controls_follow_up"] == 1
-    _close_for_seal(repository, lease)
 
     assert repository.seal(
         scan_id=lease.scan_id,

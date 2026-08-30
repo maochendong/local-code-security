@@ -39,6 +39,10 @@ from code_security.domain.states import (
 MIGRATION_VERSION: Final = 7
 REQUIRED_ARTIFACT_KINDS: Final = frozenset({"manifest", "findings", "coverage", "report", "sarif"})
 _CONTROL_REJECTION_REASON_PATTERN: Final = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
+_CONTROL_OBSERVATION_ID_PATTERN: Final = re.compile(
+    r"^control-observation:[0-9a-f]{64}$"
+)
+_CONTROL_REJECTION_ID_PATTERN: Final = re.compile(r"^control-rejection:[0-9a-f]{64}$")
 _CONTROL_OBSERVATION_ROLES: Final = frozenset(
     {"entrypoint", "source", "root_control", "sink", "evidence"}
 )
@@ -4980,8 +4984,11 @@ class SQLiteScanRepository:
             "SELECT findings_projected FROM scan_progress WHERE scan_id=?", (scan_id,)
         ).fetchone()
         findings_projected = progress is not None and bool(progress["findings_projected"])
+        if not findings_projected:
+            raise RepositoryError(
+                "control assessments require an explicit canonical projection"
+            )
         for entry in entries:
-            linked_candidates = set(entry.candidate_ids)
             if any(
                 observation_links.get(observation_id, (None, None))[0]
                 != entry.control_id
@@ -4990,32 +4997,39 @@ class SQLiteScanRepository:
                 raise RepositoryError(
                     "control assessment references an unknown or rejected observation"
                 )
-            if any(
-                observation_links[observation_id][1] is not None
-                and observation_links[observation_id][1] not in linked_candidates
-                for observation_id in entry.observation_ids
-            ):
-                raise RepositoryError(
-                    "control assessment omits an observation-linked Candidate"
+            expected_candidate_ids = tuple(
+                sorted(
+                    {
+                        candidate_id
+                        for observation_id in entry.observation_ids
+                        if (
+                            candidate_id := observation_links[observation_id][1]
+                        )
+                        is not None
+                    }
                 )
+            )
+            if entry.candidate_ids != expected_candidate_ids:
+                raise RepositoryError(
+                    "control assessment must use the exact observation-linked Candidate set"
+                )
+            linked_candidates = set(expected_candidate_ids)
             if not linked_candidates <= candidate_ids:
                 raise RepositoryError("control assessment references an unknown Candidate")
-            if entry.finding_ids and not findings_projected:
-                raise RepositoryError(
-                    "control assessment Finding references require a canonical projection"
-                )
-            if not set(entry.finding_ids) <= set(finding_links):
-                raise RepositoryError("control assessment references an unknown Finding")
             # Finding occurrences are deliberately provisional until seal.  At this
             # pre-seal write boundary, findings_projected=1 is the canonicality marker;
             # v5's terminal guard requires seal to promote every occurrence to
             # non-provisional in the same transaction as terminal status.
-            if any(
-                finding_links[finding_id] not in linked_candidates
-                for finding_id in entry.finding_ids
-            ):
+            expected_finding_ids = tuple(
+                sorted(
+                    finding_id
+                    for finding_id, candidate_id in finding_links.items()
+                    if candidate_id in linked_candidates
+                )
+            )
+            if entry.finding_ids != expected_finding_ids:
                 raise RepositoryError(
-                    "control assessment omits a Finding-linked Candidate"
+                    "control assessment must use the exact projected Finding set"
                 )
 
     @staticmethod
@@ -5885,7 +5899,7 @@ def _control_observation_entry(item: ControlObservationEntry) -> ControlObservat
             raise ValueError("accepted observation has an unknown Control ID")
         if item.rejection_reason is not None:
             raise ValueError("accepted observation cannot have a rejection reason")
-        if not item.observation_id.startswith("control-observation:"):
+        if _CONTROL_OBSERVATION_ID_PATTERN.fullmatch(item.observation_id) is None:
             raise ValueError("accepted observation has an invalid observation ID")
         rationale = _bounded_text(
             "control observation rationale", item.rationale, maximum=2000
@@ -5906,7 +5920,7 @@ def _control_observation_entry(item: ControlObservationEntry) -> ControlObservat
             raise ValueError("rejected observation cannot retain evidence or Candidate data")
         if item.kind != "insufficient":
             raise ValueError("rejected observation kind must use the audit sentinel")
-        if not item.observation_id.startswith("control-rejection:"):
+        if _CONTROL_REJECTION_ID_PATTERN.fullmatch(item.observation_id) is None:
             raise ValueError("rejected observation has an invalid audit ID")
         if (
             item.rejection_reason is None
@@ -6038,6 +6052,11 @@ def _control_assessment_entry(item: ControlAssessmentEntry) -> ControlAssessment
                 raise ValueError(f"{name} identifier exceeds 256 characters")
         references[name] = normalized
     reason = _bounded_text("control assessment reason", item.reason, maximum=2000)
+    has_findings = bool(references["finding_ids"])
+    if (item.disposition == "violated") != has_findings:
+        raise ValueError(
+            "violated disposition must exactly match non-empty Finding references"
+        )
     return ControlAssessmentEntry(
         item.control_id,
         item.disposition,

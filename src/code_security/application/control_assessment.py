@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
@@ -93,10 +93,9 @@ class ControlObservation:
 class ControlObservationRejection:
     index: int
     reason: str
-    control_id: str | None
     task_id: str
     payload_digest: str
-    audit_id: str
+    audit_id: str = field(init=False)
 
     def __post_init__(self) -> None:
         if type(self.index) is not int or self.index < 0:
@@ -115,8 +114,6 @@ class ControlObservationRejection:
             )
         ):
             raise ValueError("control rejection reason must be a canonical reason code")
-        if self.control_id is not None:
-            raise ValueError("control rejection cannot retain a supplied Control ID")
         if not self.task_id.strip() or any(character.isspace() for character in self.task_id):
             raise ValueError("control rejection task ID is invalid")
         if (
@@ -125,15 +122,36 @@ class ControlObservationRejection:
             or any(character not in "0123456789abcdef" for character in self.payload_digest)
         ):
             raise ValueError("control rejection payload digest is invalid")
-        expected = "control-rejection:" + digest_components(
-            "control-observation-rejection-v1",
-            self.task_id,
-            str(self.index),
-            self.reason,
-            self.payload_digest,
+        object.__setattr__(
+            self,
+            "audit_id",
+            "control-rejection:"
+            + digest_components(
+                "control-observation-rejection-v1",
+                self.task_id,
+                str(self.index),
+                self.reason,
+                self.payload_digest,
+            ),
         )
-        if self.audit_id != expected:
-            raise ValueError("control rejection audit ID is not deterministic")
+
+    @classmethod
+    def from_untrusted(
+        cls,
+        *,
+        index: int,
+        reason: str,
+        task_id: str,
+        raw: object,
+    ) -> ControlObservationRejection:
+        """Create one redacted audit record without retaining model-controlled data."""
+
+        return cls(
+            index=index,
+            reason=reason,
+            task_id=task_id,
+            payload_digest=_control_rejection_payload_digest(raw, index=index),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,23 +422,12 @@ def canonicalize_control_observation_set(
                 candidate_proposals += 1
             accepted.append(observation)
         except ControlAssessmentError as exc:
-            payload_digest = _control_rejection_payload_digest(raw, index=index)
-            reason = str(exc)
-            audit_id = "control-rejection:" + digest_components(
-                "control-observation-rejection-v1",
-                task_id,
-                str(index),
-                reason,
-                payload_digest,
-            )
             rejected.append(
-                ControlObservationRejection(
+                ControlObservationRejection.from_untrusted(
                     index=index,
-                    reason=reason,
-                    control_id=None,
+                    reason=str(exc),
                     task_id=task_id,
-                    payload_digest=payload_digest,
-                    audit_id=audit_id,
+                    raw=raw,
                 )
             )
     return ControlCanonicalizationResult(tuple(accepted), tuple(rejected))
