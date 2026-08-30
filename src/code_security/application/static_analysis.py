@@ -10,6 +10,7 @@ from code_security.adapters.semgrep import (
 )
 from code_security.application.candidates import (
     CandidateLedger,
+    CandidateLimitReached,
     CandidateLocation,
     CandidateRecord,
 )
@@ -34,6 +35,14 @@ class StaticIngestResult:
     control_observations: tuple[ControlObservation, ...]
 
 
+class StaticIngestIncomplete(CandidateLimitReached):
+    """Candidate capacity stopped Semgrep after an accepted deterministic prefix."""
+
+    def __init__(self, result: StaticIngestResult) -> None:
+        super().__init__()
+        self.result = result
+
+
 def ingest_semgrep_result(
     result: SemgrepRunResult,
     *,
@@ -47,7 +56,18 @@ def ingest_semgrep_result(
     new_candidates = 0
     for match in result.matches:
         candidate, observation = _candidate_from_match(match, scan_id, chunks, pass_id)
-        if ledger.add(candidate, observation):
+        try:
+            is_new = ledger.add(candidate, observation)
+        except CandidateLimitReached as exc:
+            raise StaticIngestIncomplete(
+                StaticIngestResult(
+                    tuple(candidate_ids),
+                    new_candidates,
+                    len(candidate_ids),
+                    tuple(control_observations),
+                )
+            ) from exc
+        if is_new:
             new_candidates += 1
         candidate_ids.append(candidate.candidate_id)
         for control_id in match.security.control_ids:

@@ -68,7 +68,10 @@ from code_security.application.model_budget import (
 )
 from code_security.application.model_phases import StructuredPhaseRunner
 from code_security.application.scan_ledger import NullScanLedgerSink, ScanLedgerSink
-from code_security.application.static_analysis import ingest_semgrep_result
+from code_security.application.static_analysis import (
+    StaticIngestIncomplete,
+    ingest_semgrep_result,
+)
 from code_security.config import ControlConfig, ModelProfile
 from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.resources import ResourceRegistry
@@ -308,13 +311,18 @@ class ScanEngine:
                     snapshot_root,
                     cancellation,
                 )
-                static_ingest = await asyncio.to_thread(
-                    ingest_semgrep_result,
-                    static_result,
-                    scan_id=request.scan_id,
-                    chunks=chunks,
-                    ledger=ledger,
-                )
+                static_limit_error: StaticIngestIncomplete | None = None
+                try:
+                    static_ingest = await asyncio.to_thread(
+                        ingest_semgrep_result,
+                        static_result,
+                        scan_id=request.scan_id,
+                        chunks=chunks,
+                        ledger=ledger,
+                    )
+                except StaticIngestIncomplete as exc:
+                    static_ingest = exc.result
+                    static_limit_error = exc
                 control_observations = _canonical_static_control_observations(
                     static_ingest.control_observations,
                     chunks,
@@ -322,6 +330,8 @@ class ScanEngine:
                 _raise_if_cancelled(cancellation)
                 await asyncio.to_thread(self.ledger_sink.record_candidates, ledger)
                 _raise_if_cancelled(cancellation)
+                if static_limit_error is not None:
+                    raise static_limit_error
 
             _raise_if_cancelled(cancellation)
             observe(ScanPhase.THREAT_MODEL)

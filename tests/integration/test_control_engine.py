@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sys
 import time
 from collections.abc import Mapping
 from dataclasses import replace
@@ -489,7 +491,126 @@ async def test_static_candidates_share_the_scan_candidate_cap(tmp_path: Path) ->
     assert outcome.status is ScanStatus.COMPLETED_PARTIAL
     assert outcome.terminal_reason == "candidate_limit_reached"
     assert len(outcome.ledger.candidates) == 1
+    assert outcome.control_coverage is not None
+    assert outcome.control_coverage.applicability.by_profile["file-exchange"].applicable
+    assessment = outcome.control_coverage.by_control["FS-008"]
+    assert len(assessment.observation_ids) == 1
+    assert assessment.candidate_ids == (outcome.ledger.candidates[0].candidate_id,)
+    assert assessment.disposition.value == "needs_follow_up"
     assert len(outcome.artifacts.artifacts) == 6
+
+
+@pytest.mark.asyncio
+async def test_static_cap_prefix_control_is_identical_in_sqlite_and_artifact(
+    tmp_path: Path,
+) -> None:
+    semgrep = write_fake_semgrep(tmp_path)
+    target = write_target(tmp_path)
+    results = []
+    for instance, control_id in (
+        ("accepted-prefix", "FS-008"),
+        ("rejected-trigger", "AC-004"),
+    ):
+        results.append(
+            {
+                "check_id": f"local.{instance}",
+                "path": "app.py",
+                "start": {"line": 1, "col": 1, "offset": 0},
+                "end": {"line": 2, "col": 55, "offset": 70},
+                "extra": {
+                    "message": f"Static control evidence for {instance}",
+                    "severity": "ERROR",
+                    "lines": "def query(value):\n    return db.execute(value)",
+                    "metadata": {
+                        "security": {
+                            "family_id": "path-traversal",
+                            "cwe": ["CWE-22"],
+                            "source_boundary": "path-param",
+                            "control_kind": "canonicalization",
+                            "sink_kind": "file-read",
+                            "instance_kind": instance,
+                            "control_ids": [control_id],
+                        }
+                    },
+                    "metavars": {},
+                },
+            }
+        )
+    scan_output = json.dumps({"version": "1.99.0", "results": results, "errors": []})
+    semgrep.executable.write_text(
+        "#!"
+        + sys.executable
+        + "\nimport json, sys\n"
+        + "if sys.argv[1:] == ['--version']:\n"
+        + "    print('1.99.0')\n"
+        + "else:\n"
+        + f"    print({scan_output!r})\n",
+        encoding="utf-8",
+    )
+
+    with deep_model_server(finding=False) as server:
+        config_path = write_config(
+            tmp_path,
+            base_url=server.base_url,
+            semgrep=semgrep,
+            standard_model_calls=64,
+            standard_input_tokens=4_000_000,
+            max_candidates_per_scan=1,
+        )
+        config = load_config(config_path)
+        repository = SQLiteScanRepository(config.state_dir / "ledger.sqlite3")
+        repository.initialize(now=time.time())
+        handle = ScanSubmissionService(
+            config,
+            repository,
+            build_in_process_executor(config, repository),
+        ).submit(target)
+
+        record = await handle.wait()
+
+    assert record.status is ScanStatus.COMPLETED_PARTIAL
+    assert record.terminal_reason == "candidate_limit_reached"
+    assert server.schema_names == []
+    candidates = repository.candidate_snapshots(handle.scan_id)
+    assert len(candidates) == 1
+    observations = repository.control_observations(handle.scan_id)
+    assert len(observations) == 1
+    assert observations[0].control_id == "FS-008"
+    candidate_id = candidates[0].candidate.candidate_id
+    assert observations[0].candidate_id == candidate_id
+    profiles = {item.profile_id: item for item in repository.control_profiles(handle.scan_id)}
+    assert profiles["file-exchange"].applicable
+    assessments = {
+        item.control_id: item for item in repository.control_assessments(handle.scan_id)
+    }
+    assert assessments["FS-008"].observation_ids == (observations[0].observation_id,)
+    assert assessments["FS-008"].candidate_ids == (candidate_id,)
+    reference = next(
+        item for item in repository.artifacts(handle.scan_id) if item.kind == "control_coverage"
+    )
+    context = repository.get_scan_context(handle.scan_id)
+    artifact = json.loads(
+        (Path(context.output_dir) / reference.relative_path).read_text(encoding="utf-8")
+    )
+    artifact_assessment = next(
+        item for item in artifact["assessments"] if item["controlId"] == "FS-008"
+    )
+    artifact_profile = next(
+        item for item in artifact["profiles"] if item["profileId"] == "file-exchange"
+    )
+    assert artifact_profile["applicable"] == profiles["file-exchange"].applicable
+    assert artifact_profile["source"] == profiles["file-exchange"].source_kind
+    assert artifact_assessment["disposition"] == assessments["FS-008"].disposition
+    assert artifact_assessment["reason"] == assessments["FS-008"].reason
+    assert artifact_assessment["observationIds"] == list(
+        assessments["FS-008"].observation_ids
+    )
+    assert artifact_assessment["candidateIds"] == list(
+        assessments["FS-008"].candidate_ids
+    )
+    assert artifact_assessment["findingIds"] == list(
+        assessments["FS-008"].finding_ids
+    )
 
 
 @pytest.mark.asyncio
