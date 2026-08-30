@@ -18,7 +18,7 @@ Exit codes:
 - 1: runtime failure (model HTTP/transport error, host EOF mid-task, host
   protocol violations such as a submit acknowledgement missing fields);
 - 2: configuration error (reported by the CLI before the loop starts);
-- 3: context budget still exceeded after the stop-and-submit warning;
+- 3: a model request would exceed the configured context budget;
 - 4: ``submit_phase_result`` rejected after two corrections;
 - 5: model output was not a valid action after two corrections.
 """
@@ -74,12 +74,6 @@ _SUBMIT_CORRECTION = (
     "submit_phase_result rejected the payload. Correct it against the task "
     "resultSchema and submit again."
 )
-_BUDGET_INSTRUCTION = (
-    "The context budget is exhausted. Stop calling tools and immediately submit "
-    'your current best result with {"action":"submit","payload":{...}}.'
-)
-
-
 @dataclass(frozen=True)
 class AgentSettings:
     base_url: str
@@ -89,6 +83,7 @@ class AgentSettings:
     max_output_tokens: int = 16384
     context_window: int = 131072
     request_timeout: float = 300.0
+    max_response_bytes: int = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -173,13 +168,19 @@ def _run_task(
     call_sequence = 0
     action_failures = 0
     submit_failures = 0
-    budget_warned = False
     usage_available = True
     input_tokens = 0
     output_tokens = 0
 
     with httpx.Client(timeout=settings.request_timeout, headers=headers) as client:
         while True:
+            estimated = _estimate_input_tokens(counter, messages)
+            if estimated + settings.max_output_tokens > budget:
+                diag(
+                    "context budget exceeded before model request: "
+                    f"{estimated} + {settings.max_output_tokens} > {budget}"
+                )
+                return EXIT_CONTEXT_EXCEEDED
             try:
                 content, usage = _chat_completion(client, settings, messages)
             except _ModelFailure as exc:
@@ -259,16 +260,6 @@ def _run_task(
                     "content": _compact_json(_tool_result_envelope(action.name, result)),
                 }
             )
-            estimated = _estimate_input_tokens(counter, messages)
-            if estimated + settings.max_output_tokens > budget:
-                if budget_warned:
-                    diag(
-                        "context budget exceeded after warning: "
-                        f"{estimated} + {settings.max_output_tokens} > {budget}"
-                    )
-                    return EXIT_CONTEXT_EXCEEDED
-                budget_warned = True
-                messages.append({"role": "user", "content": _BUDGET_INSTRUCTION})
 
 
 def _complete(
@@ -362,16 +353,21 @@ def _chat_completion(
     }
     url = f"{settings.base_url.rstrip('/')}/chat/completions"
     try:
-        response = client.post(url, json=body)
+        response_context = client.stream("POST", url, json=body)
     except httpx.HTTPError as exc:
         raise _ModelFailure(f"model request failed: {type(exc).__name__}") from exc
-    if response.status_code >= 400:
-        raise _ModelFailure(
-            f"model HTTP status {response.status_code}: {response.text[:200]}"
-        )
     try:
-        value = response.json()
-    except json.JSONDecodeError as exc:
+        with response_context as response:
+            if response.status_code >= 400:
+                raise _ModelFailure(f"model HTTP status {response.status_code}")
+            raw = _read_bounded_response(response, settings.max_response_bytes)
+    except _ModelFailure:
+        raise
+    except httpx.HTTPError as exc:
+        raise _ModelFailure(f"model request failed: {type(exc).__name__}") from exc
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise _ModelFailure("model response is not valid JSON") from exc
     if not isinstance(value, dict):
         raise _ModelFailure("model response envelope must be a JSON object")
@@ -381,6 +377,25 @@ def _chat_completion(
         raise _ModelFailure("model response lacks choices[0].message.content") from exc
     text = content if isinstance(content, str) else _compact_json(content)
     return text, _usage_pair(value)
+
+
+def _read_bounded_response(response: httpx.Response, max_response_bytes: int) -> bytes:
+    content_length = response.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_length = int(content_length)
+        except ValueError:
+            declared_length = -1
+        if declared_length > max_response_bytes:
+            raise _ModelFailure("model response exceeded max_response_bytes")
+
+    content = bytearray()
+    chunk_size = min(64 * 1024, max_response_bytes + 1)
+    for chunk in response.iter_bytes(chunk_size=chunk_size):
+        if len(content) + len(chunk) > max_response_bytes:
+            raise _ModelFailure("model response exceeded max_response_bytes")
+        content.extend(chunk)
+    return bytes(content)
 
 
 def _usage_pair(value: Mapping[str, Any]) -> tuple[int, int] | None:

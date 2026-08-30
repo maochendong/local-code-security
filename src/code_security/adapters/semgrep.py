@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Final, Protocol
 
+from code_security.adapters.model import CancellationToken, ModelCancelled
 from code_security.contracts.canonical import canonical_sha256
 from code_security.domain.errors import InvalidCanonicalPath, InvalidDigest, InvalidIdentity
 from code_security.domain.identity import (
@@ -197,7 +198,12 @@ class SemgrepRunner:
         self.max_output_bytes = max_output_bytes
         self.max_stderr_bytes = max_stderr_bytes
 
-    def run(self, target_root: Path) -> SemgrepRunResult:
+    def run(
+        self,
+        target_root: Path,
+        cancellation: CancellationToken | None = None,
+    ) -> SemgrepRunResult:
+        _raise_if_cancelled(cancellation)
         try:
             target = target_root.expanduser().resolve(strict=True)
         except OSError as exc:
@@ -222,6 +228,7 @@ class SemgrepRunner:
             timeout_seconds=min(max(self.timeout_seconds, 1.0), 10.0),
             max_stdout_bytes=4096,
             max_stderr_bytes=self.max_stderr_bytes,
+            cancellation=cancellation,
         )
         if version_result.returncode != 0:
             raise _execution_error("Semgrep version probe", version_result)
@@ -231,6 +238,8 @@ class SemgrepRunner:
                 f"Semgrep version mismatch: expected {self.expected_version!r}, "
                 f"received {actual_version!r}"
             )
+
+        _raise_if_cancelled(cancellation)
 
         command_parts: list[str] = [
             executable,
@@ -253,7 +262,9 @@ class SemgrepRunner:
             timeout_seconds=self.timeout_seconds,
             max_stdout_bytes=self.max_output_bytes,
             max_stderr_bytes=self.max_stderr_bytes,
+            cancellation=cancellation,
         )
+        _raise_if_cancelled(cancellation)
         if process_result.returncode != 0:
             raise _execution_error("Semgrep scan", process_result)
         post_run_rules_digest = compute_rules_digest(self.rules)
@@ -800,7 +811,9 @@ def _run_bounded_process(
     timeout_seconds: float,
     max_stdout_bytes: int,
     max_stderr_bytes: int,
+    cancellation: CancellationToken | None = None,
 ) -> _ProcessResult:
+    _raise_if_cancelled(cancellation)
     if not arguments or any(
         not isinstance(argument, str) or "\x00" in argument for argument in arguments
     ):
@@ -840,8 +853,12 @@ def _run_bounded_process(
     stderr_thread.start()
     deadline = time.monotonic() + timeout_seconds
     timed_out = False
+    cancelled = False
     try:
         while process.poll() is None:
+            if cancellation is not None and cancellation.cancelled:
+                cancelled = True
+                break
             if overflow.wait(timeout=min(0.01, max(0.0, deadline - time.monotonic()))):
                 break
             if time.monotonic() >= deadline:
@@ -862,11 +879,19 @@ def _run_bounded_process(
         raise SemgrepExecutionError("Semgrep output readers did not terminate")
     stdout = stdout_result[0] if stdout_result else b""
     stderr = stderr_result[0] if stderr_result else b""
+    if cancelled:
+        assert cancellation is not None
+        raise ModelCancelled(cancellation.reason or "cancelled")
     if overflow.is_set():
         raise SemgrepOutputTooLarge("Semgrep stdout or stderr exceeded its configured limit")
     if timed_out:
         raise SemgrepTimeout(f"Semgrep process exceeded {timeout_seconds:g} seconds")
     return _ProcessResult(process.returncode, stdout, stderr)
+
+
+def _raise_if_cancelled(cancellation: CancellationToken | None) -> None:
+    if cancellation is not None and cancellation.cancelled:
+        raise ModelCancelled(cancellation.reason or "cancelled")
 
 
 def _read_bounded(

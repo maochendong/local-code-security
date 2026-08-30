@@ -5,9 +5,11 @@ import os
 import shutil
 import stat
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+from code_security.adapters import safefs
 
 
 class InventoryError(RuntimeError):
@@ -36,6 +38,12 @@ class Inventory:
     @property
     def reviewable_files(self) -> tuple[InventoryFile, ...]:
         return tuple(item for item in self.files if item.disposition == "pending")
+
+
+@dataclass(frozen=True)
+class TargetIdentity:
+    root: Path
+    target_id: str
 
 
 LANGUAGES = {
@@ -84,19 +92,26 @@ DEFAULT_EXCLUDES = {
 }
 
 
-def build_inventory(root: Path, *, max_file_bytes: int = 2 * 1024 * 1024) -> Inventory:
-    canonical_root = root.expanduser().resolve()
-    if not canonical_root.is_dir():
-        raise InventoryError(f"repository is not a directory: {canonical_root}")
+def build_inventory(
+    root: Path,
+    *,
+    max_file_bytes: int = 2 * 1024 * 1024,
+    cancel_probe: Callable[[], None] | None = None,
+) -> Inventory:
+    _probe_cancel(cancel_probe)
+    identity = resolve_target_identity(root)
+    canonical_root = identity.root
     if max_file_bytes <= 0:
         raise InventoryError("max_file_bytes must be positive")
 
     relative_paths = _git_paths(canonical_root)
     if relative_paths is None:
         relative_paths = tuple(_walk_paths(canonical_root))
+    _probe_cancel(cancel_probe)
 
     entries: list[InventoryFile] = []
     for relative in sorted(set(relative_paths)):
+        _probe_cancel(cancel_probe)
         normalized = normalize_relative_path(relative)
         candidate = canonical_root / Path(normalized)
         try:
@@ -132,22 +147,15 @@ def build_inventory(root: Path, *, max_file_bytes: int = 2 * 1024 * 1024) -> Inv
                 )
             )
             continue
-        if file_stat.st_size > max_file_bytes:
-            entries.append(
-                InventoryFile(
-                    normalized,
-                    None,
-                    language_for_path(normalized),
-                    file_stat.st_size,
-                    0,
-                    "unsupported",
-                    "file_too_large",
-                )
-            )
-            continue
         try:
-            content = candidate.read_bytes()
-        except OSError as exc:
+            content = safefs.read_regular_file_beneath(
+                canonical_root,
+                normalized,
+                InventoryError,
+                max_bytes=max_file_bytes,
+            )
+        except InventoryError as exc:
+            too_large = "configured read limit" in str(exc)
             entries.append(
                 InventoryFile(
                     normalized,
@@ -155,11 +163,12 @@ def build_inventory(root: Path, *, max_file_bytes: int = 2 * 1024 * 1024) -> Inv
                     language_for_path(normalized),
                     file_stat.st_size,
                     0,
-                    "failed",
-                    type(exc).__name__,
+                    "unsupported" if too_large else "failed",
+                    "file_too_large" if too_large else "unsafe_repository_path",
                 )
             )
             continue
+        _probe_cancel(cancel_probe)
         digest = sha256_bytes(content)
         if _looks_binary(content):
             entries.append(
@@ -185,10 +194,9 @@ def build_inventory(root: Path, *, max_file_bytes: int = 2 * 1024 * 1024) -> Inv
             )
         )
 
+    _probe_cancel(cancel_probe)
     revision = _git_output(canonical_root, ["rev-parse", "HEAD"])
-    remote = _git_output(canonical_root, ["config", "--get", "remote.origin.url"])
-    target_material = f"target-v1\0{canonical_root.as_posix()}\0{remote or ''}".encode()
-    target_id = f"target_{sha256_bytes(target_material)[:24]}"
+    _probe_cancel(cancel_probe)
     snapshot_hasher = hashlib.sha256()
     snapshot_hasher.update(b"snapshot-v1\0")
     for item in entries:
@@ -200,39 +208,75 @@ def build_inventory(root: Path, *, max_file_bytes: int = 2 * 1024 * 1024) -> Inv
         snapshot_hasher.update(b"\0")
     return Inventory(
         root=canonical_root,
-        target_id=target_id,
+        target_id=identity.target_id,
         revision=revision,
         snapshot_digest=snapshot_hasher.hexdigest(),
         files=tuple(entries),
     )
 
 
-def create_readonly_snapshot(inventory: Inventory, destination: Path) -> Path:
+def resolve_target_identity(root: Path) -> TargetIdentity:
+    """Resolve the stable target identity without enumerating repository files."""
+
+    canonical_root = root.expanduser().resolve()
+    if not canonical_root.is_dir():
+        raise InventoryError(f"repository is not a directory: {canonical_root}")
+    remote = _git_output(canonical_root, ["config", "--get", "remote.origin.url"])
+    target_material = f"target-v1\0{canonical_root.as_posix()}\0{remote or ''}".encode()
+    return TargetIdentity(
+        root=canonical_root,
+        target_id=f"target_{sha256_bytes(target_material)[:24]}",
+    )
+
+
+def create_readonly_snapshot(
+    inventory: Inventory,
+    destination: Path,
+    *,
+    cancel_probe: Callable[[], None] | None = None,
+) -> Path:
+    _probe_cancel(cancel_probe)
     destination = destination.resolve()
     ensure_path_outside_repository(inventory.root, destination)
     if destination.exists() and any(destination.iterdir()):
         raise InventoryError(f"snapshot destination is not empty: {destination}")
     destination.mkdir(parents=True, exist_ok=True)
     for item in inventory.reviewable_files:
-        source = inventory.root / item.path
-        if source.is_symlink():
-            raise InventoryError(f"source became a symlink after inventory: {item.path}")
-        content = source.read_bytes()
+        _probe_cancel(cancel_probe)
+        try:
+            content = safefs.read_regular_file_beneath(
+                inventory.root,
+                item.path,
+                InventoryError,
+                max_bytes=item.size,
+            )
+        except InventoryError as exc:
+            raise InventoryError(
+                f"source path became unsafe after inventory: {item.path}"
+            ) from exc
+        _probe_cancel(cancel_probe)
         if sha256_bytes(content) != item.digest:
             raise InventoryError(f"source changed after inventory: {item.path}")
         target = destination / item.path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
+        safefs.write_new_file(target, content, InventoryError)
         target.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        _probe_cancel(cancel_probe)
     return destination
 
 
 def verify_inventory(inventory: Inventory) -> bool:
     for item in inventory.reviewable_files:
-        path = inventory.root / item.path
-        if path.is_symlink() or not path.is_file():
+        try:
+            content = safefs.read_regular_file_beneath(
+                inventory.root,
+                item.path,
+                InventoryError,
+                max_bytes=item.size,
+            )
+        except InventoryError:
             return False
-        if sha256_bytes(path.read_bytes()) != item.digest:
+        if sha256_bytes(content) != item.digest:
             return False
     return True
 
@@ -293,9 +337,7 @@ def sha256_bytes(value: bytes) -> str:
 
 
 def _git_paths(root: Path) -> tuple[str, ...] | None:
-    result = _run_git(
-        root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
-    )
+    result = _run_git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
     if result is None or result.returncode != 0:
         return None
     return tuple(
@@ -314,10 +356,32 @@ def _walk_paths(root: Path) -> Iterable[str]:
 
 
 def _run_git(root: Path, args: list[str]) -> subprocess.CompletedProcess[bytes] | None:
+    environment = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_PAGER": "cat",
+        "GIT_TERMINAL_PROMPT": "0",
+        "PAGER": "cat",
+    }
     try:
         return subprocess.run(
-            ["git", "-C", str(root), *args],
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                "core.pager=cat",
+                "-C",
+                str(root),
+                *args,
+            ],
             check=False,
+            env=environment,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=10,
@@ -336,6 +400,11 @@ def _git_output(root: Path, args: list[str]) -> str | None:
 
 def _looks_binary(content: bytes) -> bool:
     return b"\0" in content[:8192]
+
+
+def _probe_cancel(cancel_probe: Callable[[], None] | None) -> None:
+    if cancel_probe is not None:
+        cancel_probe()
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:

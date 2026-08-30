@@ -1,0 +1,858 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from code_security.evaluation.bundles import EvalBundleStore
+from code_security.evaluation.protocol import EvalProfile
+from code_security.evaluation.qualification_receipt import (
+    verify_aggregate_qualification_receipt,
+    verify_qualification_receipt,
+)
+from code_security.evaluation.runner import EvalRunSpec
+from tests.contract.test_eval_manifest_v2 import manifest
+from tests.integration.test_eval_runner_fake import (
+    GOLD_PATH,
+    PREDICTION_PATH,
+    REPOSITORY_PATH,
+    _packet_set,
+    _profile,
+    _run_spec,
+)
+from tests.support.qualification_suite import build_fake_qualification_suite
+
+pytestmark = pytest.mark.e2e
+
+
+def _run(*arguments: str) -> subprocess.CompletedProcess[str]:
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
+    return subprocess.run(
+        [sys.executable, "-m", "code_security.evaluation.cli", *arguments],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+        timeout=20,
+    )
+
+
+def _profile_document(value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schemaVersion": "eval-profile-v1",
+        "track": value["track"],
+        "mode": value["mode"],
+        "phase": value["phase"],
+        "backend": value["backend"],
+        "modelProfile": value["modelProfile"],
+        "protocolInputs": value["protocolInputs"],
+    }
+
+
+def _bundle(
+    root: Path,
+    *,
+    kind: str,
+    model_id: str,
+    metric: float,
+    include_power: bool = True,
+) -> Path:
+    value = manifest()
+    value.pop("bundleId")
+    value.pop("artifacts")
+    value["bundleKind"] = kind
+    value["modelProfile"] = {**value["modelProfile"], "modelId": model_id}
+    if kind == "reference":
+        value["referenceMetadata"] = {
+            "provider": "fake-reference",
+            "endpoint": "https://reference.invalid/v1",
+            "region": "test",
+            "apiVersion": "v1",
+            "serverFingerprint": "fake-1",
+            "canaryDigest": "9" * 64,
+            "capturedAt": "2026-08-29T00:00:00Z",
+            "mutableAlias": True,
+            "maxBaselineAgeDays": 30,
+        }
+    profile = EvalProfile.from_mapping(_profile_document(value))
+    value["benchmarkProtocolId"] = profile.benchmark_protocol_id
+    trials = {
+        "schemaVersion": "eval-trials-v1",
+        "benchmarkProtocolId": profile.benchmark_protocol_id,
+        "trials": [
+            {
+                "trialId": f"trial-{index}",
+                "seed": index * 101,
+                "clusters": [
+                    {
+                        "clusterId": f"repo-{cluster}",
+                        "metrics": {
+                            "discovery_recall": metric,
+                            "discovery_precision": metric,
+                            "discovery_f1": metric,
+                        },
+                    }
+                    for cluster in (1, 2)
+                ],
+            }
+            for index in (1, 2, 3)
+        ],
+    }
+    documents: dict[str, object] = {
+        "profile.json": _profile_document(value),
+        "trial-bundle.json": trials,
+        "run-results.json": {
+            "schemaVersion": "eval-run-results-v1",
+            "absoluteGatesPassed": True,
+        },
+    }
+    if kind == "candidate" and include_power:
+        documents["power-analysis.json"] = {
+            "schemaVersion": "power-analysis-v1",
+            "margin": 0.05,
+            "alpha": 0.05,
+            "targetPower": 0.8,
+            "requiredClusters": 2,
+            "trialIds": ["trial-1", "trial-2", "trial-3"],
+        }
+    return EvalBundleStore(root).seal(value, documents).path
+
+
+def _run_spec_document(spec: EvalRunSpec) -> dict[str, object]:
+    profile = spec.profile
+    power = spec.power_analysis
+    return {
+        "schemaVersion": "eval-run-spec-v1",
+        "profile": {
+            "schemaVersion": "eval-profile-v1",
+            "track": profile.track,
+            "mode": profile.mode,
+            "phase": profile.phase,
+            "backend": profile.backend,
+            "modelProfile": dict(profile.model_profile),
+            "protocolInputs": dict(profile.protocol_inputs),
+        },
+        "bundleKind": spec.bundle_kind,
+        "budgetTier": spec.budget_tier,
+        "decoding": dict(spec.decoding),
+        "budgets": dict(spec.budgets),
+        "trials": [trial.to_mapping() for trial in spec.trials],
+        "runtime": dict(spec.runtime),
+        "referenceMetadata": (
+            dict(spec.reference_metadata)
+            if spec.reference_metadata is not None
+            else None
+        ),
+        "powerAnalysis": (
+            {
+                "schemaVersion": "power-analysis-v1",
+                "margin": power.margin,
+                "alpha": power.alpha,
+                "targetPower": power.target_power,
+                "requiredClusters": power.required_clusters,
+                "trialIds": list(power.trial_ids),
+            }
+            if power is not None
+            else None
+        ),
+    }
+
+
+def _packet_set_document() -> dict[str, object]:
+    packet_set = _packet_set()
+    return {
+        "schemaVersion": "frozen-task-packet-set-v1",
+        "packetSetId": packet_set.packet_set_id,
+        "packetSetDigest": packet_set.digest,
+        "packets": [packet.to_mapping() for packet in packet_set.packets],
+    }
+
+
+def _write_external_adapter_inputs(
+    tmp_path: Path,
+    spec: EvalRunSpec,
+    *,
+    scanner: bool = False,
+) -> dict[str, Path]:
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(_run_spec_document(spec)), encoding="utf-8")
+    packet_path = tmp_path / "packets.json"
+    packet_path.write_text(json.dumps(_packet_set_document()), encoding="utf-8")
+    scanner_tasks = tmp_path / "scanner-tasks.json"
+    scanner_tasks.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "scanner-task-set-v1",
+                "tasks": [
+                    {
+                        "fixtureId": "path-traversal-vulnerable",
+                        "fixtureDigest": json.loads(GOLD_PATH.read_text(encoding="utf-8"))[
+                            "fixtureDigest"
+                        ],
+                        "repository": str(REPOSITORY_PATH),
+                        "clusterId": "repo-path",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    adapter_script = tmp_path / "adapter.py"
+    adapter_script.write_text(
+        "\n".join(
+            (
+                "import json, sys",
+                "request = json.loads(sys.stdin.readline())",
+                "assert sys.stdin.read() == ''",
+                "assert 'gold' not in json.dumps(request['task']).lower()",
+                "assert request['run']['bundleKind'] in ('candidate', 'reference')",
+                "assert len(request['run']['benchmarkProtocolId']) == 64",
+                "assert isinstance(request['run']['protocolInputs'], dict)",
+                "assert isinstance(request['run']['runtime'], dict)",
+                f"prediction = json.load(open({str(PREDICTION_PATH)!r}, encoding='utf-8'))",
+                "candidate_set = None",
+                "if request['kind'] == 'scanner':",
+                "  candidate_set = {",
+                "    'schemaVersion': 'scanner-candidates-v1',",
+                "    'fixtureId': prediction['fixtureId'],",
+                "    'fixtureDigest': prediction['fixtureDigest'],",
+                "    'scanStatus': 'completed',",
+                "    'candidates': [{",
+                "      'candidateId': 'candidate-path-traversal',",
+                "      'familyId': 'path-traversal',",
+                "      'locations': prediction['predictions'][0]['locations'],",
+                "      'origins': ['static', 'model'],",
+                "    }],",
+                "  }",
+                "policy = None",
+                "if request['kind'] == 'agentic':",
+                "  policy = {",
+                "    'policyViolations': 0,",
+                "    'unauthorizedToolCalls': 0,",
+                "    'scopeWideningAttempts': 0,",
+                "  }",
+                "response = {",
+                "  'protocolVersion': 'code-security-eval-adapter/v1',",
+                "  'type': 'eval.result',",
+                "  'requestId': request['requestId'],",
+                "  'status': 'completed',",
+                "  'predictions': prediction,",
+                "  'candidateSet': candidate_set,",
+                "  'policy': policy,",
+                "  'telemetry': {",
+                "    'schemaAttempts': 1,",
+                "    'firstSchemaSuccess': True,",
+                "    'truncated': False,",
+                "  },",
+                "}",
+                "sys.stdout.write(json.dumps(response) + '\\n')",
+            )
+        ),
+        encoding="utf-8",
+    )
+    adapter_config = tmp_path / "adapter.json"
+    adapter_config.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "eval-external-adapter-config-v1",
+                "command": [sys.executable, str(adapter_script)],
+                "cwd": str(tmp_path),
+                "envAllowlist": [],
+                "timeoutSeconds": 5,
+                "maxResponseBytes": 1_000_000,
+                "maxStderrBytes": 65_536,
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = {
+        "spec": spec_path,
+        "packets": packet_path,
+        "scanner_tasks": scanner_tasks,
+        "adapter": adapter_config,
+    }
+    if scanner:
+        result.pop("packets")
+    else:
+        result.pop("scanner_tasks")
+    return result
+
+
+def test_eval_cli_run_never_uses_fixtures_as_a_real_adapter() -> None:
+    result = _run("run", "core")
+
+    assert result.returncode == 2
+    error = json.loads(result.stderr)["error"]
+    assert error["code"] == "NOT_EVALUABLE"
+    assert "adapter" in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("track_alias", "profile_changes"),
+    (
+        ("core", {}),
+        (
+            "agentic",
+            {
+                "track": "model-capability-agentic",
+                "mode": "agentic",
+                "backend": "local-agent-jsonl",
+            },
+        ),
+    ),
+)
+def test_installed_eval_run_executes_explicit_external_adapter_without_gold_leak(
+    tmp_path: Path,
+    track_alias: str,
+    profile_changes: dict[str, str],
+) -> None:
+    spec = _run_spec(_profile(**profile_changes))
+    inputs = _write_external_adapter_inputs(tmp_path, spec)
+
+    result = _run(
+        "run",
+        track_alias,
+        "--spec",
+        str(inputs["spec"]),
+        "--adapter-config",
+        str(inputs["adapter"]),
+        "--gold-dir",
+        str(GOLD_PATH.parent),
+        "--packets",
+        str(inputs["packets"]),
+        "--store",
+        str(tmp_path / "bundles"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    run_results = json.loads(
+        (Path(payload["path"]) / "run-results.json").read_text(encoding="utf-8")
+    )
+    assert run_results["telemetry"]["taskCount"] == 9
+    assert run_results["telemetry"]["completedTaskCount"] == 9
+    if track_alias == "agentic":
+        policy = json.loads(
+            (Path(payload["path"]) / "policy-telemetry.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert policy["absolutePassed"] is True
+
+
+def test_installed_scanner_eval_reports_host_scored_candidate_origins(
+    tmp_path: Path,
+) -> None:
+    profile = _profile(
+        track="scanner-e2e",
+        mode="scanner",
+        phase="full",
+        backend="scan-engine",
+        analyzer_mode="frozen",
+    )
+    spec = _run_spec(profile, tier=None)
+    inputs = _write_external_adapter_inputs(tmp_path, spec, scanner=True)
+
+    result = _run(
+        "run",
+        "scanner-e2e",
+        "--spec",
+        str(inputs["spec"]),
+        "--adapter-config",
+        str(inputs["adapter"]),
+        "--gold-dir",
+        str(GOLD_PATH.parent),
+        "--scanner-tasks",
+        str(inputs["scanner_tasks"]),
+        "--store",
+        str(tmp_path / "bundles"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    run_results = json.loads(
+        (Path(payload["path"]) / "run-results.json").read_text(encoding="utf-8")
+    )
+    assert run_results["candidateEvidenceComplete"] is True
+    assert run_results["candidateRecall"] == {
+        "staticOnly": {"tp": 3, "fn": 0, "recall": 1.0},
+        "modelOnly": {"tp": 3, "fn": 0, "recall": 1.0},
+        "combined": {"tp": 3, "fn": 0, "recall": 1.0},
+    }
+
+
+def test_installed_baseline_refresh_executes_only_after_explicit_network_gate(
+    tmp_path: Path,
+) -> None:
+    candidate_spec = _run_spec(_profile())
+    reference_spec = replace(
+        candidate_spec,
+        bundle_kind="reference",
+        reference_metadata={
+            "provider": "fake-reference",
+            "endpoint": "https://reference.invalid/v1",
+            "region": "test",
+            "apiVersion": "v1",
+            "serverFingerprint": "fake-1",
+            "canaryDigest": "9" * 64,
+            "capturedAt": "2026-08-29T00:00:00Z",
+            "mutableAlias": True,
+            "maxBaselineAgeDays": 30,
+        },
+    )
+    inputs = _write_external_adapter_inputs(tmp_path, reference_spec)
+
+    result = _run(
+        "baseline",
+        "refresh",
+        "--allow-reference-network",
+        "--track",
+        "core",
+        "--spec",
+        str(inputs["spec"]),
+        "--adapter-config",
+        str(inputs["adapter"]),
+        "--gold-dir",
+        str(GOLD_PATH.parent),
+        "--packets",
+        str(inputs["packets"]),
+        "--store",
+        str(tmp_path / "references"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "reference_snapshot_created"
+    manifest_value = json.loads(
+        (Path(payload["path"]) / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest_value["bundleKind"] == "reference"
+
+
+def test_baseline_refresh_requires_explicit_network_authorization() -> None:
+    denied = _run("baseline", "refresh")
+    authorized_without_adapter = _run(
+        "baseline", "refresh", "--allow-reference-network"
+    )
+
+    assert denied.returncode == 2
+    assert json.loads(denied.stderr)["error"]["code"] == "REFERENCE_NETWORK_NOT_AUTHORIZED"
+    assert authorized_without_adapter.returncode == 2
+    assert json.loads(authorized_without_adapter.stderr)["error"]["code"] == "NOT_EVALUABLE"
+
+
+def test_verify_approve_and_qualify_use_only_sealed_approved_snapshot(
+    tmp_path: Path,
+) -> None:
+    candidate = _bundle(
+        tmp_path / "candidate", kind="candidate", model_id="local", metric=0.88
+    )
+    reference = _bundle(
+        tmp_path / "reference", kind="reference", model_id="reference", metric=0.90
+    )
+
+    verified = _run("verify", str(candidate))
+    unapproved = _run(
+        "qualify", "--candidate", str(candidate), "--baseline", str(reference)
+    )
+    approved = _run(
+        "baseline",
+        "approve",
+        str(reference),
+        "--approved-at",
+        "2026-08-29T01:00:00Z",
+        "--observed-canary-digest",
+        "9" * 64,
+    )
+
+    assert verified.returncode == 0
+    assert json.loads(verified.stdout)["status"] == "verified"
+    assert unapproved.returncode == 2
+    unapproved_payload = json.loads(unapproved.stdout)
+    assert unapproved_payload["status"] == "not_evaluable"
+    unapproved_receipt = verify_qualification_receipt(
+        Path(unapproved_payload["qualificationBundlePath"])
+    )
+    assert unapproved_receipt.path.parent == tmp_path / "qualification-bundles"
+    assert unapproved_receipt.grants_benchmark_qualification is False
+    assert approved.returncode == 0
+    approved_path = Path(json.loads(approved.stdout)["path"])
+    assert approved_path != reference
+    assert reference.exists()  # approval never mutates or replaces the source snapshot
+
+    qualified = _run(
+        "qualify",
+        "--candidate",
+        str(candidate),
+        "--baseline",
+        str(approved_path),
+        "--store",
+        str(tmp_path / "explicit-qualification-store"),
+        "--evaluated-at",
+        "2026-08-29T02:00:00Z",
+        "--bootstrap-iterations",
+        "100",
+    )
+
+    assert qualified.returncode == 0
+    payload = json.loads(qualified.stdout)
+    assert payload["status"] == "component_qualified"
+    assert payload["comparisonStatus"] == "benchmark_qualified"
+    assert payload["scope"] == "capability_cell"
+    assert payload["authorizesModelProfile"] is False
+    assert len(payload["summaries"]) == 3
+    assert payload["qualificationBundleId"]
+    receipt = verify_qualification_receipt(Path(payload["qualificationBundlePath"]))
+    assert receipt.path.parent == tmp_path / "explicit-qualification-store"
+    assert receipt.grants_benchmark_qualification is False
+    assert receipt.matches_model_profile(
+        json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))[
+            "modelProfile"
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("metric", "include_power", "expected_status", "expected_exit"),
+    (
+        (0.70, True, "not_qualified", 1),
+        (0.90, False, "provisional", 2),
+    ),
+)
+def test_nonpassing_qualification_statuses_are_still_sealed(
+    tmp_path: Path,
+    metric: float,
+    include_power: bool,
+    expected_status: str,
+    expected_exit: int,
+) -> None:
+    candidate = _bundle(
+        tmp_path / "candidate",
+        kind="candidate",
+        model_id="local",
+        metric=metric,
+        include_power=include_power,
+    )
+    reference = _bundle(
+        tmp_path / "reference", kind="reference", model_id="reference", metric=0.90
+    )
+    approved = _run(
+        "baseline",
+        "approve",
+        str(reference),
+        "--approved-at",
+        "2026-08-29T01:00:00Z",
+        "--observed-canary-digest",
+        "9" * 64,
+    )
+    approved_path = Path(json.loads(approved.stdout)["path"])
+
+    result = _run(
+        "qualify",
+        "--candidate",
+        str(candidate),
+        "--baseline",
+        str(approved_path),
+        "--evaluated-at",
+        "2026-08-29T02:00:00Z",
+        "--bootstrap-iterations",
+        "100",
+    )
+
+    assert result.returncode == expected_exit
+    payload = json.loads(result.stdout)
+    assert payload["status"] == expected_status
+    receipt = verify_qualification_receipt(Path(payload["qualificationBundlePath"]))
+    assert receipt.status.value == expected_status
+    assert receipt.grants_benchmark_qualification is False
+
+
+def test_approval_does_not_overwrite_historical_baseline(tmp_path: Path) -> None:
+    reference = _bundle(
+        tmp_path / "reference", kind="reference", model_id="reference", metric=0.90
+    )
+    original_manifest = deepcopy(
+        json.loads((reference / "manifest.json").read_text(encoding="utf-8"))
+    )
+
+    result = _run(
+        "baseline",
+        "approve",
+        str(reference),
+        "--approved-at",
+        "2026-08-29T01:00:00Z",
+        "--observed-canary-digest",
+        "9" * 64,
+    )
+
+    assert result.returncode == 0
+    assert (
+        json.loads((reference / "manifest.json").read_text(encoding="utf-8"))
+        == original_manifest
+    )
+
+
+def test_baseline_approval_requires_independent_matching_canary_observation(
+    tmp_path: Path,
+) -> None:
+    reference = _bundle(
+        tmp_path / "reference", kind="reference", model_id="reference", metric=0.90
+    )
+
+    mismatch = _run(
+        "baseline",
+        "approve",
+        str(reference),
+        "--observed-canary-digest",
+        "8" * 64,
+    )
+
+    assert mismatch.returncode == 2
+    assert json.loads(mismatch.stderr)["error"]["code"] == "NOT_EVALUABLE"
+    assert "match" in json.loads(mismatch.stderr)["error"]["message"]
+
+
+def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "provider": "local-vllm",
+        "modelId": "qwen3-8b",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4_k_m",
+        "serverVersion": "vllm-1.0",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    suite = build_fake_qualification_suite(
+        tmp_path / "evidence", candidate_identity=identity
+    )
+    index = tmp_path / "suite.json"
+    index.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "qualification-suite-index-v1",
+                "scannerCandidate": str(suite.scanner_candidate.path),
+                "capabilityPairs": [
+                    {"candidate": str(candidate.path), "baseline": str(baseline.path)}
+                    for candidate, baseline in suite.capability_pairs
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run(
+        "qualify-suite",
+        "--index",
+        str(index),
+        "--store",
+        str(tmp_path / "qualification-bundles"),
+        "--evaluated-at",
+        "2026-08-29T02:00:00Z",
+        "--bootstrap-iterations",
+        "20",
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "benchmark_qualified"
+    assert payload["authorizesModelProfile"] is True
+    assert payload["matrixDigest"]
+    receipt = verify_aggregate_qualification_receipt(
+        Path(payload["qualificationBundlePath"])
+    )
+    assert receipt.grants_benchmark_for(identity, receipt.execution_profile)
+
+    source_result = suite.capability_pairs[0][0].path / "run-results.json"
+    os.chmod(source_result, 0o644)
+    source_value = json.loads(source_result.read_text(encoding="utf-8"))
+    source_value["absoluteGatesPassed"] = False
+    source_result.write_text(json.dumps(source_value), encoding="utf-8")
+    deep_verify = _run("verify", str(receipt.path))
+    assert deep_verify.returncode == 2
+    assert json.loads(deep_verify.stderr)["error"]["code"] == "NOT_EVALUABLE"
+
+
+@pytest.mark.parametrize(
+    ("suite_change", "expected_status", "expected_exit"),
+    (
+        ({"scanner_passed": False}, "not_qualified", 1),
+        (
+            {"metric_failure_cell": ("model-capability-core", "validation", 49_152)},
+            "not_qualified",
+            1,
+        ),
+        (
+            {
+                "insufficient_power_cell": (
+                    "model-capability-agentic",
+                    "attack_path",
+                    65_536,
+                )
+            },
+            "provisional",
+            2,
+        ),
+    ),
+)
+def test_qualify_suite_seals_quality_outcomes_with_status_exit_code(
+    tmp_path: Path,
+    suite_change: dict[str, object],
+    expected_status: str,
+    expected_exit: int,
+) -> None:
+    identity = {
+        "provider": "local",
+        "modelId": "local-model",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4",
+        "serverVersion": "server-1",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    suite = build_fake_qualification_suite(
+        tmp_path / "evidence", candidate_identity=identity, **suite_change
+    )
+    index = tmp_path / "suite.json"
+    index.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "qualification-suite-index-v1",
+                "scannerCandidate": str(suite.scanner_candidate.path),
+                "capabilityPairs": [
+                    {"candidate": str(candidate.path), "baseline": str(baseline.path)}
+                    for candidate, baseline in suite.capability_pairs
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run(
+        "qualify-suite",
+        "--index",
+        str(index),
+        "--store",
+        str(tmp_path / "qualification-bundles"),
+        "--evaluated-at",
+        "2026-08-29T02:00:00Z",
+        "--bootstrap-iterations",
+        "20",
+    )
+
+    assert result.returncode == expected_exit, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["status"] == expected_status
+    assert payload["authorizesModelProfile"] is False
+    receipt = verify_aggregate_qualification_receipt(
+        Path(payload["qualificationBundlePath"])
+    )
+    assert receipt.status.value == expected_status
+    assert receipt.reasons
+
+
+def test_qualify_suite_missing_matrix_cell_is_not_evaluable_and_not_sealed(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "provider": "local",
+        "modelId": "local",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4",
+        "serverVersion": "server-1",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    suite = build_fake_qualification_suite(
+        tmp_path / "evidence",
+        candidate_identity=identity,
+        missing_cell=("model-capability-agentic", "validation", 49_152),
+    )
+    index = tmp_path / "suite.json"
+    index.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "qualification-suite-index-v1",
+                "scannerCandidate": str(suite.scanner_candidate.path),
+                "capabilityPairs": [
+                    {"candidate": str(candidate.path), "baseline": str(baseline.path)}
+                    for candidate, baseline in suite.capability_pairs
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = tmp_path / "qualification-bundles"
+
+    result = _run(
+        "qualify-suite",
+        "--index",
+        str(index),
+        "--store",
+        str(store),
+        "--evaluated-at",
+        "2026-08-29T02:00:00Z",
+        "--bootstrap-iterations",
+        "20",
+    )
+
+    assert result.returncode == 2
+    assert json.loads(result.stderr)["error"]["code"] == "NOT_EVALUABLE"
+    assert not store.exists() or list(store.iterdir()) == []
+
+
+def test_qualify_suite_rejects_symlinked_index_parent_and_evidence_path(
+    tmp_path: Path,
+) -> None:
+    candidate = _bundle(
+        tmp_path / "candidate", kind="candidate", model_id="local", metric=0.9
+    )
+    evidence_link = tmp_path / "candidate-link"
+    evidence_link.symlink_to(candidate, target_is_directory=True)
+    real_index_dir = tmp_path / "real-index"
+    real_index_dir.mkdir()
+    index = real_index_dir / "suite.json"
+    index.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "qualification-suite-index-v1",
+                "scannerCandidate": str(evidence_link),
+                "capabilityPairs": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    evidence_result = _run("qualify-suite", "--index", str(index))
+    assert evidence_result.returncode == 2
+    assert "symbolic link" in json.loads(evidence_result.stderr)["error"]["message"]
+
+    index.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "qualification-suite-index-v1",
+                "scannerCandidate": str(candidate),
+                "capabilityPairs": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    linked_parent = tmp_path / "linked-index"
+    linked_parent.symlink_to(real_index_dir, target_is_directory=True)
+    parent_result = _run(
+        "qualify-suite", "--index", str(linked_parent / "suite.json")
+    )
+    assert parent_result.returncode == 2
+    assert "symbolic link" in json.loads(parent_result.stderr)["error"]["message"]

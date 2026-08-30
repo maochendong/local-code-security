@@ -1,0 +1,649 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final, cast
+
+from .bundles import EvalBundleError, EvalBundleStore, VerifiedEvalBundle, verify_bundle
+from .external_adapter import (
+    ExternalAgenticExecutor,
+    ExternalCoreExecutor,
+    ExternalJsonAdapter,
+    ExternalScannerExecutor,
+)
+from .protocol import (
+    EvalProfile,
+    EvalProtocolError,
+    PowerAnalysis,
+    QualificationStatus,
+    TrialBundle,
+)
+from .qualification import BaselineState, qualify_profile
+from .qualification_receipt import (
+    AggregateQualificationEvidence,
+    seal_aggregate_qualification_receipt,
+    seal_qualification_receipt,
+    verify_aggregate_qualification_receipt,
+    verify_qualification_receipt,
+)
+from .run_inputs import (
+    load_external_adapter_config,
+    load_gold_directory,
+    load_packet_set,
+    load_run_spec,
+    load_scanner_tasks,
+)
+from .runner import EvalRunMaterial, EvalRunner
+
+APPROVAL_SCHEMA_VERSION: Final = "eval-baseline-approval-v1"
+_RUN_IDENTITIES: Final = {
+    "scanner-e2e": "scanner-e2e",
+    "core": "model-capability-core",
+    "agentic": "model-capability-agentic",
+}
+
+RunHandler = Callable[[str], EvalRunMaterial]
+ReferenceRefreshHandler = Callable[[], EvalRunMaterial]
+
+
+class EvalCliError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="code-security-eval")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    run = commands.add_parser("run", help="execute a real evaluation adapter")
+    run.add_argument("track", choices=tuple(_RUN_IDENTITIES))
+    run.add_argument("--store", type=Path, default=Path("eval-bundles"))
+    _add_external_execution_arguments(run)
+
+    verify = commands.add_parser("verify", help="verify a sealed evaluation bundle")
+    verify.add_argument("bundle", type=Path)
+
+    qualify = commands.add_parser(
+        "qualify", help="qualify a candidate against an approved baseline snapshot"
+    )
+    qualify.add_argument("--candidate", type=Path, required=True)
+    qualify.add_argument("--baseline", type=Path, required=True)
+    qualify.add_argument("--store", type=Path)
+    qualify.add_argument("--evaluated-at")
+    qualify.add_argument("--bootstrap-iterations", type=int, default=10_000)
+
+    qualify_suite = commands.add_parser(
+        "qualify-suite",
+        help="seal the complete Scanner/Core/Agentic qualification matrix",
+    )
+    qualify_suite.add_argument("--index", type=Path, required=True)
+    qualify_suite.add_argument("--store", type=Path)
+    qualify_suite.add_argument("--evaluated-at")
+    qualify_suite.add_argument("--bootstrap-iterations", type=int, default=10_000)
+
+    baseline = commands.add_parser("baseline", help="manage reference baselines")
+    baseline_commands = baseline.add_subparsers(dest="baseline_command", required=True)
+    refresh = baseline_commands.add_parser(
+        "refresh", help="call the configured real reference adapter"
+    )
+    refresh.add_argument("--allow-reference-network", action="store_true")
+    refresh.add_argument("--store", type=Path, default=Path("eval-bundles"))
+    refresh.add_argument("--track", choices=("core", "agentic"))
+    _add_external_execution_arguments(refresh)
+
+    approve = baseline_commands.add_parser(
+        "approve", help="create an immutable approved copy of a reference snapshot"
+    )
+    approve.add_argument("bundle", type=Path)
+    approve.add_argument("--store", type=Path)
+    approve.add_argument("--approved-at")
+    approve.add_argument("--approved-by", default="manual-review")
+    approve.add_argument("--observed-canary-digest", required=True)
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    run_handler: RunHandler | None = None,
+    reference_refresh_handler: ReferenceRefreshHandler | None = None,
+) -> int:
+    parser = build_parser()
+    arguments = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        if arguments.command == "run":
+            return _run(arguments, run_handler)
+        if arguments.command == "verify":
+            verified = verify_bundle(arguments.bundle)
+            verified_bundle_id = verified.bundle_id
+            verified_path = verified.path
+            if verified.manifest.get("bundleKind") == "qualification":
+                if "aggregate-qualification.json" in verified.documents:
+                    receipt = verify_aggregate_qualification_receipt(arguments.bundle)
+                    verified_bundle_id = receipt.bundle_id
+                    verified_path = receipt.path
+                elif "qualification.json" in verified.documents:
+                    component = verify_qualification_receipt(arguments.bundle)
+                    verified_bundle_id = component.bundle_id
+                    verified_path = component.path
+            _write_json(
+                {
+                    "status": "verified",
+                    "bundleId": verified_bundle_id,
+                    "path": str(verified_path),
+                }
+            )
+            return 0
+        if arguments.command == "qualify":
+            return _qualify(arguments)
+        if arguments.command == "qualify-suite":
+            return _qualify_suite(arguments)
+        if arguments.baseline_command == "refresh":
+            return _refresh(arguments, reference_refresh_handler)
+        return _approve(arguments)
+    except EvalCliError as exc:
+        _write_error(exc.code, exc.message)
+        return 2
+    except (EvalBundleError, EvalProtocolError, OSError, ValueError) as exc:
+        _write_error("NOT_EVALUABLE", str(exc))
+        return 2
+
+
+def _run(arguments: argparse.Namespace, handler: RunHandler | None) -> int:
+    material = (
+        handler(arguments.track)
+        if handler is not None
+        else _execute_external(arguments, arguments.track, expected_kind="candidate")
+    )
+    expected_track = _RUN_IDENTITIES[arguments.track]
+    manifest = material.manifest
+    if manifest.get("bundleKind") != "candidate" or manifest.get("track") != expected_track:
+        raise EvalCliError(
+            "NOT_EVALUABLE", "evaluation adapter returned the wrong track or bundle kind"
+        )
+    reference = EvalBundleStore(arguments.store).seal(
+        manifest,
+        material.documents,
+    )
+    _write_json(
+        {
+            "status": "completed",
+            "bundleId": reference.bundle_id,
+            "path": str(reference.path),
+        }
+    )
+    return 0
+
+
+def _refresh(
+    arguments: argparse.Namespace,
+    handler: ReferenceRefreshHandler | None,
+) -> int:
+    if not arguments.allow_reference_network:
+        raise EvalCliError(
+            "REFERENCE_NETWORK_NOT_AUTHORIZED",
+            "baseline refresh requires --allow-reference-network",
+        )
+    if handler is not None:
+        material = handler()
+    else:
+        if arguments.track is None:
+            raise EvalCliError(
+                "NOT_EVALUABLE",
+                "reference network was authorized but no real reference adapter/config "
+                "or track is available",
+            )
+        material = _execute_external(
+            arguments,
+            arguments.track,
+            expected_kind="reference",
+        )
+    manifest = material.manifest
+    if manifest.get("bundleKind") != "reference":
+        raise EvalCliError(
+            "NOT_EVALUABLE", "reference adapter did not return a reference bundle"
+        )
+    reference = EvalBundleStore(arguments.store).seal(
+        manifest,
+        material.documents,
+    )
+    _write_json(
+        {
+            "status": "reference_snapshot_created",
+            "approved": False,
+            "bundleId": reference.bundle_id,
+            "path": str(reference.path),
+        }
+    )
+    return 0
+
+
+def _approve(arguments: argparse.Namespace) -> int:
+    source = verify_bundle(arguments.bundle)
+    if source.manifest.get("bundleKind") != "reference":
+        raise EvalCliError("NOT_EVALUABLE", "only a reference bundle can be approved")
+    if "approval.json" in source.documents:
+        raise EvalCliError("NOT_EVALUABLE", "reference bundle is already an approved copy")
+    reference = source.manifest.get("referenceMetadata")
+    if not isinstance(reference, Mapping):
+        raise EvalCliError("NOT_EVALUABLE", "reference metadata is missing")
+    captured_canary = reference.get("canaryDigest")
+    if not isinstance(captured_canary, str):
+        raise EvalCliError("NOT_EVALUABLE", "reference canary digest is missing")
+    observed_canary = arguments.observed_canary_digest
+    _require_digest(observed_canary, "observed canary digest")
+    if observed_canary != captured_canary:
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            "independently observed canary digest must match the captured snapshot",
+        )
+    approved_at = _parse_datetime(
+        arguments.approved_at or datetime.now(UTC).isoformat(), "approved-at"
+    )
+    approved_by = arguments.approved_by
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        raise EvalCliError("NOT_EVALUABLE", "approved-by must be non-empty text")
+
+    manifest = {
+        key: value
+        for key, value in source.manifest.items()
+        if key not in {"bundleId", "artifacts"}
+    }
+    documents = dict(source.documents)
+    documents["approval.json"] = {
+        "schemaVersion": APPROVAL_SCHEMA_VERSION,
+        "approved": True,
+        "sourceBundleId": source.bundle_id,
+        "approvedAt": approved_at.isoformat(),
+        "approvedBy": approved_by.strip(),
+        "observedCanaryDigest": observed_canary,
+    }
+    store = arguments.store or source.path.parent
+    approved = EvalBundleStore(store).seal(manifest, documents)
+    _write_json(
+        {
+            "status": "approved",
+            "sourceBundleId": source.bundle_id,
+            "bundleId": approved.bundle_id,
+            "path": str(approved.path),
+        }
+    )
+    return 0
+
+
+def _add_external_execution_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--spec", type=Path)
+    parser.add_argument("--adapter-config", type=Path)
+    parser.add_argument("--gold-dir", type=Path)
+    parser.add_argument("--packets", type=Path)
+    parser.add_argument("--scanner-tasks", type=Path)
+
+
+def _execute_external(
+    arguments: argparse.Namespace,
+    track_alias: str,
+    *,
+    expected_kind: str,
+) -> EvalRunMaterial:
+    missing = [
+        name
+        for name in ("spec", "adapter_config", "gold_dir")
+        if getattr(arguments, name) is None
+    ]
+    if missing:
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            "no real evaluation adapter/config is available; missing "
+            f"{', '.join('--' + name.replace('_', '-') for name in missing)}; "
+            "fixture predictions cannot be used as execution results",
+        )
+    spec = load_run_spec(arguments.spec)
+    if spec.bundle_kind != expected_kind:
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            f"evaluation run spec bundleKind must be {expected_kind}",
+        )
+    expected_track = _RUN_IDENTITIES[track_alias]
+    if spec.profile.track != expected_track:
+        raise EvalCliError(
+            "NOT_EVALUABLE", "evaluation run spec track does not match the command"
+        )
+    gold = load_gold_directory(arguments.gold_dir)
+    adapter = ExternalJsonAdapter(
+        load_external_adapter_config(arguments.adapter_config)
+    )
+    if track_alias == "scanner-e2e":
+        if arguments.scanner_tasks is None or arguments.packets is not None:
+            raise EvalCliError(
+                "NOT_EVALUABLE",
+                "scanner-e2e requires --scanner-tasks and forbids --packets",
+            )
+        return EvalRunner(
+            scanner_executor=ExternalScannerExecutor(adapter, spec)
+        ).run_scanner(spec, load_scanner_tasks(arguments.scanner_tasks), gold)
+    if arguments.packets is None or arguments.scanner_tasks is not None:
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            f"{track_alias} requires --packets and forbids --scanner-tasks",
+        )
+    packets = load_packet_set(arguments.packets)
+    if track_alias == "core":
+        return EvalRunner(
+            core_executor=ExternalCoreExecutor(adapter, spec)
+        ).run_core(spec, packets, gold)
+    return EvalRunner(
+        agentic_executor=ExternalAgenticExecutor(adapter, spec)
+    ).run_agentic(spec, packets, gold)
+
+
+def _qualify(arguments: argparse.Namespace) -> int:
+    candidate = verify_bundle(arguments.candidate)
+    baseline = verify_bundle(arguments.baseline)
+    if candidate.manifest.get("bundleKind") != "candidate":
+        raise EvalCliError("NOT_EVALUABLE", "candidate bundle kind is not candidate")
+    if baseline.manifest.get("bundleKind") != "reference":
+        raise EvalCliError("NOT_EVALUABLE", "baseline bundle kind is not reference")
+    raw_approval = baseline.documents.get("approval.json")
+    if raw_approval is None:
+        approval: Mapping[str, Any] | None = None
+    elif isinstance(raw_approval, Mapping):
+        approval = cast(Mapping[str, Any], raw_approval)
+        _validate_approval(approval)
+    else:
+        raise EvalCliError("NOT_EVALUABLE", "baseline approval document is malformed")
+
+    candidate_profile = _profile(candidate)
+    reference_profile = _profile(baseline)
+    candidate_trials = _trials(candidate)
+    reference_trials = _trials(baseline)
+    power = _optional_power(candidate)
+    run_results = _document(candidate, "run-results.json")
+    absolute_gates = run_results.get("absoluteGatesPassed")
+    if not isinstance(absolute_gates, bool):
+        raise EvalCliError(
+            "NOT_EVALUABLE", "candidate run is missing its absolute gate result"
+        )
+    reference_metadata = baseline.manifest.get("referenceMetadata")
+    if not isinstance(reference_metadata, Mapping):
+        raise EvalCliError("NOT_EVALUABLE", "baseline reference metadata is missing")
+    captured_at = _parse_datetime(reference_metadata.get("capturedAt"), "capturedAt")
+    sealed_canary = _require_digest(
+        reference_metadata.get("canaryDigest"), "sealed canary digest"
+    )
+    observed_canary = (
+        sealed_canary
+        if approval is None
+        else _require_digest(
+            approval.get("observedCanaryDigest"), "observed canary digest"
+        )
+    )
+    mutable_alias = reference_metadata.get("mutableAlias")
+    if not isinstance(mutable_alias, bool):
+        raise EvalCliError("NOT_EVALUABLE", "reference mutableAlias is invalid")
+    raw_max_age = reference_metadata.get("maxBaselineAgeDays")
+    if raw_max_age is not None and (
+        isinstance(raw_max_age, bool) or not isinstance(raw_max_age, int)
+    ):
+        raise EvalCliError("NOT_EVALUABLE", "reference maxBaselineAgeDays is invalid")
+
+    evaluated_at = _parse_datetime(
+        arguments.evaluated_at or datetime.now(UTC).isoformat(), "evaluated-at"
+    )
+    assessment = qualify_profile(
+        candidate_profile,
+        reference_profile,
+        candidate_trials,
+        reference_trials,
+        power_analysis=power,
+        absolute_gates_passed=absolute_gates,
+        baseline=BaselineState(
+            bundle_id=baseline.bundle_id,
+            benchmark_protocol_id=str(baseline.manifest["benchmarkProtocolId"]),
+            approved=approval is not None,
+            captured_at=captured_at,
+            mutable_alias=mutable_alias,
+            max_baseline_age_days=cast(int | None, raw_max_age),
+            sealed_canary_digest=sealed_canary,
+            observed_canary_digest=observed_canary,
+        ),
+        evaluated_at=evaluated_at,
+        bootstrap_iterations=arguments.bootstrap_iterations,
+    )
+    receipt = seal_qualification_receipt(
+        EvalBundleStore(arguments.store or _default_qualification_store(candidate)),
+        candidate=candidate,
+        baseline=baseline,
+        assessment=assessment,
+        evaluated_at=evaluated_at,
+    )
+    assessment_mapping = assessment.to_mapping()
+    payload = {
+        **assessment_mapping,
+        "status": (
+            "component_qualified"
+            if assessment.status is QualificationStatus.BENCHMARK_QUALIFIED
+            else assessment.status.value
+        ),
+        "comparisonStatus": assessment.status.value,
+        "scope": "capability_cell",
+        "authorizesModelProfile": False,
+        "candidateBundleId": candidate.bundle_id,
+        "baselineBundleId": baseline.bundle_id,
+        "qualificationBundleId": receipt.bundle_id,
+        "qualificationBundlePath": str(receipt.path),
+    }
+    _write_json(payload)
+    if assessment.status is QualificationStatus.BENCHMARK_QUALIFIED:
+        return 0
+    if assessment.status is QualificationStatus.NOT_QUALIFIED:
+        return 1
+    return 2
+
+
+def _default_qualification_store(candidate: VerifiedEvalBundle) -> Path:
+    return candidate.path.parent.parent / "qualification-bundles"
+
+
+def _qualify_suite(arguments: argparse.Namespace) -> int:
+    index_path = _resolve_without_symlinks(
+        arguments.index, "qualification suite index"
+    )
+    if not index_path.is_file():
+        raise EvalCliError("NOT_EVALUABLE", "qualification suite index is missing or unsafe")
+    try:
+        raw_index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise EvalCliError(
+            "NOT_EVALUABLE", f"qualification suite index is not valid JSON: {exc}"
+        ) from exc
+    if not isinstance(raw_index, Mapping):
+        raise EvalCliError("NOT_EVALUABLE", "qualification suite index must be an object")
+    index = cast(Mapping[str, Any], raw_index)
+    if set(index) != {"schemaVersion", "scannerCandidate", "capabilityPairs"}:
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            "qualification suite index must contain exactly schemaVersion, "
+            "scannerCandidate, and capabilityPairs",
+        )
+    if index.get("schemaVersion") != "qualification-suite-index-v1":
+        raise EvalCliError(
+            "NOT_EVALUABLE", "qualification suite index schemaVersion is unsupported"
+        )
+    scanner = verify_bundle(
+        _index_bundle_path(index.get("scannerCandidate"), index_path, "scannerCandidate")
+    )
+    raw_pairs = index.get("capabilityPairs")
+    if not isinstance(raw_pairs, list):
+        raise EvalCliError(
+            "NOT_EVALUABLE", "qualification suite capabilityPairs must be an array"
+        )
+    pairs: list[tuple[VerifiedEvalBundle, VerifiedEvalBundle]] = []
+    for item_index, raw_pair in enumerate(raw_pairs):
+        if not isinstance(raw_pair, Mapping) or set(raw_pair) != {
+            "candidate",
+            "baseline",
+        }:
+            raise EvalCliError(
+                "NOT_EVALUABLE",
+                f"qualification suite capabilityPairs[{item_index}] is malformed",
+            )
+        pair = cast(Mapping[str, Any], raw_pair)
+        candidate = verify_bundle(
+            _index_bundle_path(
+                pair.get("candidate"), index_path, f"capabilityPairs[{item_index}].candidate"
+            )
+        )
+        baseline = verify_bundle(
+            _index_bundle_path(
+                pair.get("baseline"), index_path, f"capabilityPairs[{item_index}].baseline"
+            )
+        )
+        pairs.append((candidate, baseline))
+    evaluated_at = _parse_datetime(
+        arguments.evaluated_at or datetime.now(UTC).isoformat(), "evaluated-at"
+    )
+    store = arguments.store or index_path.parent / "qualification-bundles"
+    receipt = seal_aggregate_qualification_receipt(
+        EvalBundleStore(store),
+        evidence=AggregateQualificationEvidence(scanner, tuple(pairs)),
+        evaluated_at=evaluated_at,
+        bootstrap_iterations=arguments.bootstrap_iterations,
+    )
+    _write_json(
+        {
+            "status": receipt.status.value,
+            "authorizesModelProfile": receipt.grants_benchmark_qualification,
+            "qualificationBundleId": receipt.bundle_id,
+            "qualificationBundlePath": str(receipt.path),
+            "candidateModelProfileDigest": receipt.candidate_model_profile_digest,
+            "matrixDigest": receipt.matrix_digest,
+            "evidenceBundleIds": list(receipt.evidence_bundle_ids),
+        }
+    )
+    if receipt.status is QualificationStatus.BENCHMARK_QUALIFIED:
+        return 0
+    if receipt.status is QualificationStatus.NOT_QUALIFIED:
+        return 1
+    return 2
+
+
+def _index_bundle_path(value: object, index_path: Path, context: str) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise EvalCliError("NOT_EVALUABLE", f"{context} must be a non-empty path")
+    raw = Path(value)
+    candidate = raw if raw.is_absolute() else index_path.parent / raw
+    return _resolve_without_symlinks(candidate, context)
+
+
+def _resolve_without_symlinks(path: Path, context: str) -> Path:
+    absolute = path.expanduser().absolute()
+    current = Path(absolute.anchor)
+    for component in absolute.parts[1:]:
+        current /= component
+        if current.is_symlink():
+            raise EvalCliError(
+                "NOT_EVALUABLE", f"{context} traverses a symbolic link"
+            )
+    return absolute.resolve()
+
+
+def _profile(bundle: VerifiedEvalBundle) -> EvalProfile:
+    value = _document(bundle, "profile.json")
+    profile = EvalProfile.from_mapping(value)
+    manifest = bundle.manifest
+    for field, actual in (
+        ("track", profile.track),
+        ("mode", profile.mode),
+        ("phase", profile.phase),
+        ("backend", profile.backend),
+        ("benchmarkProtocolId", profile.benchmark_protocol_id),
+    ):
+        if manifest.get(field) != actual:
+            raise EvalCliError(
+                "NOT_EVALUABLE", f"profile document does not match manifest field {field}"
+            )
+    return profile
+
+
+def _trials(bundle: VerifiedEvalBundle) -> TrialBundle:
+    return TrialBundle.from_mapping(_document(bundle, "trial-bundle.json"))
+
+
+def _optional_power(bundle: VerifiedEvalBundle) -> PowerAnalysis | None:
+    value = bundle.documents.get("power-analysis.json")
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise EvalCliError("NOT_EVALUABLE", "power-analysis.json must be an object")
+    return PowerAnalysis.from_mapping(value)
+
+
+def _document(bundle: VerifiedEvalBundle, path: str) -> Mapping[str, Any]:
+    value = bundle.documents.get(path)
+    if not isinstance(value, Mapping):
+        raise EvalCliError("NOT_EVALUABLE", f"sealed bundle is missing {path}")
+    return cast(Mapping[str, Any], value)
+
+
+def _validate_approval(value: Mapping[str, Any]) -> None:
+    expected = {
+        "schemaVersion",
+        "approved",
+        "sourceBundleId",
+        "approvedAt",
+        "approvedBy",
+        "observedCanaryDigest",
+    }
+    if set(value) != expected or value.get("schemaVersion") != APPROVAL_SCHEMA_VERSION:
+        raise EvalCliError("NOT_EVALUABLE", "baseline approval document is malformed")
+    _require_digest(value.get("sourceBundleId"), "approval source bundle ID")
+    _require_digest(value.get("observedCanaryDigest"), "observed canary digest")
+    _parse_datetime(value.get("approvedAt"), "approval timestamp")
+    approved_by = value.get("approvedBy")
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        raise EvalCliError("NOT_EVALUABLE", "baseline approver is missing")
+
+
+def _parse_datetime(value: object, context: str) -> datetime:
+    if not isinstance(value, str) or not value:
+        raise EvalCliError("NOT_EVALUABLE", f"{context} must be an RFC 3339 datetime")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise EvalCliError(
+            "NOT_EVALUABLE", f"{context} must be an RFC 3339 datetime"
+        ) from exc
+    if parsed.tzinfo is None:
+        raise EvalCliError("NOT_EVALUABLE", f"{context} must include a timezone")
+    return parsed
+
+
+def _require_digest(value: object, context: str) -> str:
+    if not isinstance(value, str) or len(value) != 64 or any(
+        character not in "0123456789abcdef" for character in value
+    ):
+        raise EvalCliError("NOT_EVALUABLE", f"{context} must be a sha256 digest")
+    return value
+
+
+def _write_json(value: object) -> None:
+    sys.stdout.write(json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def _write_error(code: str, message: str, *, details: object | None = None) -> None:
+    error: dict[str, object] = {"code": code, "message": message}
+    if details is not None:
+        error["details"] = details
+    sys.stderr.write(json.dumps({"error": error}, ensure_ascii=False, sort_keys=True) + "\n")
+    sys.stderr.flush()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

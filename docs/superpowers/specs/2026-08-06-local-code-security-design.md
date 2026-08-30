@@ -1,7 +1,7 @@
 # Local Code Security 设计规格
 
 - 日期：2026-08-06
-- 状态：已确认，M1 开发中
+- 状态：已确认；M1–M3/v0.1 功能已落地，最终离线发布门禁收口中，真实模型资格待外部证据
 - 命令名：`code-security`
 - 参考项目：[`openai/codex-security`](https://github.com/openai/codex-security/tree/442e5936a217978272fe4b5ff03468e821af4908)
 
@@ -116,12 +116,12 @@ ConcurrencyPolicy(max_active_scans=1)
 
 ```toml
 [scheduler]
-backend = "in_process"
 max_active_scans = 1
 max_model_requests = 1
-max_agent_tasks = 1
 per_target_limit = 1
-queue_policy = "fifo"
+lease_seconds = 30
+heartbeat_seconds = 5
+poll_seconds = 0.1
 ```
 
 后续可以新增 `ProcessPoolTaskExecutor`、`RemoteWorkerTaskExecutor` 或队列实现，而无需修改 CLI、MCP 和 `ScanEngine`。

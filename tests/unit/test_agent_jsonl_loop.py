@@ -90,6 +90,21 @@ class _ScriptedClient:
             raise item
         return item
 
+    def stream(self, method: str, url: str, json: dict[str, Any]) -> _ResponseContext:
+        assert method == "POST"
+        return _ResponseContext(self.post(url, json))
+
+
+class _ResponseContext:
+    def __init__(self, response: httpx.Response) -> None:
+        self._response = response
+
+    def __enter__(self) -> httpx.Response:
+        return self._response
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
 
 class _RunOutcome(NamedTuple):
     exit_code: int
@@ -490,6 +505,24 @@ def test_run_exits_1_on_model_failure(
     assert message in outcome.stderr
 
 
+def test_run_rejects_oversized_model_response_without_leaking_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "do-not-log-this-model-output"
+    response = httpx.Response(200, content=(secret * 20).encode("utf-8"))
+    outcome = _drive(
+        monkeypatch,
+        settings=_settings(max_response_bytes=64),
+        host_lines=[_task_start_line()],
+        responses=[response],
+    )
+
+    assert outcome.exit_code == EXIT_RUNTIME
+    assert "model response exceeded max_response_bytes" in outcome.stderr
+    assert secret not in outcome.stderr
+    assert [type(message) for message in outcome.messages] == [AgentHello]
+
+
 def test_run_accepts_non_string_message_content(monkeypatch: pytest.MonkeyPatch) -> None:
     body = {
         "choices": [
@@ -567,31 +600,59 @@ def test_run_omits_usage_when_any_response_lacks_it(monkeypatch: pytest.MonkeyPa
 # --- run: context budget ---------------------------------------------------------
 
 
-def test_run_warns_on_budget_then_exits_3_when_still_exceeded(
+def test_run_rejects_initial_policy_and_task_envelope_before_model_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     outcome = _drive(
         monkeypatch,
-        settings=_settings(working_context=1000),
+        settings=_settings(working_context=65, max_output_tokens=64),
+        host_lines=[_task_start_line(), _submit_ack_line("call_1")],
+        responses=[_model_response(_SUBMIT_CONTENT)],
+    )
+
+    assert outcome.exit_code == EXIT_CONTEXT_EXCEEDED
+    assert outcome.requests == []
+    assert "context budget exceeded before model request" in outcome.stderr
+
+
+def test_run_checks_context_before_correction_model_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oversized_invalid_action = "x" * 10_000
+    outcome = _drive(
+        monkeypatch,
+        settings=_settings(working_context=4_000, max_output_tokens=64),
+        host_lines=[_task_start_line(), _submit_ack_line("call_1")],
+        responses=[
+            _model_response(oversized_invalid_action),
+            _model_response(_SUBMIT_CONTENT),
+        ],
+    )
+
+    assert outcome.exit_code == EXIT_CONTEXT_EXCEEDED
+    assert len(outcome.requests) == 1
+    assert "context budget exceeded before model request" in outcome.stderr
+
+
+def test_run_checks_full_tool_result_envelope_before_next_model_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outcome = _drive(
+        monkeypatch,
+        settings=_settings(working_context=2_000, max_output_tokens=64),
         host_lines=[
             _task_start_line(),
-            _tool_ok_line("call_1", {"chunk": "a" * 100}),
-            _tool_ok_line("call_2", {"chunk": "b" * 100}),
+            _tool_ok_line("call_1", {"chunk": "a" * 3_000}),
         ],
         responses=[
             _model_response('{"action":"tool","name":"search_source","arguments":{"query":"a"}}'),
-            _model_response('{"action":"tool","name":"search_source","arguments":{"query":"b"}}'),
         ],
     )
     assert outcome.exit_code == EXIT_CONTEXT_EXCEEDED
-    assert "context budget exceeded after warning" in outcome.stderr
-    # The first breach only warned: the loop continued with a second model call.
-    assert len(outcome.requests) == 2
-    instruction = outcome.requests[1]["body"]["messages"][-1]["content"]
-    assert "context budget is exhausted" in instruction
+    assert "context budget exceeded before model request" in outcome.stderr
+    assert len(outcome.requests) == 1
     assert [type(message) for message in outcome.messages] == [
         AgentHello,
-        AgentToolCall,
         AgentToolCall,
     ]
 
@@ -679,6 +740,7 @@ def test_settings_from_env_reads_all_values() -> None:
             "CODE_SECURITY_AGENT_MAX_OUTPUT_TOKENS": "64",
             "CODE_SECURITY_AGENT_CONTEXT_WINDOW": "4096",
             "CODE_SECURITY_AGENT_REQUEST_TIMEOUT": "12.5",
+            "CODE_SECURITY_AGENT_MAX_RESPONSE_BYTES": "2048",
         }
     )
     assert settings.base_url == "http://model.local/v1"
@@ -688,6 +750,7 @@ def test_settings_from_env_reads_all_values() -> None:
     assert settings.max_output_tokens == 64
     assert settings.context_window == 4096
     assert settings.request_timeout == 12.5
+    assert settings.max_response_bytes == 2048
 
 
 def test_settings_from_env_applies_defaults() -> None:
@@ -702,6 +765,7 @@ def test_settings_from_env_applies_defaults() -> None:
     assert settings.max_output_tokens == 16384
     assert settings.context_window == 131072
     assert settings.request_timeout == 300.0
+    assert settings.max_response_bytes == 16 * 1024 * 1024
 
 
 @pytest.mark.parametrize("key_value", [None, ""])
@@ -762,6 +826,14 @@ _BASE_ENV = {
         (
             {**_BASE_ENV, "CODE_SECURITY_AGENT_REQUEST_TIMEOUT": "0"},
             "CODE_SECURITY_AGENT_REQUEST_TIMEOUT must be positive",
+        ),
+        (
+            {**_BASE_ENV, "CODE_SECURITY_AGENT_MAX_RESPONSE_BYTES": "unbounded"},
+            "CODE_SECURITY_AGENT_MAX_RESPONSE_BYTES must be an integer",
+        ),
+        (
+            {**_BASE_ENV, "CODE_SECURITY_AGENT_MAX_RESPONSE_BYTES": "0"},
+            "CODE_SECURITY_AGENT_MAX_RESPONSE_BYTES must be positive",
         ),
     ],
 )

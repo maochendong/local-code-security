@@ -12,6 +12,7 @@ from code_security.domain.models import canonical_relative_path, require_sha256
 
 GOLD_SCHEMA_VERSION: Final = "gold-v1"
 PREDICTION_SCHEMA_VERSION: Final = "prediction-v1"
+SCANNER_CANDIDATE_SCHEMA_VERSION: Final = "scanner-candidates-v1"
 VALIDATION_LABELS: Final = ("reportable", "suppressed", "deferred")
 REACHABILITY_VALUES: Final = frozenset(
     {"reachable", "conditional", "unreachable", "unknown"}
@@ -23,6 +24,7 @@ LOCATION_ROLES: Final = frozenset(
 PREDICTION_STATUSES: Final = frozenset(
     {"completed", "completed_partial", "failed", "timed_out", "schema_error"}
 )
+SCANNER_CANDIDATE_ORIGINS: Final = frozenset({"static", "model"})
 
 
 class EvalDataError(ValueError):
@@ -262,6 +264,78 @@ class PredictionSet:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ScannerCandidate:
+    candidate_id: str
+    family_id: str
+    locations: tuple[PredictionLocation, ...]
+    origins: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ScannerCandidateSet:
+    fixture_id: str
+    fixture_digest: str
+    scan_status: str
+    candidates: tuple[ScannerCandidate, ...]
+    schema_version: str = SCANNER_CANDIDATE_SCHEMA_VERSION
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> ScannerCandidateSet:
+        _strict_keys(
+            value,
+            required={
+                "schemaVersion",
+                "fixtureId",
+                "fixtureDigest",
+                "scanStatus",
+                "candidates",
+            },
+            context="scanner candidate set",
+        )
+        if value.get("schemaVersion") != SCANNER_CANDIDATE_SCHEMA_VERSION:
+            raise EvalDataError(
+                "scanner candidate set schemaVersion must be "
+                f"{SCANNER_CANDIDATE_SCHEMA_VERSION!r}"
+            )
+        fixture_id = _opaque_id(value, "fixtureId", "scanner candidate set")
+        fixture_digest = _digest(value, "fixtureDigest", "scanner candidate set")
+        status = _required_text(value, "scanStatus", "scanner candidate set")
+        if status not in PREDICTION_STATUSES:
+            raise EvalDataError(
+                f"scanner candidate set has invalid scanStatus {status!r}"
+            )
+        raw_candidates = _array(value, "candidates", "scanner candidate set")
+        candidates = tuple(
+            _parse_scanner_candidate(item, index=index)
+            for index, item in enumerate(raw_candidates)
+        )
+        _require_unique(
+            (candidate.candidate_id for candidate in candidates),
+            context="scanner candidate",
+        )
+        if status != "completed" and candidates:
+            raise EvalDataError(
+                "failed scanner candidate set cannot contain candidates"
+            )
+        return cls(
+            fixture_id,
+            fixture_digest,
+            status,
+            tuple(sorted(candidates, key=lambda candidate: candidate.candidate_id)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateRecallScore:
+    tp: int
+    fn: int
+    recall: float | None
+
+    def to_mapping(self) -> dict[str, int | float | None]:
+        return {"tp": self.tp, "fn": self.fn, "recall": self.recall}
+
+
 @dataclass(frozen=True, slots=True, order=True)
 class MatchedPair:
     gold_id: str
@@ -318,6 +392,44 @@ class FixtureScore:
     execution_complete: bool
     policy_violation_count: int
     forbidden_prediction_ids: tuple[str, ...]
+
+
+def score_candidate_recall(
+    gold: GoldFixture,
+    candidates: ScannerCandidateSet,
+    *,
+    origin: str | None = None,
+) -> CandidateRecallScore:
+    if origin is not None and origin not in SCANNER_CANDIDATE_ORIGINS:
+        raise EvalDataError("scanner candidate recall origin is invalid")
+    if (
+        gold.fixture_id != candidates.fixture_id
+        or gold.fixture_digest != candidates.fixture_digest
+    ):
+        raise EvalDataError("gold and scanner candidate fixture identity/digest differ")
+    reportable_gold = tuple(
+        finding
+        for finding in gold.expected_findings
+        if finding.disposition is ValidationDisposition.REPORTABLE
+    )
+    selected = (
+        candidates.candidates
+        if origin is None
+        else tuple(
+            candidate for candidate in candidates.candidates if origin in candidate.origins
+        )
+    )
+    matched = (
+        _maximum_candidate_matching(reportable_gold, selected)
+        if candidates.scan_status == "completed"
+        else 0
+    )
+    total = len(reportable_gold)
+    return CandidateRecallScore(
+        matched,
+        total - matched,
+        matched / total if total else None,
+    )
 
 
 def score_fixture(gold: GoldFixture, predictions: PredictionSet) -> FixtureScore:
@@ -467,6 +579,42 @@ def _maximum_finding_matching(
     )
 
 
+def _maximum_candidate_matching(
+    gold_findings: Sequence[GoldFinding],
+    candidates: Sequence[ScannerCandidate],
+) -> int:
+    gold_by_id = {finding.gold_id: finding for finding in gold_findings}
+    candidate_by_id = {candidate.candidate_id: candidate for candidate in candidates}
+    adjacency = {
+        candidate_id: tuple(
+            gold_id
+            for gold_id in sorted(gold_by_id)
+            if candidate_by_id[candidate_id].family_id in gold_by_id[gold_id].family_ids
+            and _locations_cover(
+                gold_by_id[gold_id].locations,
+                candidate_by_id[candidate_id].locations,
+            )
+        )
+        for candidate_id in sorted(candidate_by_id)
+    }
+    gold_to_candidate: dict[str, str] = {}
+
+    def augment(candidate_id: str, visited_gold: set[str]) -> bool:
+        for gold_id in adjacency[candidate_id]:
+            if gold_id in visited_gold:
+                continue
+            visited_gold.add(gold_id)
+            previous = gold_to_candidate.get(gold_id)
+            if previous is None or augment(previous, visited_gold):
+                gold_to_candidate[gold_id] = candidate_id
+                return True
+        return False
+
+    for candidate_id in sorted(candidate_by_id):
+        augment(candidate_id, set())
+    return len(gold_to_candidate)
+
+
 def _validation_metrics(
     gold_findings: Sequence[GoldFinding],
     predictions: Sequence[Prediction],
@@ -610,6 +758,37 @@ def _parse_prediction(value: object, *, index: int) -> Prediction:
             raise EvalDataError(f"{context} non-reportable prediction cannot have attackPath")
         attack_path = None
     return Prediction(prediction_id, family_id, disposition, locations, attack_path)
+
+
+def _parse_scanner_candidate(value: object, *, index: int) -> ScannerCandidate:
+    context = f"candidates[{index}]"
+    mapping = _mapping(value, context)
+    _strict_keys(
+        mapping,
+        required={"candidateId", "familyId", "locations", "origins"},
+        context=context,
+    )
+    raw_origins = _array(mapping, "origins", context)
+    if not raw_origins:
+        raise EvalDataError(f"{context}.origins must not be empty")
+    origins = tuple(
+        _required_origin(item, f"{context}.origins[{origin_index}]")
+        for origin_index, item in enumerate(raw_origins)
+    )
+    if len(set(origins)) != len(origins):
+        raise EvalDataError(f"{context}.origins must be unique")
+    return ScannerCandidate(
+        _opaque_id(mapping, "candidateId", context),
+        _family_id(mapping.get("familyId"), f"{context}.familyId"),
+        _parse_prediction_locations(_array(mapping, "locations", context), context),
+        tuple(sorted(origins)),
+    )
+
+
+def _required_origin(value: object, context: str) -> str:
+    if not isinstance(value, str) or value not in SCANNER_CANDIDATE_ORIGINS:
+        raise EvalDataError(f"{context} is not a frozen scanner candidate origin")
+    return value
 
 
 def _parse_gold_locations(

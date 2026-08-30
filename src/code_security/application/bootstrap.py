@@ -1,37 +1,71 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
+from typing import cast
 
+from code_security import __version__
 from code_security.adapters.agent_host import AgentHostDriver
 from code_security.adapters.model import CancellationToken, StructuredModelBackend
-from code_security.adapters.semgrep import SemgrepRunner, compute_rules_digest
-from code_security.adapters.sqlite import Lease, SQLiteScanRepository
+from code_security.adapters.semgrep import (
+    ANALYZER_ID,
+    RULE_BUNDLE_VERSION,
+    SemgrepRunner,
+    compute_rules_digest,
+)
+from code_security.adapters.sqlite import Lease, RepositoryError, SQLiteScanRepository
 from code_security.application.agent_backend import (
     LocalAgentBackend,
     RepositoryModelAuditObserver,
 )
 from code_security.application.agent_tools import AgentPhaseContext
-from code_security.application.coordinator import InProcessTaskExecutor
+from code_security.application.coordinator import (
+    ConcurrencyPolicy,
+    InProcessTaskExecutor,
+    ScanCoordinator,
+)
+from code_security.application.discovery import (
+    ScanMode,
+    SerialDeepDiscoveryStrategy,
+    StandardDiscoveryStrategy,
+)
 from code_security.application.model_budget import ResourceBudgetObserver
 from code_security.application.model_phases import (
     PhaseRoutingBackend,
     StructuredBackend,
     StructuredPhaseRunner,
 )
+from code_security.application.queries import ScanQueryService
+from code_security.application.scan_ledger import RepositoryScanLedgerSink
+from code_security.application.service import ScanSubmissionService
 from code_security.application.standard import (
-    StandardScanEngine,
-    StandardScanOutcome,
-    StandardScanRequest,
+    ScanEngine,
+    ScanOutcome,
+    ScanRequest,
 )
-from code_security.config import AppConfig, ModelProfile
+from code_security.config import AppConfig, ConfigError, ModelProfile
 from code_security.contracts.canonical import canonical_bytes
+from code_security.contracts.registry import SchemaRegistry
 from code_security.contracts.resources import ResourceRegistry
 from code_security.domain import ResourceBudget, ResourceTracker, ScanPhase
+from code_security.mcp.runtime import PublicMcpRuntime
+from code_security.mcp.server import create_public_mcp_server
+from code_security.mcp.tools import PublicMcpTools
 
 _STRUCTURED_PHASES = ("threat_model", "discovery", "validation", "attack_path")
+_EXECUTOR_AFFINITY_VERSION = "executor-capability-v1"
+_EXECUTION_SCHEMA_NAMES = (
+    "attack-path-set-v1",
+    "candidate-set-v1",
+    "coverage-v1",
+    "findings-v1",
+    "scan-manifest-v1",
+    "threat-model-v1",
+    "validation-set-v1",
+)
 
 
 def _profile_digest(profile: ModelProfile) -> str:
@@ -39,31 +73,115 @@ def _profile_digest(profile: ModelProfile) -> str:
     return hashlib.sha256(material).hexdigest()
 
 
+def _configured_semgrep_rules_digest(
+    config: AppConfig,
+    resources: ResourceRegistry,
+) -> str | None:
+    if not config.semgrep.required:
+        return None
+    configured_rules = config.semgrep.rules_path
+    rule_context = (
+        nullcontext(configured_rules)
+        if configured_rules is not None
+        else resources.semgrep_rule_path()
+    )
+    with rule_context as rules_path:
+        return compute_rules_digest((Path(rules_path),))
+
+
+def _executor_affinity_digest(
+    config: AppConfig,
+    resources: ResourceRegistry,
+    *,
+    semgrep_rules_digest: str | None,
+) -> str:
+    resource_digests = resources.recipe_digests()
+    schemas = SchemaRegistry()
+    material = {
+        "version": _EXECUTOR_AFFINITY_VERSION,
+        "scannerVersion": __version__,
+        "config": config.executor_capability_recipe(),
+        "resources": {
+            "promptBundle": resource_digests["promptBundle"],
+            "prompts": resource_digests["prompts"],
+            "taxonomy": resource_digests["taxonomy"],
+            "agentPolicyBundle": resources.policy_bundle_digest(),
+            "schemas": {
+                name: schemas.digest(name) for name in _EXECUTION_SCHEMA_NAMES
+            },
+            "semgrepRules": semgrep_rules_digest,
+            "semgrepAdapter": {
+                "analyzerId": ANALYZER_ID,
+                "ruleBundleVersion": RULE_BUNDLE_VERSION,
+            },
+        },
+    }
+    return hashlib.sha256(canonical_bytes(material)).hexdigest()
+
+
+def _persisted_resource_budget(value: object) -> ResourceBudget:
+    if not isinstance(value, dict):
+        raise RepositoryError("persisted resource budget is not a JSON object")
+    expected = {
+        "maxWallClockSeconds",
+        "maxModelCalls",
+        "maxAgentTasks",
+        "maxTotalInputTokens",
+    }
+    if set(value) != expected:
+        raise RepositoryError("persisted resource budget has an invalid shape")
+    wall_clock = value["maxWallClockSeconds"]
+    integer_values = (
+        value["maxModelCalls"],
+        value["maxAgentTasks"],
+        value["maxTotalInputTokens"],
+    )
+    if (
+        isinstance(wall_clock, bool)
+        or not isinstance(wall_clock, (int, float))
+        or any(isinstance(item, bool) or not isinstance(item, int) for item in integer_values)
+    ):
+        raise RepositoryError("persisted resource budget has invalid value types")
+    try:
+        return ResourceBudget(
+            max_wall_clock_seconds=wall_clock,
+            max_model_calls=integer_values[0],
+            max_agent_tasks=integer_values[1],
+            max_total_input_tokens=integer_values[2],
+        )
+    except ValueError as exc:
+        raise RepositoryError("persisted resource budget has invalid values") from exc
+
+
 def build_in_process_executor(
     config: AppConfig,
     repository: SQLiteScanRepository,
 ) -> InProcessTaskExecutor:
     resources = ResourceRegistry()
+    semgrep_rules_digest = _configured_semgrep_rules_digest(config, resources)
+    executor_affinity_digest = _executor_affinity_digest(
+        config,
+        resources,
+        semgrep_rules_digest=semgrep_rules_digest,
+    )
 
     async def run(
         lease: Lease,
         cancellation: CancellationToken,
         phase_observer: Callable[[ScanPhase], None],
-    ) -> StandardScanOutcome:
+    ) -> ScanOutcome:
         context = repository.get_scan_context(lease.scan_id)
+        if context.executor_affinity_digest != executor_affinity_digest:
+            raise RepositoryError("claimed scan executor affinity does not match")
         scan_root = Path(context.output_dir)
-        budget = ResourceBudget(
-            max_wall_clock_seconds=config.limits.max_wall_clock_seconds,
-            max_model_calls=config.limits.max_model_calls,
-            max_agent_tasks=config.limits.max_agent_tasks,
-            max_total_input_tokens=config.limits.max_total_input_tokens,
-        )
+        budget = _persisted_resource_budget(dict(context.resource_budget))
         tracker = ResourceTracker(budget)
         agent_context = AgentPhaseContext()
         driver = AgentHostDriver(
             repository=repository,
             scan_root=scan_root,
             state_dir=config.state_dir,
+            max_model_response_bytes=config.security.max_response_bytes,
         )
 
         backends: dict[str, StructuredBackend] = {}
@@ -71,9 +189,7 @@ def build_in_process_executor(
         profile_digests: dict[str, str] = {}
         for phase in _STRUCTURED_PHASES:
             selection = config.execution.backend_for(phase)
-            kind, _, name = (
-                selection.partition(":") if selection is not None else ("model", "", "")
-            )
+            kind, _, name = selection.partition(":") if selection is not None else ("model", "", "")
             if kind == "agent":
                 agent_config = config.agents[name]
                 profile = config.models[agent_config.model_profile]
@@ -96,6 +212,7 @@ def build_in_process_executor(
                     scan_id=lease.scan_id,
                     lease_id=lease.lease_id,
                     generation=lease.generation,
+                    max_response_bytes=config.security.max_response_bytes,
                     audit=audit,
                 )
                 origin_labels[phase] = "agent"
@@ -137,29 +254,90 @@ def build_in_process_executor(
                     executable=config.semgrep.command[0],
                     rules=rules,
                     expected_version=config.semgrep.expected_version,
-                    expected_rules_digest=compute_rules_digest(rules),
+                    expected_rules_digest=cast(str, semgrep_rules_digest),
                     timeout_seconds=config.semgrep.timeout_seconds,
                     max_output_bytes=config.semgrep.max_output_bytes,
                 )
-            engine = StandardScanEngine(
+            discovery = (
+                SerialDeepDiscoveryStrategy(config.deep_scan)
+                if context.mode == "deep"
+                else StandardDiscoveryStrategy()
+            )
+            engine = ScanEngine(
                 phases=phases,
                 semgrep=static_analyzer,
+                discovery_strategy=discovery,
                 resources=resources,
                 phase_observer=phase_observer,
                 agent_context=agent_context,
-                staged_submission_count=lambda: (
-                    repository.count_unabandoned_staged_submissions(lease.scan_id)
+                staged_submission_count=lambda: repository.count_unabandoned_staged_submissions(
+                    lease.scan_id
                 ),
+                ledger_sink=RepositoryScanLedgerSink(repository, lease),
             )
             return await engine.run(
-                StandardScanRequest(
+                ScanRequest(
                     scan_id=lease.scan_id,
                     repository_root=Path(context.target_path),
                     scan_root=scan_root,
                     recipe=context.recipe,
                     semgrep_required=config.semgrep.required,
+                    mode=cast(ScanMode, context.mode),
+                    expected_target_id=context.target_id,
+                    max_file_bytes=config.security.max_file_bytes,
                 ),
                 cancellation,
             )
 
-    return InProcessTaskExecutor(run)
+    return InProcessTaskExecutor(
+        run,
+        executor_affinity_digest=executor_affinity_digest,
+    )
+
+
+def build_public_mcp_runtime(
+    config: AppConfig,
+    repository: SQLiteScanRepository,
+) -> PublicMcpRuntime:
+    """Assemble one authorized stdio session for Standard and Deep scans."""
+
+    if not config.mcp.allowed_repository_roots:
+        raise ConfigError("mcp.allowed_repository_roots must contain at least one directory")
+    session_id = f"mcp-session-{uuid.uuid4().hex}"
+    executor = build_in_process_executor(config, repository)
+    policy = ConcurrencyPolicy(
+        max_active_scans=config.scheduler.max_active_scans,
+        per_target_limit=config.scheduler.per_target_limit,
+        lease_seconds=config.scheduler.lease_seconds,
+        heartbeat_seconds=config.scheduler.heartbeat_seconds,
+        poll_seconds=config.scheduler.poll_seconds,
+    )
+    coordinator = ScanCoordinator(
+        repository,
+        executor,
+        policy=policy,
+        submission_session_id=session_id,
+    )
+    submission = ScanSubmissionService(
+        config,
+        repository,
+        executor,
+        coordinator=coordinator,
+    )
+    query = ScanQueryService(
+        repository,
+        event_limit=config.mcp.event_page_limit,
+        poll_seconds=config.scheduler.poll_seconds,
+        max_artifact_bytes=config.security.max_response_bytes,
+    )
+    tools = PublicMcpTools(
+        submission=submission,
+        query=query,
+        repository=repository,
+        submission_session_id=session_id,
+        allowed_repository_roots=config.mcp.allowed_repository_roots,
+        max_wait_timeout_ms=config.mcp.max_wait_timeout_ms,
+        protected_paths=(config.state_dir,),
+        max_output_bytes=config.security.max_response_bytes,
+    )
+    return PublicMcpRuntime(create_public_mcp_server(tools), coordinator)

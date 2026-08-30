@@ -18,6 +18,7 @@ from code_security.adapters.model import (
 from code_security.application.model_budget import ResourceBudgetObserver
 from code_security.config import ModelProfile, SecurityConfig, TokenizerConfig
 from code_security.domain import ResourceBudget, ResourceTracker
+from code_security.domain.errors import BudgetExceeded
 
 SCHEMA = {
     "type": "object",
@@ -171,3 +172,39 @@ async def test_each_schema_attempt_is_accounted_in_resource_budget() -> None:
     assert snapshot.model_calls == 2
     assert snapshot.measured_input_tokens == 20
     assert snapshot.unavailable_input_usage_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_each_transport_retry_reserves_budget_before_sending_http() -> None:
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, json={"error": "temporary"})
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    tracker = ResourceTracker(
+        ResourceBudget(
+            max_wall_clock_seconds=60,
+            max_model_calls=1,
+            max_agent_tasks=1,
+            max_total_input_tokens=1_000_000,
+        )
+    )
+    backend = StructuredModelBackend(
+        profile(),
+        SecurityConfig(),
+        transport=httpx.MockTransport(handler),
+        sleep=no_sleep,
+    )
+
+    with pytest.raises(BudgetExceeded):
+        await backend.execute(task(), observer=ResourceBudgetObserver(tracker))
+
+    assert calls == 1
+    snapshot = tracker.snapshot()
+    assert snapshot.model_calls == 1
+    assert snapshot.unavailable_input_usage_calls == 1

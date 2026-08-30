@@ -10,6 +10,10 @@ import pytest
 from code_security.adapters.sqlite import (
     _MIGRATION_1,
     _MIGRATION_2,
+    _MIGRATION_3,
+    _MIGRATION_4,
+    _MIGRATION_5,
+    _MIGRATION_6,
     AgentSubmissionEntry,
     AgentSubmissionRecord,
     AgentSubmissionStatus,
@@ -41,6 +45,7 @@ def claim_discovery_scan(
 ) -> Lease:
     repository.submit(
         scan_id=scan_id,
+        executor_affinity_digest="f" * 64,
         target_id=f"target-{scan_id}",
         target_path=f"/repositories/{scan_id}",
         output_dir=f"/scan-output/{scan_id}",
@@ -48,6 +53,7 @@ def claim_discovery_scan(
     )
     lease = repository.claim_next(
         executor_id=f"executor-{scan_id}",
+        executor_affinity_digest="f" * 64,
         lease_id=f"lease-{scan_id}",
         now=now + 1,
         lease_ttl_seconds=1_000.0,
@@ -203,23 +209,35 @@ def table_names(path: Path) -> set[str]:
         connection.close()
 
 
-def test_migration_chain_applies_v1_and_v2_on_a_new_database(tmp_path: Path) -> None:
+def test_migration_chain_applies_all_versions_on_a_new_database(tmp_path: Path) -> None:
     repository = SQLiteScanRepository(tmp_path / "ledger.sqlite3")
     repository.initialize(now=1.0)
-    assert repository.schema_version() == 2
+    assert repository.schema_version() == 6
     rows = migration_rows(repository.database_path)
     assert [(row["version"], row["name"]) for row in rows] == [
         (1, "m1-active-ledger"),
         (2, "m2-agent-ledger"),
+        (3, "m3-deep-and-public-mcp"),
+        (4, "m4-executor-affinity"),
+        (5, "m5-authoritative-findings"),
+        (6, "m6-authoritative-model-usage"),
     ]
     assert rows[0]["checksum"] == sha256_text("\n".join(_MIGRATION_1))
     assert rows[1]["checksum"] == sha256_text("\n".join(_MIGRATION_2))
+    assert rows[2]["checksum"] == sha256_text("\n".join(_MIGRATION_3))
+    assert rows[3]["checksum"] == sha256_text("\n".join(_MIGRATION_4))
+    assert rows[4]["checksum"] == sha256_text("\n".join(_MIGRATION_5))
+    assert rows[5]["checksum"] == sha256_text("\n".join(_MIGRATION_6))
     assert {"agent_tasks", "agent_submissions"} <= table_names(repository.database_path)
     repository.initialize(now=2.0)
     rows = migration_rows(repository.database_path)
     assert [(row["version"], row["applied_at"]) for row in rows] == [
         (1, 1.0),
         (2, 1.0),
+        (3, 1.0),
+        (4, 1.0),
+        (5, 1.0),
+        (6, 1.0),
     ]
 
 
@@ -249,20 +267,29 @@ def test_migration_upgrades_a_v1_database_without_touching_its_checksum(tmp_path
 
     repository = SQLiteScanRepository(path)
     repository.initialize(now=1.0)
-    assert repository.schema_version() == 2
+    assert repository.schema_version() == 6
     rows = migration_rows(path)
     assert [(row["version"], row["name"]) for row in rows] == [
         (1, "m1-active-ledger"),
         (2, "m2-agent-ledger"),
+        (3, "m3-deep-and-public-mcp"),
+        (4, "m4-executor-affinity"),
+        (5, "m5-authoritative-findings"),
+        (6, "m6-authoritative-model-usage"),
     ]
     assert rows[0]["checksum"] == sha256_text("\n".join(_MIGRATION_1))
     assert rows[0]["applied_at"] == 0.5
     assert rows[1]["checksum"] == sha256_text("\n".join(_MIGRATION_2))
+    assert rows[2]["checksum"] == sha256_text("\n".join(_MIGRATION_3))
+    assert rows[3]["checksum"] == sha256_text("\n".join(_MIGRATION_4))
+    assert rows[4]["checksum"] == sha256_text("\n".join(_MIGRATION_5))
+    assert rows[5]["checksum"] == sha256_text("\n".join(_MIGRATION_6))
     assert {"agent_tasks", "agent_submissions"} <= table_names(path)
     repository.initialize(now=2.0)
-    assert repository.schema_version() == 2
+    assert repository.schema_version() == 6
     repository.submit(
         scan_id="upgraded",
+        executor_affinity_digest="f" * 64,
         target_id="target-upgraded",
         target_path="/repositories/upgraded",
         output_dir="/scan-output/upgraded",
@@ -271,8 +298,88 @@ def test_migration_upgrades_a_v1_database_without_touching_its_checksum(tmp_path
     assert repository.get_scan("upgraded").status is ScanStatus.QUEUED
 
 
+def test_migration_v6_conservatively_backfills_request_usage_and_progress(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "ledger.sqlite3"
+    migrations = (
+        ("m1-active-ledger", _MIGRATION_1),
+        ("m2-agent-ledger", _MIGRATION_2),
+        ("m3-deep-and-public-mcp", _MIGRATION_3),
+        ("m4-executor-affinity", _MIGRATION_4),
+        ("m5-authoritative-findings", _MIGRATION_5),
+    )
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            """
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at REAL NOT NULL
+            )
+            """
+        )
+        for version, (name, statements) in enumerate(migrations, start=1):
+            for statement in statements:
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migrations VALUES(?,?,?,?)",
+                (version, name, sha256_text("\n".join(statements)), 1.0),
+            )
+        connection.execute(
+            "INSERT INTO security_targets VALUES(?,?,?,?,?,?)",
+            ("target", "/repositories/target", "target", None, 1.0, 1.0),
+        )
+        connection.execute(
+            """
+            INSERT INTO scans(
+              scan_id,target_id,mode,status,phase,scope,output_dir,recipe_json,
+              resource_budget_json,queued_at,created_at,updated_at
+            ) VALUES('scan','target','standard','running','discovery','.',
+              '/output','{}','{}',1.0,1.0,1.0)
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO scan_progress(
+              scan_id,model_calls,measured_input_tokens,
+              input_usage_unavailable_calls,updated_at
+            ) VALUES('scan',1,0,1,1.0)
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO model_calls(
+              call_id,scan_id,phase,schema_name,provider,model,context_window,
+              working_context,estimated_input_tokens,input_tokens,output_tokens,
+              usage_available,schema_attempts,request_digest,status,error_code,created_at
+            ) VALUES('legacy-call','scan','discovery','candidate-set-v1','local',
+              'local',131072,65536,100,NULL,NULL,0,2,?,'failed','MODEL_HTTP_ERROR',1.0)
+            """,
+            ("a" * 64,),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    repository = SQLiteScanRepository(path)
+    repository.initialize(now=2.0)
+
+    call = repository.model_calls("scan")[0]
+    assert call.request_count == 2
+    assert call.measured_input_tokens == 0
+    assert call.measured_output_tokens == 0
+    assert call.usage_unavailable_count == 2
+    progress = repository.scan_progress("scan")
+    assert progress["model_calls"] == 2
+    assert progress["measured_input_tokens"] == 0
+    assert progress["input_usage_unavailable_calls"] == 2
+
+
 def test_migration_checksum_mismatch_is_rejected_for_each_version(tmp_path: Path) -> None:
-    for version in (1, 2):
+    for version in (1, 2, 3, 4, 5, 6):
         path = tmp_path / f"ledger-{version}.sqlite3"
         repository = SQLiteScanRepository(path)
         repository.initialize(now=1.0)
@@ -651,10 +758,82 @@ def test_pending_submission_stays_abandonable_after_scan_terminal(
         now=60.0,
     )
     assert repository.get_scan("scan-1").status is ScanStatus.FAILED
+    terminal_events = repository.events_since("scan-1")
+    assert terminal_events[-1].is_terminal
+    terminal_watermark = terminal_events[-1].seq
     assert repository.abandon_agent_submissions(scan_id="scan-1", now=61.0) == 1
     submission = repository.agent_submission("submission-1")
     assert submission.status is AgentSubmissionStatus.ABANDONED
     assert repository.agent_task("task-1").status is AgentTaskStatus.ABANDONED
+    events_after_cleanup = repository.events_since("scan-1")
+    assert events_after_cleanup[-1].seq == terminal_watermark
+    assert events_after_cleanup[-1].is_terminal
+
+
+def test_late_promotion_abandons_private_rows_without_advancing_terminal_watermark(
+    repository: SQLiteScanRepository,
+) -> None:
+    lease = claim_discovery_scan(repository, "scan-1")
+    begin_running_task(repository, lease, "task-1")
+    staged = stage(repository, lease, "task-1", "submission-1", "payload-a")
+    assert repository.finish_without_contract(
+        scan_id="scan-1",
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        status=ScanStatus.FAILED,
+        terminal_reason="engine_failed",
+        error_code="ENGINE_FAILED",
+        now=60.0,
+    )
+    terminal_watermark = repository.events_since("scan-1")[-1].seq
+
+    assert not repository.promote_agent_submission(
+        scan_id="scan-1",
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        task_id="task-1",
+        submission_id="submission-1",
+        payload_digest=staged.payload_digest,
+        now=61.0,
+    )
+
+    assert repository.agent_submission("submission-1").status is AgentSubmissionStatus.ABANDONED
+    assert repository.agent_task("task-1").status is AgentTaskStatus.ABANDONED
+    events = repository.events_since("scan-1")
+    assert events[-1].seq == terminal_watermark
+    assert events[-1].is_terminal
+
+
+def test_late_task_failure_updates_private_rows_without_advancing_terminal_watermark(
+    repository: SQLiteScanRepository,
+) -> None:
+    lease = claim_discovery_scan(repository, "scan-1")
+    begin_running_task(repository, lease, "task-1")
+    stage(repository, lease, "task-1", "submission-1", "payload-a")
+    assert repository.finish_without_contract(
+        scan_id="scan-1",
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        status=ScanStatus.INTERRUPTED,
+        terminal_reason="coordinator_shutdown",
+        error_code="COORDINATOR_SHUTDOWN",
+        now=60.0,
+    )
+    terminal_watermark = repository.events_since("scan-1")[-1].seq
+
+    assert repository.mark_agent_task_failed(
+        scan_id="scan-1",
+        task_id="task-1",
+        error_code="AGENT_CANCELLED",
+        error_message="agent stopped after coordinator cancellation",
+        now=61.0,
+    )
+
+    assert repository.agent_submission("submission-1").status is AgentSubmissionStatus.ABANDONED
+    assert repository.agent_task("task-1").status is AgentTaskStatus.FAILED
+    events = repository.events_since("scan-1")
+    assert events[-1].seq == terminal_watermark
+    assert events[-1].is_terminal
 
 
 def test_agent_task_running_exited_and_failed_transitions(

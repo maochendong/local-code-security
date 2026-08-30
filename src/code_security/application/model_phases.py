@@ -15,6 +15,7 @@ from code_security.adapters.model import (
     StructuredTask,
 )
 from code_security.application.candidates import (
+    CandidateError,
     CandidateLedger,
     CandidateRecord,
     ValidationDisposition,
@@ -22,13 +23,18 @@ from code_security.application.candidates import (
     apply_validation_payload,
     canonicalize_model_candidates,
 )
+from code_security.application.discovery import (
+    DiscoveryBatchResult,
+    DiscoveryPassError,
+)
 from code_security.config import ModelProfile
 from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.registry import SchemaRegistry
 from code_security.contracts.resources import ResourceRegistry
+from code_security.domain import DeepFocus, OriginKind
 
 
-class PhaseRunnerError(RuntimeError):
+class PhaseRunnerError(DiscoveryPassError):
     """A structured phase violated a host-owned completeness invariant."""
 
 
@@ -63,7 +69,7 @@ class PhaseRoutingBackend:
 
 
 class StructuredPhaseRunner:
-    """Creates independent, versioned structured calls for Standard Scan phases."""
+    """Creates independent, versioned structured calls for shared scan phases."""
 
     def __init__(
         self,
@@ -133,12 +139,32 @@ class StructuredPhaseRunner:
         ledger: CandidateLedger,
         cancellation: CancellationToken,
         task_id: str,
-    ) -> ModelResult:
+        pass_id: str = "standard-pass-1",
+        pass_index: int = 1,
+        focus: DeepFocus | None = None,
+    ) -> DiscoveryBatchResult:
         packet = {
             "dataClassification": "untrusted_repository_data",
             "scanId": scan_id,
             "batchId": batch.batch_id,
             "threatModel": dict(threat_model),
+            "discoveryPass": {
+                "passId": pass_id,
+                "passIndex": pass_index,
+                "focusId": focus.focus_id if focus else None,
+                "surfaceIds": (
+                    [surface.value for surface in focus.surface_ids] if focus else []
+                ),
+            },
+            "existingCandidates": [
+                {
+                    "candidateId": item.candidate_id,
+                    "familyId": item.family_id,
+                    "identityKey": item.identity_key,
+                    "paths": sorted({location.path for location in item.locations}),
+                }
+                for item in ledger.candidates
+            ],
             "chunks": [
                 {
                     "path": item.path,
@@ -153,17 +179,31 @@ class StructuredPhaseRunner:
             ],
         }
         result = await self._call("discovery", "candidate-set-v1", packet, cancellation)
-        canonicalize_model_candidates(
-            result.payload,
-            scan_id=scan_id,
-            origin_source_id=self.origin_source_id("discovery"),
-            inventory=inventory,
-            chunks=chunks,
-            ledger=ledger,
-            task_id=task_id,
-            pass_id="standard-pass-1",
+        try:
+            canonicalized = canonicalize_model_candidates(
+                result.payload,
+                scan_id=scan_id,
+                origin_source_id=self.origin_source_id("discovery"),
+                inventory=inventory,
+                chunks=chunks,
+                ledger=ledger,
+                task_id=task_id,
+                pass_id=pass_id,
+                origin_kind=(
+                    OriginKind.LOCAL_AGENT
+                    if self._origin_labels.get("discovery") == "agent"
+                    else OriginKind.STRUCTURED_MODEL
+                ),
+            )
+        except CandidateError as exc:
+            raise PhaseRunnerError(str(exc)) from exc
+        return DiscoveryBatchResult(
+            new_candidates=sum(is_new for _, is_new in canonicalized.accepted),
+            duplicate_candidates=sum(
+                not is_new for _, is_new in canonicalized.accepted
+            ),
+            rejected_candidates=len(canonicalized.rejected),
         )
-        return result
 
     async def validate(
         self,

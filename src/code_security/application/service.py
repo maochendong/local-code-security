@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from code_security.adapters.inventory import build_inventory
+from code_security.adapters.inventory import resolve_target_identity
 from code_security.adapters.sqlite import CancelOutcome, ScanRecord, SQLiteScanRepository
 from code_security.application.coordinator import (
     ConcurrencyPolicy,
@@ -14,7 +14,12 @@ from code_security.application.coordinator import (
     TaskExecutor,
 )
 from code_security.config import AppConfig
-from code_security.domain import DomainError, ErrorCode, Severity
+from code_security.domain import Severity
+from code_security.domain.models import require_sha256
+
+
+class TargetAuthorizationMismatch(RuntimeError):
+    """The repository no longer resolves to the root authorized by its caller."""
 
 
 @dataclass(slots=True)
@@ -54,59 +59,21 @@ class ScanHandle:
 
 
 class ScanSubmissionService:
-    """Single submission boundary shared by CLI and future MCP/HTTP adapters."""
+    """Single submission boundary shared by CLI and public MCP adapters."""
 
     def __init__(
         self,
         config: AppConfig,
         repository: SQLiteScanRepository,
         executor: TaskExecutor,
+        *,
+        coordinator: ScanCoordinator | None = None,
     ) -> None:
         self.config = config
         self.repository = repository
         self.executor = executor
-
-    def submit(
-        self,
-        repository_root: Path,
-        *,
-        mode: str = "standard",
-        fail_on_severity: Severity | None = None,
-        output_dir: Path | None = None,
-    ) -> ScanHandle:
-        if mode != "standard":
-            raise DomainError(
-                ErrorCode.FEATURE_NOT_AVAILABLE,
-                "Deep Scan is planned for M3 and is not available in M1",
-                details={"mode": mode},
-            )
-        inventory = build_inventory(repository_root)
-        scan_id = f"scan-{uuid.uuid4().hex}"
-        scan_output = (
-            output_dir.expanduser().resolve()
-            if output_dir is not None
-            else (self.config.state_dir / "scans" / scan_id).resolve()
-        )
-        recipe = {
-            **self.config.public_recipe(),
-            "failOnSeverity": fail_on_severity.value if fail_on_severity else None,
-        }
-        self.repository.submit(
-            scan_id=scan_id,
-            target_id=inventory.target_id,
-            target_path=str(inventory.root),
-            output_dir=str(scan_output),
-            mode=mode,
-            recipe=recipe,
-            resource_budget={
-                "maxWallClockSeconds": self.config.limits.max_wall_clock_seconds,
-                "maxModelCalls": self.config.limits.max_model_calls,
-                "maxAgentTasks": self.config.limits.max_agent_tasks,
-                "maxTotalInputTokens": self.config.limits.max_total_input_tokens,
-            },
-            now=time.time(),
-            requested_by="cli",
-            submission_session_id=f"session-{uuid.uuid4().hex}",
+        self.executor_affinity_digest = require_sha256(
+            executor.executor_affinity_digest
         )
         policy = ConcurrencyPolicy(
             max_active_scans=self.config.scheduler.max_active_scans,
@@ -115,5 +82,62 @@ class ScanSubmissionService:
             heartbeat_seconds=self.config.scheduler.heartbeat_seconds,
             poll_seconds=self.config.scheduler.poll_seconds,
         )
-        coordinator = ScanCoordinator(self.repository, self.executor, policy=policy)
-        return ScanHandle(scan_id, self.repository, coordinator)
+        self.coordinator = coordinator or ScanCoordinator(
+            self.repository,
+            self.executor,
+            policy=policy,
+        )
+        if self.coordinator.executor_affinity_digest != self.executor_affinity_digest:
+            raise ValueError("submission executor and coordinator affinity must match")
+
+    def submit(
+        self,
+        repository_root: Path,
+        *,
+        mode: str = "standard",
+        fail_on_severity: Severity | None = None,
+        output_dir: Path | None = None,
+        requested_by: str = "cli",
+        submission_session_id: str | None = None,
+        expected_authorized_root: Path | None = None,
+    ) -> ScanHandle:
+        limits = self.config.limits_for(mode)
+        identity = resolve_target_identity(repository_root)
+        if (
+            expected_authorized_root is not None
+            and identity.root != expected_authorized_root
+        ):
+            raise TargetAuthorizationMismatch(
+                "repository target changed after authorization"
+            )
+        scan_id = f"scan-{uuid.uuid4().hex}"
+        scan_output = (
+            output_dir.expanduser().resolve()
+            if output_dir is not None
+            else (self.config.state_dir / "scans" / scan_id).resolve()
+        )
+        recipe = {
+            **self.config.public_recipe(),
+            "executorAffinityDigest": self.executor_affinity_digest,
+            "failOnSeverity": fail_on_severity.value if fail_on_severity else None,
+        }
+        self.repository.submit(
+            scan_id=scan_id,
+            target_id=identity.target_id,
+            target_path=str(identity.root),
+            output_dir=str(scan_output),
+            executor_affinity_digest=self.executor_affinity_digest,
+            mode=mode,
+            recipe=recipe,
+            resource_budget={
+                "maxWallClockSeconds": limits.max_wall_clock_seconds,
+                "maxModelCalls": limits.max_model_calls,
+                "maxAgentTasks": limits.max_agent_tasks,
+                "maxTotalInputTokens": limits.max_total_input_tokens,
+            },
+            now=time.time(),
+            requested_by=requested_by,
+            submission_session_id=(submission_session_id or f"session-{uuid.uuid4().hex}"),
+        )
+        self.coordinator.wake()
+        return ScanHandle(scan_id, self.repository, self.coordinator)

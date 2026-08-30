@@ -25,6 +25,10 @@ def _audit(phase: str = "discovery") -> ModelExecutionAudit:
         error_code=None,
         schema_attempts=1,
         estimated_input_tokens=100,
+        request_count=1,
+        measured_input_tokens=90,
+        measured_output_tokens=10,
+        usage_unavailable_count=0,
         input_tokens=90,
         output_tokens=10,
         usage_available=True,
@@ -42,6 +46,7 @@ def environment(tmp_path: Path) -> dict[str, object]:
     repository.initialize(now=base)
     repository.submit(
         scan_id="scan_1",
+        executor_affinity_digest="f" * 64,
         target_id="target-1",
         target_path="/repositories/target-1",
         output_dir=str(tmp_path / "output"),
@@ -49,6 +54,7 @@ def environment(tmp_path: Path) -> dict[str, object]:
     )
     lease = repository.claim_next(
         executor_id="executor-1",
+        executor_affinity_digest="f" * 64,
         lease_id="lease-1",
         now=base + 2.0,
         lease_ttl_seconds=1_000.0,

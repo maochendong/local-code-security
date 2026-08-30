@@ -10,8 +10,9 @@ output.
 
 from __future__ import annotations
 
+import argparse
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from code_security.agent_jsonl.loop import EXIT_CONFIG, AgentSettings, diag, run
 
@@ -22,14 +23,27 @@ ENV_WORKING_CONTEXT = "CODE_SECURITY_AGENT_WORKING_CONTEXT"
 ENV_MAX_OUTPUT_TOKENS = "CODE_SECURITY_AGENT_MAX_OUTPUT_TOKENS"
 ENV_CONTEXT_WINDOW = "CODE_SECURITY_AGENT_CONTEXT_WINDOW"
 ENV_REQUEST_TIMEOUT = "CODE_SECURITY_AGENT_REQUEST_TIMEOUT"
+ENV_MAX_RESPONSE_BYTES = "CODE_SECURITY_AGENT_MAX_RESPONSE_BYTES"
 
 DEFAULT_WORKING_CONTEXT = 65536
 DEFAULT_MAX_OUTPUT_TOKENS = 16384
 DEFAULT_CONTEXT_WINDOW = 131072
 DEFAULT_REQUEST_TIMEOUT = 300.0
+DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(
+        prog="code-security-agent-jsonl",
+        description="Run the code-security JSONL reference agent.",
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    # The JSONL protocol remains environment-configured. Parse only the standard
+    # help option here, while preserving the historical behavior of ignoring
+    # non-protocol command-line arguments.
+    build_parser().parse_known_args(list(argv) if argv is not None else None)
     try:
         settings = settings_from_env(os.environ)
     except ValueError as exc:
@@ -59,6 +73,11 @@ def settings_from_env(env: Mapping[str, str]) -> AgentSettings:
         max_output_tokens=_int_env(env, ENV_MAX_OUTPUT_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS),
         context_window=_int_env(env, ENV_CONTEXT_WINDOW, DEFAULT_CONTEXT_WINDOW),
         request_timeout=_float_env(env, ENV_REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT),
+        max_response_bytes=_int_env(
+            env,
+            ENV_MAX_RESPONSE_BYTES,
+            DEFAULT_MAX_RESPONSE_BYTES,
+        ),
     )
 
 

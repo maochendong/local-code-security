@@ -9,6 +9,8 @@ from code_security.evaluation.scorer import (
     EvalDataError,
     GoldFixture,
     PredictionSet,
+    ScannerCandidateSet,
+    score_candidate_recall,
     score_fixture,
 )
 
@@ -118,6 +120,68 @@ def _predictions(
             "policyViolations": policy_violations or [],
         }
     )
+
+
+def _candidates(values: list[dict[str, Any]]) -> ScannerCandidateSet:
+    return ScannerCandidateSet.from_mapping(
+        {
+            "schemaVersion": "scanner-candidates-v1",
+            "fixtureId": "fixture",
+            "fixtureDigest": DIGEST,
+            "scanStatus": "completed",
+            "candidates": values,
+        }
+    )
+
+
+def _candidate(
+    candidate_id: str,
+    path: str,
+    *,
+    origins: list[str],
+    family: str = "sql-injection",
+) -> dict[str, Any]:
+    return {
+        "candidateId": candidate_id,
+        "familyId": family,
+        "locations": [_location(path, "sink", 14)],
+        "origins": origins,
+    }
+
+
+def test_scanner_candidate_recall_is_host_scored_by_nonempty_origin_subset() -> None:
+    gold = _gold(
+        [_gold_case("g-static", "static.py"), _gold_case("g-model", "model.py")]
+    )
+    candidates = _candidates(
+        [
+            _candidate("c-static", "static.py", origins=["static"]),
+            _candidate("c-model", "model.py", origins=["model"]),
+            _candidate("c-both", "model.py", origins=["static", "model"]),
+        ]
+    )
+
+    static = score_candidate_recall(gold, candidates, origin="static")
+    model = score_candidate_recall(gold, candidates, origin="model")
+    combined = score_candidate_recall(gold, candidates)
+
+    assert static.to_mapping() == {"tp": 2, "fn": 0, "recall": 1.0}
+    assert model.to_mapping() == {"tp": 1, "fn": 1, "recall": 0.5}
+    assert combined.to_mapping() == {"tp": 2, "fn": 0, "recall": 1.0}
+
+
+@pytest.mark.parametrize("origins", ([], ["static", "static"], ["external"]))
+def test_scanner_candidate_origins_must_be_nonempty_unique_and_frozen(
+    origins: list[str],
+) -> None:
+    with pytest.raises(EvalDataError, match="origins"):
+        _candidates([_candidate("candidate", "app.py", origins=origins)])
+
+
+def test_scanner_candidate_recall_is_null_when_no_reportable_gold() -> None:
+    result = score_candidate_recall(_gold([], safe=True), _candidates([]))
+
+    assert result.to_mapping() == {"tp": 0, "fn": 0, "recall": None}
 
 
 def test_maximum_matching_is_not_greedy_and_is_input_order_independent() -> None:

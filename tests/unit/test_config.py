@@ -66,6 +66,33 @@ tokenizer = { type = "endpoint", url = "https://tokenizer.example.test/tokenize"
         load_config(path)
 
 
+def test_nonselected_model_tokenizer_endpoint_must_also_be_allowlisted(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        """
+selected_model = "local"
+[models.local]
+base_url = "http://127.0.0.1:8000/v1"
+model = "qwen"
+tokenizer = { type = "conservative" }
+
+[models.routed]
+base_url = "http://127.0.0.1:8001/v1"
+model = "deepseek"
+tokenizer = { type = "endpoint", url = "https://bad.test/t", model = "deepseek" }
+
+[execution]
+validation = "model:routed"
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match=r"models\.routed.*not allowed"):
+        load_config(path)
+
+
 def test_public_recipe_contains_no_api_key_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -86,3 +113,44 @@ tokenizer = {{ type = "conservative", chars_per_token = 3.0 }}
     recipe = load_config(path).public_recipe()
     assert "secret-sentinel" not in repr(recipe)
     assert recipe["model"]["api_key_env"] == "VERY_SECRET_KEY"
+
+
+def test_public_recipe_freezes_routed_models_and_security_limits(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        """
+selected_model = "local"
+
+[models.local]
+base_url = "http://127.0.0.1:8000/v1"
+model = "qwen"
+tokenizer = { type = "conservative" }
+
+[models.routed]
+base_url = "http://127.0.0.1:8001/v1"
+model = "deepseek"
+tokenizer = { type = "conservative" }
+
+[execution]
+validation = "model:routed"
+
+[security]
+max_file_bytes = 12345
+max_response_bytes = 23456
+
+[semgrep]
+max_output_bytes = 34567
+""",
+        encoding="utf-8",
+    )
+
+    recipe = load_config(path).public_recipe()
+
+    assert list(recipe["models"]) == ["local", "routed"]
+    assert recipe["models"]["routed"]["model"] == "deepseek"
+    assert recipe["execution"]["validation"] == "model:routed"
+    assert recipe["security"]["maxFileBytes"] == 12345
+    assert recipe["security"]["maxResponseBytes"] == 23456
+    assert recipe["semgrep"]["maxOutputBytes"] == 34567

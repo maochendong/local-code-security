@@ -22,6 +22,7 @@ class FakeOpenAIServer:
     def __init__(self, responses: list[ScriptedResponse]) -> None:
         self.responses = deque(responses)
         self.requests: list[dict[str, Any]] = []
+        self.request_headers: list[dict[str, str]] = []
         self.entered = threading.Event()
         owner = self
 
@@ -35,6 +36,9 @@ class FakeOpenAIServer:
                 length = int(self.headers.get("content-length", "0"))
                 body = self.rfile.read(length)
                 owner.requests.append(json.loads(body))
+                owner.request_headers.append(
+                    {name.lower(): value for name, value in self.headers.items()}
+                )
                 owner.entered.set()
                 if not owner.responses:
                     self.send_error(500, "script exhausted")

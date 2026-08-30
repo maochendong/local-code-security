@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import tempfile
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,7 +23,16 @@ from code_security.adapters.semgrep import SemgrepError, SemgrepRunResult
 from code_security.application.agent_tools import AgentPhaseContext
 from code_security.application.candidates import CandidateLedger, ValidationDisposition
 from code_security.application.contracts import ContractBundle, build_contract_bundle
+from code_security.application.discovery import (
+    DiscoveryContext,
+    DiscoveryStrategy,
+    DiscoverySummary,
+    ScanMode,
+    StandardDiscoveryStrategy,
+    candidate_risk_surface,
+)
 from code_security.application.model_phases import StructuredPhaseRunner
+from code_security.application.scan_ledger import NullScanLedgerSink, ScanLedgerSink
 from code_security.application.static_analysis import ingest_semgrep_result
 from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.resources import ResourceRegistry
@@ -48,21 +59,44 @@ class StandardScanError(RuntimeError):
     """The scan could not produce a trustworthy complete or partial contract."""
 
 
+class TargetIdentityMismatch(StandardScanError):
+    """The repository identity changed after the scan was submitted."""
+
+
 class StaticAnalyzer(Protocol):
-    def run(self, target_root: Path) -> SemgrepRunResult: ...
+    def run(
+        self,
+        target_root: Path,
+        cancellation: CancellationToken | None = None,
+    ) -> SemgrepRunResult: ...
 
 
 @dataclass(frozen=True, slots=True)
-class StandardScanRequest:
+class ScanRequest:
     scan_id: str
     repository_root: Path
     scan_root: Path
     recipe: Mapping[str, Any]
     semgrep_required: bool = True
+    mode: ScanMode = "standard"
+    expected_target_id: str | None = None
+    max_file_bytes: int = 2 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        if self.mode not in {"standard", "deep"}:
+            raise ValueError("scan mode must be standard or deep")
+        if self.expected_target_id is not None and not self.expected_target_id.strip():
+            raise ValueError("expected_target_id must not be empty")
+        if (
+            isinstance(self.max_file_bytes, bool)
+            or not isinstance(self.max_file_bytes, int)
+            or self.max_file_bytes <= 0
+        ):
+            raise ValueError("max_file_bytes must be a positive integer")
 
 
 @dataclass(frozen=True, slots=True)
-class StandardScanOutcome:
+class ScanOutcome:
     status: ScanStatus
     terminal_reason: str | None
     inventory: Inventory
@@ -72,10 +106,11 @@ class StandardScanOutcome:
     artifacts: PreparedArtifactSet
     started_at: datetime
     completed_at: datetime
+    discovery: DiscoverySummary | None = None
 
 
-class StandardScanEngine:
-    """Single-process Standard Scan; state promotion remains a repository concern."""
+class ScanEngine:
+    """Single-process scan engine shared by Standard and Deep discovery."""
 
     def __init__(
         self,
@@ -87,6 +122,8 @@ class StandardScanEngine:
         phase_observer: Callable[[ScanPhase], None] | None = None,
         agent_context: AgentPhaseContext | None = None,
         staged_submission_count: Callable[[], int] | None = None,
+        ledger_sink: ScanLedgerSink | None = None,
+        discovery_strategy: DiscoveryStrategy | None = None,
     ) -> None:
         self.phases = phases
         self.semgrep = semgrep
@@ -95,12 +132,19 @@ class StandardScanEngine:
         self.phase_observer = phase_observer or (lambda _phase: None)
         self.agent_context = agent_context
         self._staged_submission_count = staged_submission_count or (lambda: 0)
+        self.ledger_sink = ledger_sink or NullScanLedgerSink()
+        self.discovery_strategy = discovery_strategy or StandardDiscoveryStrategy()
 
     async def run(
         self,
-        request: StandardScanRequest,
+        request: ScanRequest,
         cancellation: CancellationToken | None = None,
-    ) -> StandardScanOutcome:
+    ) -> ScanOutcome:
+        if request.mode != self.discovery_strategy.mode:
+            raise StandardScanError(
+                f"request mode {request.mode!r} does not match discovery strategy "
+                f"{self.discovery_strategy.mode!r}"
+            )
         cancellation = cancellation or CancellationToken()
         started_at = _aware(self.now())
         last_phase = ScanPhase.QUEUED
@@ -123,21 +167,51 @@ class StandardScanEngine:
         snapshot_root: Path | None = None
         phase_error: BaseException | None = None
         threat_model: Mapping[str, Any] = {}
+        discovery_summary: DiscoverySummary | None = None
         try:
             _raise_if_cancelled(cancellation)
             observe(ScanPhase.INVENTORY)
-            inventory = build_inventory(request.repository_root)
+            inventory = await asyncio.to_thread(
+                build_inventory,
+                request.repository_root,
+                max_file_bytes=request.max_file_bytes,
+                cancel_probe=lambda: _raise_if_cancelled(cancellation),
+            )
+            _raise_if_cancelled(cancellation)
+            if (
+                request.expected_target_id is not None
+                and inventory.target_id != request.expected_target_id
+            ):
+                raise TargetIdentityMismatch(
+                    "repository target identity changed after scan submission"
+                )
+            await asyncio.to_thread(self.ledger_sink.record_inventory, inventory)
+            _raise_if_cancelled(cancellation)
             snapshot_root = Path(tempfile.mkdtemp(prefix=f"code-security-{request.scan_id}-"))
             if snapshot_root.is_relative_to(
                 artifact_store.root
             ) or artifact_store.root.is_relative_to(snapshot_root):
-                remove_snapshot(snapshot_root)
+                await _remove_snapshot(snapshot_root)
                 snapshot_root = None
                 raise StandardScanError("snapshot directory overlaps the scan output root")
-            create_readonly_snapshot(inventory, snapshot_root)
+            await asyncio.to_thread(
+                create_readonly_snapshot,
+                inventory,
+                snapshot_root,
+                cancel_probe=lambda: _raise_if_cancelled(cancellation),
+            )
+            _raise_if_cancelled(cancellation)
 
             observe(ScanPhase.SEMANTIC_CHUNKS)
-            chunks = build_chunk_index(snapshot_root, inventory)
+            chunks = await asyncio.to_thread(
+                build_chunk_index,
+                snapshot_root,
+                inventory,
+                cancel_probe=lambda: _raise_if_cancelled(cancellation),
+            )
+            _raise_if_cancelled(cancellation)
+            await asyncio.to_thread(self.ledger_sink.record_chunks, chunks)
+            _raise_if_cancelled(cancellation)
             if self.agent_context is not None:
                 self.agent_context.snapshot_root = snapshot_root
                 self.agent_context.chunk_index = chunks
@@ -147,13 +221,21 @@ class StandardScanEngine:
                 if request.semgrep_required:
                     raise StandardScanError("SEMGREP_REQUIRED_BUT_UNAVAILABLE")
             else:
-                static_result = self.semgrep.run(snapshot_root)
-                ingest_semgrep_result(
+                static_result = await asyncio.to_thread(
+                    self.semgrep.run,
+                    snapshot_root,
+                    cancellation,
+                )
+                await asyncio.to_thread(
+                    ingest_semgrep_result,
                     static_result,
                     scan_id=request.scan_id,
                     chunks=chunks,
                     ledger=ledger,
                 )
+                _raise_if_cancelled(cancellation)
+                await asyncio.to_thread(self.ledger_sink.record_candidates, ledger)
+                _raise_if_cancelled(cancellation)
 
             _raise_if_cancelled(cancellation)
             observe(ScanPhase.THREAT_MODEL)
@@ -162,42 +244,71 @@ class StandardScanEngine:
                 self.agent_context.threat_model = threat_model
 
             observe(ScanPhase.DISCOVERY)
-            batches = pack_review_batches(chunks.chunks)
-            for index, batch in enumerate(batches):
-                _raise_if_cancelled(cancellation)
-                await self.phases.discover(
+            batches = await asyncio.to_thread(
+                pack_review_batches,
+                chunks.chunks,
+                cancel_probe=lambda: _raise_if_cancelled(cancellation),
+            )
+            _raise_if_cancelled(cancellation)
+            discovery_summary = await self.discovery_strategy.run(
+                DiscoveryContext(
                     scan_id=request.scan_id,
                     inventory=inventory,
                     chunks=chunks,
-                    batch=batch,
+                    batches=batches,
                     snapshot_root=snapshot_root,
                     threat_model=threat_model,
                     ledger=ledger,
                     cancellation=cancellation,
-                    task_id=f"discovery-{index:04d}",
+                    phases=self.phases,
+                    on_ledger_change=lambda: asyncio.to_thread(
+                        self.ledger_sink.record_candidates, ledger
+                    ),
+                    pass_ledger=self.ledger_sink,
+                    discovery_prompt_digest=self.phases.resources.prompt(
+                        "discovery"
+                    ).sha256,
                 )
+            )
+            _raise_if_cancelled(cancellation)
 
             observe(ScanPhase.CANONICALIZATION)
             observe(ScanPhase.VALIDATION)
-            await self.phases.validate(ledger, snapshot_root, cancellation)
+            try:
+                await self.phases.validate(ledger, snapshot_root, cancellation)
+            except BaseException:
+                await asyncio.to_thread(self.ledger_sink.record_validations, ledger)
+                raise
             ledger.defer_weak_reportable()
+            await asyncio.to_thread(self.ledger_sink.record_validations, ledger)
+            _raise_if_cancelled(cancellation)
 
             observe(ScanPhase.ATTACK_PATH)
-            await self.phases.attack_paths(ledger, snapshot_root, cancellation)
+            try:
+                await self.phases.attack_paths(ledger, snapshot_root, cancellation)
+            finally:
+                await asyncio.to_thread(self.ledger_sink.record_attack_paths, ledger)
+            _raise_if_cancelled(cancellation)
+            if discovery_summary.partial_reason is not None:
+                phase_error = StandardScanError(discovery_summary.partial_reason)
         except ModelCancelled:
             if snapshot_root is not None:
-                remove_snapshot(snapshot_root)
+                await _remove_snapshot(snapshot_root)
+            raise
+        except TargetIdentityMismatch:
+            if snapshot_root is not None:
+                await _remove_snapshot(snapshot_root)
             raise
         except (BudgetExceeded, ModelBackendError, SemgrepError, StandardScanError) as exc:
             phase_error = exc
         except BaseException:
             if snapshot_root is not None:
-                remove_snapshot(snapshot_root)
+                await _remove_snapshot(snapshot_root)
             raise
 
         if inventory is None or chunks is None:
             if snapshot_root is not None:
-                remove_snapshot(snapshot_root)
+                await _remove_snapshot(snapshot_root)
             raise StandardScanError("inventory or semantic chunks were not safely completed")
 
         try:
@@ -213,8 +324,27 @@ class StandardScanEngine:
             _require_candidate_finality(ledger)
 
             _advance_observer(last_phase, ScanPhase.COVERAGE, observe)
-            file_coverage = _file_coverage(inventory, status, reason)
-            surface_coverage = _surface_coverage(ledger, status, reason)
+            await asyncio.to_thread(self.ledger_sink.record_validations, ledger)
+            _raise_if_cancelled(cancellation)
+            file_coverage = await asyncio.to_thread(
+                _file_coverage,
+                inventory,
+                status,
+                reason,
+                discovery_summary,
+            )
+            surface_coverage = await asyncio.to_thread(
+                _surface_coverage,
+                ledger,
+                status,
+                reason,
+                mode=request.mode,
+            )
+            _raise_if_cancelled(cancellation)
+            await asyncio.to_thread(
+                self.ledger_sink.record_file_coverage, file_coverage
+            )
+            _raise_if_cancelled(cancellation)
             if status is ScanStatus.COMPLETED_PARTIAL:
                 _partial_preconditions(
                     file_coverage=file_coverage,
@@ -234,8 +364,12 @@ class StandardScanEngine:
                     if threat_model
                     else None
                 ),
+                "discovery": (
+                    discovery_summary.public_dict() if discovery_summary else None
+                ),
             }
-            contracts = build_contract_bundle(
+            contracts = await asyncio.to_thread(
+                build_contract_bundle,
                 scan_id=request.scan_id,
                 inventory=inventory,
                 status=status,
@@ -246,16 +380,29 @@ class StandardScanEngine:
                 ledger=ledger,
                 file_coverage=file_coverage,
                 surface_coverage=surface_coverage,
+                mode=request.mode,
             )
+            _raise_if_cancelled(cancellation)
 
             observe(ScanPhase.REPORTS)
-            artifacts = artifact_store.prepare_contract(
+            artifacts = await asyncio.to_thread(
+                artifact_store.prepare_contract,
                 manifest=contracts.manifest.payload,
                 findings=contracts.findings.payload,
                 coverage=contracts.coverage.payload,
             )
+            _raise_if_cancelled(cancellation)
             observe(ScanPhase.FINALIZATION)
-            return StandardScanOutcome(
+            findings_payload = contracts.findings.payload["findings"]
+            if not isinstance(findings_payload, list):
+                raise StandardScanError("canonical findings contract is not an array")
+            await asyncio.to_thread(
+                self.ledger_sink.record_findings,
+                ledger,
+                tuple(findings_payload),
+            )
+            _raise_if_cancelled(cancellation)
+            return ScanOutcome(
                 status,
                 reason,
                 inventory,
@@ -265,19 +412,25 @@ class StandardScanEngine:
                 artifacts,
                 started_at,
                 completed_at,
+                discovery_summary,
             )
         finally:
             if snapshot_root is not None:
-                remove_snapshot(snapshot_root)
+                await _remove_snapshot(snapshot_root)
 
 
 def _file_coverage(
-    inventory: Inventory, status: ScanStatus, reason: str | None
+    inventory: Inventory,
+    status: ScanStatus,
+    reason: str | None,
+    discovery: DiscoverySummary | None,
 ) -> FileCoverageSnapshot:
     values: list[FileCoverage] = []
     for item in inventory.files:
         if item.disposition == "pending":
-            if status is ScanStatus.COMPLETED:
+            if status is ScanStatus.COMPLETED or (
+                discovery is not None and discovery.completed_full_passes > 0
+            ):
                 values.append(FileCoverage(item.path, FileDisposition.REVIEWED))
             else:
                 values.append(
@@ -305,7 +458,11 @@ def _file_coverage(
 
 
 def _surface_coverage(
-    ledger: CandidateLedger, status: ScanStatus, reason: str | None
+    ledger: CandidateLedger,
+    status: ScanStatus,
+    reason: str | None,
+    *,
+    mode: ScanMode,
 ) -> CoverageSnapshot:
     candidates_by_surface: dict[RiskSurface, list[str]] = {
         surface: [] for surface in BASELINE_RISK_SURFACES
@@ -313,7 +470,7 @@ def _surface_coverage(
     reportable: set[str] = set()
     rejected: set[str] = set()
     for candidate in ledger.candidates:
-        surface = _family_surface(candidate.family_id)
+        surface = candidate_risk_surface(candidate.family_id)
         candidates_by_surface[surface].append(candidate.candidate_id)
         if candidate.is_reportable:
             reportable.add(candidate.candidate_id)
@@ -323,7 +480,7 @@ def _surface_coverage(
         }:
             rejected.add(candidate.candidate_id)
 
-    evidence = CoverageEvidence(CoverageEvidenceKind.REVIEW, "standard-scan-host-review")
+    evidence = CoverageEvidence(CoverageEvidenceKind.REVIEW, f"{mode}-scan-host-review")
     surfaces: list[SurfaceCoverage] = []
     for surface in BASELINE_RISK_SURFACES:
         references = tuple(sorted(candidates_by_surface[surface]))
@@ -331,8 +488,10 @@ def _surface_coverage(
             disposition = CoverageDisposition.REPORTED
         elif rejected.intersection(references):
             disposition = CoverageDisposition.REJECTED
-        else:
+        elif status is ScanStatus.COMPLETED:
             disposition = CoverageDisposition.REVIEWED
+        else:
+            disposition = CoverageDisposition.NEEDS_FOLLOW_UP
         scope = "reviewed scope only" if status is ScanStatus.COMPLETED_PARTIAL else "full scope"
         surfaces.append(
             SurfaceCoverage(
@@ -340,7 +499,10 @@ def _surface_coverage(
                 disposition,
                 evidence=(evidence,),
                 candidate_refs=references if disposition is CoverageDisposition.REPORTED else (),
-                reason=f"Standard Scan reviewed {scope}; terminal reason={reason or 'none'}",
+                reason=(
+                    f"{mode.title()} Scan reviewed {scope}; "
+                    f"terminal reason={reason or 'none'}"
+                ),
             )
         )
     return CoverageSnapshot(tuple(surfaces))
@@ -372,15 +534,24 @@ def _partial_preconditions(
         incomplete_candidates_not_deferred=sum(
             candidate.validation is None for candidate in ledger.candidates
         ),
-        open_baseline_surfaces=len(surface_coverage.unresolved),
+        open_baseline_surfaces=sum(
+            item.disposition is None for item in surface_coverage.surfaces
+        ),
         findings_without_complete_evidence=sum(
             candidate.is_reportable and candidate.attack_path is None
             for candidate in ledger.candidates
         ),
         partial_reason_present=bool(reason and reason.strip()),
-        unreviewed_scope_recorded=any(
-            item.disposition in {FileDisposition.NOT_REVIEWED, FileDisposition.FAILED}
-            for item in file_coverage.files
+        unreviewed_scope_recorded=(
+            any(
+                item.disposition
+                in {FileDisposition.NOT_REVIEWED, FileDisposition.FAILED}
+                for item in file_coverage.files
+            )
+            or any(
+                item.disposition is CoverageDisposition.NEEDS_FOLLOW_UP
+                for item in surface_coverage.surfaces
+            )
         ),
         schemas_valid=True,
         digests_valid=True,
@@ -394,24 +565,6 @@ def _require_candidate_finality(ledger: CandidateLedger) -> None:
     ]
     if incomplete:
         raise StandardScanError("candidate finality was not established")
-
-
-def _family_surface(family_id: str) -> RiskSurface:
-    return {
-        "authentication-bypass": RiskSurface.AUTHENTICATION,
-        "broken-access-control": RiskSurface.AUTHORIZATION,
-        "sql-injection": RiskSurface.INJECTION,
-        "command-injection": RiskSurface.COMMAND_EXECUTION,
-        "template-injection": RiskSurface.TEMPLATE_EXPRESSION,
-        "path-traversal": RiskSurface.FILE_PATH_ARCHIVE,
-        "archive-extraction": RiskSurface.FILE_PATH_ARCHIVE,
-        "unsafe-deserialization": RiskSurface.PARSER_DESERIALIZATION,
-        "ssrf": RiskSurface.NETWORK_SSRF,
-        "secret-exposure": RiskSurface.SECRETS_CRYPTOGRAPHY,
-        "cryptographic-failure": RiskSurface.SECRETS_CRYPTOGRAPHY,
-        "supply-chain": RiskSurface.CONFIGURATION_SUPPLY_CHAIN,
-        "race-condition": RiskSurface.CONCURRENCY_RESOURCE_EXHAUSTION,
-    }.get(family_id, RiskSurface.BUSINESS_LOGIC_STATE)
 
 
 def _inventory_requires_partial(inventory: Inventory) -> bool:
@@ -444,6 +597,18 @@ def _raise_if_cancelled(cancellation: CancellationToken) -> None:
         raise ModelCancelled(cancellation.reason or "cancelled")
 
 
+async def _remove_snapshot(path: Path) -> None:
+    """Finish cleanup even when the owning asyncio task is being cancelled."""
+
+    cleanup = asyncio.create_task(asyncio.to_thread(remove_snapshot, path))
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await cleanup
+        raise
+
+
 def _aware(value: datetime) -> datetime:
     if value.tzinfo is None:
         raise StandardScanError("scan clock must return timezone-aware timestamps")
@@ -461,3 +626,9 @@ def _advance_observer(
         raise StandardScanError("phase observer cannot move backwards")
     for phase in STANDARD_PHASE_ORDER[current_index + 1 : target_index + 1]:
         observer(phase)
+
+
+# Compatibility exports retained for M1/M2 callers.
+StandardScanRequest = ScanRequest
+StandardScanOutcome = ScanOutcome
+StandardScanEngine = ScanEngine

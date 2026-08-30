@@ -13,13 +13,16 @@ from typing import Any
 
 from code_security.adapters.artifacts import ArtifactRef, ArtifactStore
 from code_security.adapters.sqlite import RepositoryError, ScanRecord, SQLiteScanRepository
-from code_security.application.bootstrap import build_in_process_executor
+from code_security.application.bootstrap import (
+    build_in_process_executor,
+    build_public_mcp_runtime,
+)
+from code_security.application.queries import ScanQueryError, ScanQueryService
 from code_security.application.service import ScanSubmissionService
 from code_security.config import AppConfig, ConfigError, load_config
 from code_security.contracts.registry import SchemaRegistry
 from code_security.domain import (
     DomainError,
-    ErrorCode,
     ScanStatus,
     Severity,
     exit_code_for,
@@ -51,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     cancel.add_argument("--reason", default="user_cancelled")
     cancel.add_argument("--idempotency-key")
 
-    commands.add_parser("mcp", help="start the public MCP server (M3)")
+    commands.add_parser("mcp", help="start the public MCP stdio server")
     return parser
 
 
@@ -61,10 +64,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = load_config(arguments.config)
         if arguments.command == "mcp":
-            return _feature_not_available("Public MCP is planned for M3")
+            repository = _repository(config)
+            asyncio.run(build_public_mcp_runtime(config, repository).run_stdio())
+            return 0
         if arguments.command == "scan":
-            if arguments.mode == "deep":
-                return _feature_not_available("Deep Scan is planned for M3")
             repository = _repository(config)
             return asyncio.run(_run_scan(arguments, config, repository))
         repository = _repository(config)
@@ -74,6 +77,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
     except DomainError as exc:
         _write_error(exc.code.value, exc.message, details=dict(exc.details))
+        return 2
+    except ScanQueryError as exc:
+        _write_error(exc.code, exc.message, details=dict(exc.details))
         return 2
     except (ConfigError, RepositoryError, OSError, ValueError) as exc:
         _write_error(type(exc).__name__, str(exc))
@@ -109,23 +115,22 @@ def _run_scans(
     if arguments.scans_command == "cancel":
         outcome = repository.request_cancel(
             scan_id=arguments.scan_id,
-            idempotency_key=(
-                arguments.idempotency_key or f"cli-cancel-{uuid.uuid4().hex}"
-            ),
+            idempotency_key=(arguments.idempotency_key or f"cli-cancel-{uuid.uuid4().hex}"),
             reason=arguments.reason,
             requested_by="cli",
             now=time.time(),
         )
         _write_json({"scanId": arguments.scan_id, "cancelOutcome": outcome.value})
         return 0
-    record = repository.get_scan(arguments.scan_id)
-    _write_json(
-        _record_payload(
-            record,
-            repository,
-            include_artifacts=arguments.scans_command == "show",
-        )
+    queries = ScanQueryService(
+        repository,
+        event_limit=config.mcp.event_page_limit,
+        max_artifact_bytes=config.security.max_response_bytes,
     )
+    if arguments.scans_command == "status":
+        _write_json(queries.status(arguments.scan_id))
+    else:
+        _write_json(queries.result(arguments.scan_id))
     return 0
 
 
@@ -162,9 +167,7 @@ def _record_payload(
     return payload
 
 
-def _finding_severities(
-    repository: SQLiteScanRepository, scan_id: str
-) -> tuple[Severity, ...]:
+def _finding_severities(repository: SQLiteScanRepository, scan_id: str) -> tuple[Severity, ...]:
     record = repository.get_scan(scan_id)
     if record.status not in {ScanStatus.COMPLETED, ScanStatus.COMPLETED_PARTIAL}:
         return ()
@@ -196,11 +199,6 @@ def _finding_severities(
     payload = json.loads(content)
     SchemaRegistry().validate("findings-v1", payload)
     return tuple(Severity(item["severity"]) for item in payload["findings"])
-
-
-def _feature_not_available(message: str) -> int:
-    _write_error(ErrorCode.FEATURE_NOT_AVAILABLE.value, message)
-    return 2
 
 
 def _write_json(value: Any) -> None:

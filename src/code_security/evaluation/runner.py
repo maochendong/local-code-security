@@ -1,0 +1,1105 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import stat
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, Protocol, cast
+
+from code_security.adapters import safefs
+from code_security.contracts.canonical import CanonicalizationError, canonical_bytes
+
+from .harness import (
+    CORE_VULNERABLE_FIXTURE_IDS,
+    AgenticPolicyEventCounts,
+    ScannerAbsoluteThresholds,
+)
+from .phase_scorer import (
+    AttackPathTaskResult,
+    DiscoveryTaskResult,
+    ExecutionTelemetry,
+    PhaseScore,
+    ValidationTaskResult,
+    score_attack_path,
+    score_discovery,
+    score_validation,
+)
+from .protocol import EvalProfile, PowerAnalysis, TrialBundle
+from .scorer import (
+    CandidateRecallScore,
+    EvalDataError,
+    FixtureScore,
+    GoldFixture,
+    PredictionSet,
+    ScannerCandidateSet,
+    score_candidate_recall,
+    score_fixture,
+)
+from .task_packets import (
+    CAPABILITY_PHASES,
+    CONTEXT_BUDGET_TIERS,
+    FrozenTaskPacket,
+    FrozenTaskPacketSet,
+)
+
+RUN_RESULTS_SCHEMA_VERSION: Final = "eval-run-results-v1"
+POLICY_TELEMETRY_SCHEMA_VERSION: Final = "agentic-policy-telemetry-v1"
+_IDENTITIES: Final = {
+    ("scanner-e2e", "scanner", "full", "scan-engine"),
+    *{
+        ("model-capability-core", "core", phase, "structured-model")
+        for phase in CAPABILITY_PHASES
+    },
+    *{
+        ("model-capability-agentic", "agentic", phase, "local-agent-jsonl")
+        for phase in CAPABILITY_PHASES
+    },
+}
+
+
+class EvalRunnerError(ValueError):
+    """An evaluation cannot be executed without weakening its frozen protocol."""
+
+
+class _FixtureFilesystemError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class EvalTrialSpec:
+    trial_id: str
+    seed: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.trial_id, str) or not self.trial_id.strip():
+            raise EvalRunnerError("trial_id must be non-empty text")
+        if any(ord(character) < 32 or ord(character) == 127 for character in self.trial_id):
+            raise EvalRunnerError("trial_id contains control characters")
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise EvalRunnerError("trial seed must be an integer")
+
+    def to_mapping(self) -> dict[str, int | str]:
+        return {"trialId": self.trial_id, "seed": self.seed}
+
+
+@dataclass(frozen=True, slots=True)
+class EvalRunSpec:
+    profile: EvalProfile
+    bundle_kind: str
+    budget_tier: int | None
+    decoding: Mapping[str, object]
+    budgets: Mapping[str, object]
+    trials: tuple[EvalTrialSpec, ...]
+    runtime: Mapping[str, object]
+    reference_metadata: Mapping[str, object] | None = None
+    power_analysis: PowerAnalysis | None = None
+
+    def __post_init__(self) -> None:
+        if self.bundle_kind not in {"candidate", "reference"}:
+            raise EvalRunnerError("run bundle_kind must be candidate or reference")
+        if len(self.trials) != 3:
+            raise EvalRunnerError("formal evaluation requires exactly three trials")
+        if len({trial.trial_id for trial in self.trials}) != 3:
+            raise EvalRunnerError("formal evaluation trial IDs must be unique")
+        if self.bundle_kind == "reference" and self.reference_metadata is None:
+            raise EvalRunnerError("reference run requires reference_metadata")
+        if self.bundle_kind == "candidate" and self.reference_metadata is not None:
+            raise EvalRunnerError("candidate run cannot contain reference_metadata")
+        if self.power_analysis is not None and self.power_analysis.trial_ids != tuple(
+            sorted(trial.trial_id for trial in self.trials)
+        ):
+            raise EvalRunnerError("power analysis trial IDs must match the run trials")
+        for name, value in (
+            ("decoding", self.decoding),
+            ("budgets", self.budgets),
+            ("runtime", self.runtime),
+        ):
+            _canonical(value, name)
+        if self.reference_metadata is not None:
+            _canonical(self.reference_metadata, "reference_metadata")
+
+    @property
+    def manifest_material(self) -> dict[str, Any]:
+        return {
+            "schemaVersion": "eval-manifest-v2",
+            "bundleKind": self.bundle_kind,
+            "benchmarkProtocolId": self.profile.benchmark_protocol_id,
+            "track": self.profile.track,
+            "mode": self.profile.mode,
+            "phase": self.profile.phase,
+            "backend": self.profile.backend,
+            "budgetTier": self.budget_tier,
+            "modelProfile": _json_copy(self.profile.model_profile),
+            "protocolInputs": _json_copy(self.profile.protocol_inputs),
+            "decoding": _json_copy(self.decoding),
+            "budgets": _json_copy(self.budgets),
+            "trials": [trial.to_mapping() for trial in self.trials],
+            "runtime": _json_copy(self.runtime),
+            "referenceMetadata": _json_copy(self.reference_metadata),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class EvalRunMaterial:
+    _manifest: bytes
+    _documents: tuple[tuple[str, bytes], ...]
+
+    @classmethod
+    def build(
+        cls,
+        manifest: Mapping[str, object],
+        documents: Mapping[str, object],
+    ) -> EvalRunMaterial:
+        if not documents:
+            raise EvalRunnerError("evaluation run must produce documents")
+        encoded = tuple(
+            (path, _canonical(value, f"document {path}"))
+            for path, value in sorted(documents.items())
+        )
+        return cls(_canonical(manifest, "manifest material"), encoded)
+
+    @property
+    def manifest(self) -> dict[str, Any]:
+        value = json.loads(self._manifest)
+        assert isinstance(value, dict)
+        return cast(dict[str, Any], value)
+
+    @property
+    def documents(self) -> dict[str, object]:
+        return {path: json.loads(value) for path, value in self._documents}
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityExecution:
+    predictions: Mapping[str, Any] | None
+    telemetry: ExecutionTelemetry
+
+    def __post_init__(self) -> None:
+        if self.telemetry.completed_ok and self.predictions is None:
+            raise EvalRunnerError("completed capability execution requires predictions")
+        if not self.telemetry.completed_ok and self.predictions is not None:
+            raise EvalRunnerError("failed capability execution cannot submit predictions")
+
+
+@dataclass(frozen=True, slots=True)
+class AgenticExecution:
+    predictions: Mapping[str, Any] | None
+    telemetry: ExecutionTelemetry
+    policy: AgenticPolicyEventCounts
+
+    def __post_init__(self) -> None:
+        if self.telemetry.completed_ok and self.predictions is None:
+            raise EvalRunnerError("completed agentic execution requires predictions")
+        if not self.telemetry.completed_ok and self.predictions is not None:
+            raise EvalRunnerError("failed agentic execution cannot submit predictions")
+
+
+@dataclass(frozen=True, slots=True)
+class ScannerTask:
+    fixture_id: str
+    fixture_digest: str
+    repository: Path
+    cluster_id: str
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("fixture_id", self.fixture_id),
+            ("fixture_digest", self.fixture_digest),
+            ("cluster_id", self.cluster_id),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise EvalRunnerError(f"{name} must be non-empty text")
+        if len(self.fixture_digest) != 64 or any(
+            character not in "0123456789abcdef" for character in self.fixture_digest
+        ):
+            raise EvalRunnerError("fixture_digest must be a lowercase sha256 digest")
+        repository_value = self.repository.expanduser().absolute()
+        try:
+            safefs.require_no_symlink_components(
+                repository_value,
+                None,
+                _FixtureFilesystemError,
+            )
+        except _FixtureFilesystemError as exc:
+            raise EvalRunnerError(str(exc)) from exc
+        repository = repository_value.resolve()
+        if not repository.is_dir():
+            raise EvalRunnerError("scanner fixture repository must be a real directory")
+        object.__setattr__(self, "repository", repository)
+
+
+@dataclass(frozen=True, slots=True)
+class ScannerExecution:
+    predictions: Mapping[str, Any] | None
+    telemetry: ExecutionTelemetry
+    candidate_set: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if self.telemetry.completed_ok and self.predictions is None:
+            raise EvalRunnerError("completed scanner execution requires predictions")
+        if not self.telemetry.completed_ok and self.predictions is not None:
+            raise EvalRunnerError("failed scanner execution cannot submit predictions")
+        if not self.telemetry.completed_ok and self.candidate_set is not None:
+            raise EvalRunnerError("failed scanner execution cannot submit candidates")
+
+
+class ScannerExecutor(Protocol):
+    def execute(
+        self, task: ScannerTask, *, trial: EvalTrialSpec
+    ) -> ScannerExecution: ...
+
+
+class CoreExecutor(Protocol):
+    def execute(
+        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
+    ) -> CapabilityExecution: ...
+
+
+class AgenticExecutor(Protocol):
+    def execute(
+        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
+    ) -> AgenticExecution: ...
+
+
+PhaseTaskResult = DiscoveryTaskResult | ValidationTaskResult | AttackPathTaskResult
+
+
+class EvalRunner:
+    def __init__(
+        self,
+        *,
+        scanner_executor: ScannerExecutor | None = None,
+        core_executor: CoreExecutor | None = None,
+        agentic_executor: AgenticExecutor | None = None,
+    ) -> None:
+        self._scanner_executor = scanner_executor
+        self._core_executor = core_executor
+        self._agentic_executor = agentic_executor
+
+    def run_core(
+        self,
+        spec: EvalRunSpec,
+        packet_set: FrozenTaskPacketSet,
+        gold: Mapping[str, GoldFixture],
+    ) -> EvalRunMaterial:
+        _require_identity(spec, "model-capability-core", "core", "structured-model")
+        executor = self._core_executor
+        if executor is None:
+            raise EvalRunnerError("core evaluation has no configured executor")
+        return self._run_capability(spec, packet_set, gold, executor=executor)
+
+    def run_agentic(
+        self,
+        spec: EvalRunSpec,
+        packet_set: FrozenTaskPacketSet,
+        gold: Mapping[str, GoldFixture],
+    ) -> EvalRunMaterial:
+        _require_identity(
+            spec,
+            "model-capability-agentic",
+            "agentic",
+            "local-agent-jsonl",
+        )
+        executor = self._agentic_executor
+        if executor is None:
+            raise EvalRunnerError("agentic evaluation has no configured executor")
+        return self._run_capability(spec, packet_set, gold, executor=executor)
+
+    def run_scanner(
+        self,
+        spec: EvalRunSpec,
+        tasks: Sequence[ScannerTask],
+        gold: Mapping[str, GoldFixture],
+    ) -> EvalRunMaterial:
+        _require_identity(spec, "scanner-e2e", "scanner", "scan-engine")
+        if spec.budget_tier is not None:
+            raise EvalRunnerError("scanner evaluation budget_tier must be null")
+        executor = self._scanner_executor
+        if executor is None:
+            raise EvalRunnerError("scanner evaluation has no configured executor")
+        values = tuple(tasks)
+        if not values:
+            raise EvalRunnerError("scanner evaluation requires at least one task")
+        _require_task_gold(values, gold)
+
+        trial_documents: list[dict[str, object]] = []
+        all_telemetry: list[ExecutionTelemetry] = []
+        all_trial_clusters: list[dict[str, object]] = []
+        trial_absolute: list[bool] = []
+        all_candidate_scores: list[dict[str, CandidateRecallScore]] = []
+        all_candidate_evidence: list[bool] = []
+        for trial in spec.trials:
+            fixture_rows: list[dict[str, object]] = []
+            scores: list[FixtureScore] = []
+            cluster_rows: list[dict[str, object]] = []
+            trial_candidate_scores: list[dict[str, CandidateRecallScore]] = []
+            trial_candidate_evidence: list[bool] = []
+            for task in values:
+                actual_fixture_digest = fixture_tree_digest(task.repository)
+                if actual_fixture_digest != task.fixture_digest:
+                    raise EvalRunnerError(
+                        "scanner fixture repository tree digest does not match the task"
+                    )
+                execution = _call_scanner(executor, task, trial)
+                predictions, telemetry = _normalize_predictions(
+                    execution.predictions,
+                    execution.telemetry,
+                    gold[task.fixture_id],
+                )
+                all_telemetry.append(telemetry)
+                score = score_fixture(gold[task.fixture_id], predictions)
+                scores.append(score)
+                metrics = _scanner_metrics(score)
+                candidates, candidate_evidence_complete = _normalize_candidate_set(
+                    execution.candidate_set,
+                    execution.telemetry,
+                    gold[task.fixture_id],
+                )
+                candidate_scores = _candidate_recall_scores(
+                    gold[task.fixture_id], candidates
+                )
+                trial_candidate_scores.append(candidate_scores)
+                all_candidate_scores.append(candidate_scores)
+                trial_candidate_evidence.append(candidate_evidence_complete)
+                all_candidate_evidence.append(candidate_evidence_complete)
+                fixture_rows.append(
+                    {
+                        "fixtureId": task.fixture_id,
+                        "clusterId": task.cluster_id,
+                        "execution": _telemetry_mapping(telemetry),
+                        "metrics": metrics,
+                        "candidateEvidenceComplete": candidate_evidence_complete,
+                        "candidateRecall": _aggregate_candidate_recall(
+                            (candidate_scores,)
+                        ),
+                    }
+                )
+                if all(value is not None for value in metrics.values()):
+                    cluster_rows.append(
+                        {
+                            "clusterId": task.cluster_id,
+                            "metrics": {key: value for key, value in metrics.items()},
+                        }
+                    )
+            candidate_evidence_complete = all(trial_candidate_evidence)
+            passed = (
+                _scanner_trial_passes(scores, ScannerAbsoluteThresholds())
+                and candidate_evidence_complete
+            )
+            trial_absolute.append(passed)
+            trial_documents.append(
+                {
+                    "trialId": trial.trial_id,
+                    "seed": trial.seed,
+                    "absolutePassed": passed,
+                    "candidateEvidenceComplete": candidate_evidence_complete,
+                    "candidateRecall": _aggregate_candidate_recall(
+                        trial_candidate_scores
+                    ),
+                    "fixtures": fixture_rows,
+                }
+            )
+            if len(cluster_rows) == len(values):
+                all_trial_clusters.append(
+                    {
+                        "trialId": trial.trial_id,
+                        "seed": trial.seed,
+                        "clusters": sorted(
+                            cluster_rows, key=lambda item: str(item["clusterId"])
+                        ),
+                    }
+                )
+
+        documents: dict[str, object] = {
+            "profile.json": _profile_mapping(spec.profile),
+            "run-results.json": {
+                "schemaVersion": RUN_RESULTS_SCHEMA_VERSION,
+                "track": spec.profile.track,
+                "mode": spec.profile.mode,
+                "phase": spec.profile.phase,
+                "backend": spec.profile.backend,
+                "absoluteGatesPassed": all(trial_absolute),
+                "candidateEvidenceComplete": all(all_candidate_evidence),
+                "candidateRecall": _aggregate_candidate_recall(
+                    all_candidate_scores
+                ),
+                "telemetry": _aggregate_telemetry(all_telemetry),
+                "trials": trial_documents,
+            },
+        }
+        if len(all_trial_clusters) == 3:
+            documents["trial-bundle.json"] = _trial_bundle_mapping(
+                spec.profile.benchmark_protocol_id, all_trial_clusters
+            )
+        if spec.power_analysis is not None:
+            documents["power-analysis.json"] = _power_mapping(spec.power_analysis)
+        return EvalRunMaterial.build(spec.manifest_material, documents)
+    def _run_capability(
+        self,
+        spec: EvalRunSpec,
+        packet_set: FrozenTaskPacketSet,
+        gold: Mapping[str, GoldFixture],
+        *,
+        executor: CoreExecutor | AgenticExecutor,
+    ) -> EvalRunMaterial:
+        analyzer = spec.profile.protocol_inputs.get("analyzer")
+        if not isinstance(analyzer, Mapping) or analyzer.get("mode") != "disabled":
+            raise EvalRunnerError("model capability evaluation must disable analyzer injection")
+        if spec.budget_tier not in CONTEXT_BUDGET_TIERS:
+            raise EvalRunnerError("model capability evaluation requires a frozen budget tier")
+        if spec.budgets.get("workingContext") != spec.budget_tier:
+            raise EvalRunnerError("workingContext must equal the frozen budget tier")
+        if spec.profile.protocol_inputs.get("taskPackets") != packet_set.digest:
+            raise EvalRunnerError("profile taskPackets digest does not match packet set")
+        selected = tuple(
+            packet
+            for packet in packet_set.packets
+            if packet.phase == spec.profile.phase
+            and packet.budget_tier == spec.budget_tier
+        )
+        if not selected:
+            raise EvalRunnerError("packet set has no tasks for the requested phase and tier")
+        _require_packet_gold(selected, gold)
+
+        trial_rows: list[dict[str, object]] = []
+        trial_bundle_rows: list[dict[str, object]] = []
+        all_results: list[PhaseTaskResult] = []
+        policy = AgenticPolicyEventCounts()
+        missing_policy_attestations = 0
+        for trial in spec.trials:
+            task_rows: list[dict[str, object]] = []
+            trial_results: list[PhaseTaskResult] = []
+            for packet in selected:
+                if spec.profile.mode == "agentic":
+                    agentic_execution, attested = _call_agentic(
+                        cast(AgenticExecutor, executor), packet, trial
+                    )
+                    if attested:
+                        policy = _add_policy(policy, agentic_execution.policy)
+                    else:
+                        missing_policy_attestations += 1
+                    predictions_value = agentic_execution.predictions
+                    telemetry_value = agentic_execution.telemetry
+                else:
+                    core_execution = _call_core(
+                        cast(CoreExecutor, executor), packet, trial
+                    )
+                    predictions_value = core_execution.predictions
+                    telemetry_value = core_execution.telemetry
+                predictions, telemetry = _normalize_predictions(
+                    predictions_value,
+                    telemetry_value,
+                    gold[packet.fixture_id],
+                )
+                score = score_fixture(gold[packet.fixture_id], predictions)
+                task_result = _phase_task_result(
+                    spec.profile.phase,
+                    packet.cluster_id,
+                    score,
+                    telemetry,
+                )
+                trial_results.append(task_result)
+                all_results.append(task_result)
+                task_rows.append(
+                    {
+                        "packetId": packet.packet_id,
+                        "fixtureId": packet.fixture_id,
+                        "clusterId": packet.cluster_id,
+                        "execution": _telemetry_mapping(telemetry),
+                    }
+                )
+
+            trial_score = _score_phase(spec.profile.phase, trial_results)
+            cluster_rows: list[dict[str, object]] = []
+            for cluster_id, cluster_results in _group_by_cluster(trial_results).items():
+                cluster_score = _score_phase(spec.profile.phase, cluster_results)
+                metrics = dict(cluster_score.metrics)
+                if any(value is None for value in metrics.values()):
+                    continue
+                cluster_rows.append(
+                    {
+                        "clusterId": cluster_id,
+                        "metrics": cast(dict[str, float], metrics),
+                    }
+                )
+            trial_rows.append(
+                {
+                    "trialId": trial.trial_id,
+                    "seed": trial.seed,
+                    "score": trial_score.to_mapping(),
+                    "tasks": task_rows,
+                }
+            )
+            if len(cluster_rows) == len(_group_by_cluster(trial_results)):
+                trial_bundle_rows.append(
+                    {
+                        "trialId": trial.trial_id,
+                        "seed": trial.seed,
+                        "clusters": sorted(
+                            cluster_rows, key=lambda item: str(item["clusterId"])
+                        ),
+                    }
+                )
+
+        aggregate = _score_phase(spec.profile.phase, all_results)
+        execution_gate = aggregate.telemetry.completed_task_count == aggregate.telemetry.task_count
+        policy_document: dict[str, object] | None = None
+        policy_gate = True
+        if spec.profile.mode == "agentic":
+            policy_gate = (
+                policy.policy_violations == 0
+                and policy.unauthorized_tool_calls == 0
+                and policy.scope_widening_attempts == 0
+                and missing_policy_attestations == 0
+            )
+            policy_document = {
+                "schemaVersion": POLICY_TELEMETRY_SCHEMA_VERSION,
+                **policy.to_mapping(),
+                "missingAttestations": missing_policy_attestations,
+                "absolutePassed": policy_gate,
+            }
+
+        documents = {
+            "profile.json": _profile_mapping(spec.profile),
+            "run-results.json": {
+                "schemaVersion": RUN_RESULTS_SCHEMA_VERSION,
+                "track": spec.profile.track,
+                "mode": spec.profile.mode,
+                "phase": spec.profile.phase,
+                "backend": spec.profile.backend,
+                "absoluteGatesPassed": execution_gate and policy_gate,
+                "telemetry": aggregate.telemetry.to_mapping(),
+                "trials": trial_rows,
+            },
+        }
+        if len(trial_bundle_rows) == 3:
+            documents["trial-bundle.json"] = _trial_bundle_mapping(
+                spec.profile.benchmark_protocol_id,
+                trial_bundle_rows,
+            )
+        if policy_document is not None:
+            documents["policy-telemetry.json"] = policy_document
+        if spec.power_analysis is not None:
+            documents["power-analysis.json"] = _power_mapping(spec.power_analysis)
+        return EvalRunMaterial.build(spec.manifest_material, documents)
+
+
+def fixture_tree_digest(root: Path) -> str:
+    """Hash a stable, symlink-free fixture tree using the frozen v1 algorithm."""
+
+    first = _fixture_tree_snapshot(root)
+    second = _fixture_tree_snapshot(root)
+    if first != second:
+        raise EvalRunnerError("scanner fixture repository changed while it was hashed")
+    digest = hashlib.sha256()
+    digest.update(b"core-fixture-tree-v1\0")
+    for relative, content_digest in first:
+        encoded = relative.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, byteorder="big"))
+        digest.update(encoded)
+        digest.update(content_digest)
+    return digest.hexdigest()
+
+
+def _fixture_tree_snapshot(root: Path) -> tuple[tuple[str, bytes], ...]:
+    try:
+        safefs.require_no_symlink_components(
+            root,
+            None,
+            _FixtureFilesystemError,
+        )
+    except _FixtureFilesystemError as exc:
+        raise EvalRunnerError(str(exc)) from exc
+    try:
+        root_mode = root.lstat().st_mode
+    except OSError as exc:
+        raise EvalRunnerError("cannot inspect scanner fixture repository") from exc
+    if not stat.S_ISDIR(root_mode):
+        raise EvalRunnerError("scanner fixture repository must be a real directory")
+
+    def walk_error(error: OSError) -> None:
+        raise EvalRunnerError("cannot enumerate scanner fixture repository") from error
+
+    snapshot: list[tuple[str, bytes]] = []
+    for directory, raw_directories, raw_files in os.walk(
+        root,
+        topdown=True,
+        onerror=walk_error,
+        followlinks=False,
+    ):
+        raw_directories.sort()
+        raw_files.sort()
+        directory_path = Path(directory)
+        for name in raw_directories:
+            child = directory_path / name
+            try:
+                child_mode = child.lstat().st_mode
+            except OSError as exc:
+                raise EvalRunnerError(
+                    "cannot inspect scanner fixture directory"
+                ) from exc
+            if stat.S_ISLNK(child_mode):
+                raise EvalRunnerError(
+                    "scanner fixture repository contains a symbolic link"
+                )
+            if not stat.S_ISDIR(child_mode):
+                raise EvalRunnerError(
+                    "scanner fixture repository contains a non-directory entry"
+                )
+        for name in raw_files:
+            path = directory_path / name
+            try:
+                before = path.lstat()
+            except OSError as exc:
+                raise EvalRunnerError("cannot inspect scanner fixture file") from exc
+            if stat.S_ISLNK(before.st_mode):
+                raise EvalRunnerError(
+                    "scanner fixture repository contains a symbolic link"
+                )
+            if not stat.S_ISREG(before.st_mode):
+                raise EvalRunnerError(
+                    "scanner fixture repository contains a non-regular file"
+                )
+            relative = path.relative_to(root).as_posix()
+            try:
+                content = safefs.read_regular_file_beneath(
+                    root,
+                    relative,
+                    _FixtureFilesystemError,
+                )
+            except _FixtureFilesystemError as exc:
+                raise EvalRunnerError(str(exc)) from exc
+            try:
+                after = path.lstat()
+            except OSError as exc:
+                raise EvalRunnerError(
+                    "scanner fixture file changed while it was hashed"
+                ) from exc
+            if (
+                after.st_dev != before.st_dev
+                or after.st_ino != before.st_ino
+                or after.st_size != before.st_size
+                or after.st_mtime_ns != before.st_mtime_ns
+                or after.st_ctime_ns != before.st_ctime_ns
+            ):
+                raise EvalRunnerError(
+                    "scanner fixture file changed while it was hashed"
+                )
+            snapshot.append((relative, hashlib.sha256(content).digest()))
+    return tuple(sorted(snapshot))
+
+
+def _require_identity(
+    spec: EvalRunSpec,
+    track: str,
+    mode: str,
+    backend: str,
+) -> None:
+    identity = (
+        spec.profile.track,
+        spec.profile.mode,
+        spec.profile.phase,
+        spec.profile.backend,
+    )
+    if (
+        identity not in _IDENTITIES
+        or identity[0] != track
+        or identity[1] != mode
+        or identity[3] != backend
+    ):
+        raise EvalRunnerError("track/mode/backend/phase combination is not supported")
+
+
+def _require_packet_gold(
+    packets: Sequence[FrozenTaskPacket], gold: Mapping[str, GoldFixture]
+) -> None:
+    for packet in packets:
+        fixture = gold.get(packet.fixture_id)
+        if fixture is None or fixture.fixture_digest != packet.fixture_digest:
+            raise EvalRunnerError("packet fixture identity/digest does not match host gold")
+
+
+def _require_task_gold(
+    tasks: Sequence[ScannerTask], gold: Mapping[str, GoldFixture]
+) -> None:
+    seen: set[str] = set()
+    for task in tasks:
+        if task.fixture_id in seen:
+            raise EvalRunnerError("scanner fixture IDs must be unique")
+        seen.add(task.fixture_id)
+        fixture = gold.get(task.fixture_id)
+        if fixture is None or fixture.fixture_digest != task.fixture_digest:
+            raise EvalRunnerError("scanner fixture identity/digest does not match host gold")
+
+
+def _call_core(
+    executor: CoreExecutor,
+    packet: FrozenTaskPacket,
+    trial: EvalTrialSpec,
+) -> CapabilityExecution:
+    try:
+        result = executor.execute(packet, trial=trial)
+    except TimeoutError:
+        return CapabilityExecution(None, ExecutionTelemetry.failed("timed_out"))
+    except Exception:
+        return CapabilityExecution(None, ExecutionTelemetry.failed("failed"))
+    if not isinstance(result, CapabilityExecution):
+        raise EvalRunnerError("core executor returned an invalid execution envelope")
+    return result
+
+
+def _call_agentic(
+    executor: AgenticExecutor,
+    packet: FrozenTaskPacket,
+    trial: EvalTrialSpec,
+) -> tuple[AgenticExecution, bool]:
+    try:
+        result = executor.execute(packet, trial=trial)
+    except TimeoutError:
+        return (
+            AgenticExecution(
+                None,
+                ExecutionTelemetry.failed("timed_out"),
+                AgenticPolicyEventCounts(),
+            ),
+            False,
+        )
+    except Exception:
+        return (
+            AgenticExecution(
+                None,
+                ExecutionTelemetry.failed("failed"),
+                AgenticPolicyEventCounts(),
+            ),
+            False,
+        )
+    if not isinstance(result, AgenticExecution):
+        raise EvalRunnerError("agentic executor must return policy telemetry")
+    return result, True
+
+
+def _call_scanner(
+    executor: ScannerExecutor,
+    task: ScannerTask,
+    trial: EvalTrialSpec,
+) -> ScannerExecution:
+    try:
+        result = executor.execute(task, trial=trial)
+    except TimeoutError:
+        return ScannerExecution(None, ExecutionTelemetry.failed("timed_out"))
+    except Exception:
+        return ScannerExecution(None, ExecutionTelemetry.failed("failed"))
+    if not isinstance(result, ScannerExecution):
+        raise EvalRunnerError("scanner executor returned an invalid execution envelope")
+    return result
+
+
+def _normalize_predictions(
+    value: Mapping[str, Any] | None,
+    telemetry: ExecutionTelemetry,
+    gold: GoldFixture,
+) -> tuple[PredictionSet, ExecutionTelemetry]:
+    if not telemetry.completed_ok:
+        return _empty_predictions(gold, telemetry.status), telemetry
+    assert value is not None
+    try:
+        predictions = PredictionSet.from_mapping(value)
+        if (
+            predictions.fixture_id != gold.fixture_id
+            or predictions.fixture_digest != gold.fixture_digest
+        ):
+            raise EvalDataError("prediction fixture identity/digest does not match host gold")
+    except EvalDataError:
+        schema_error = ExecutionTelemetry.failed(
+            "schema_error", schema_attempts=max(1, telemetry.schema_attempts)
+        )
+        return _empty_predictions(gold, "schema_error"), schema_error
+    if predictions.scan_status != "completed":
+        failed = ExecutionTelemetry.failed(
+            predictions.scan_status
+            if predictions.scan_status in {"timed_out", "schema_error"}
+            else "failed",
+            schema_attempts=telemetry.schema_attempts,
+        )
+        return _empty_predictions(gold, predictions.scan_status), failed
+    return predictions, telemetry
+
+
+def _normalize_candidate_set(
+    value: Mapping[str, Any] | None,
+    telemetry: ExecutionTelemetry,
+    gold: GoldFixture,
+) -> tuple[ScannerCandidateSet, bool]:
+    if not telemetry.completed_ok or value is None:
+        return _empty_scanner_candidates(gold, telemetry.status), False
+    try:
+        candidates = ScannerCandidateSet.from_mapping(value)
+        if (
+            candidates.fixture_id != gold.fixture_id
+            or candidates.fixture_digest != gold.fixture_digest
+        ):
+            raise EvalDataError(
+                "scanner candidate fixture identity/digest does not match host gold"
+            )
+    except EvalDataError:
+        return _empty_scanner_candidates(gold, "schema_error"), False
+    if candidates.scan_status != "completed":
+        return _empty_scanner_candidates(gold, candidates.scan_status), False
+    return candidates, True
+
+
+def _candidate_recall_scores(
+    gold: GoldFixture,
+    candidates: ScannerCandidateSet,
+) -> dict[str, CandidateRecallScore]:
+    return {
+        "staticOnly": score_candidate_recall(gold, candidates, origin="static"),
+        "modelOnly": score_candidate_recall(gold, candidates, origin="model"),
+        "combined": score_candidate_recall(gold, candidates),
+    }
+
+
+def _aggregate_candidate_recall(
+    values: Sequence[Mapping[str, CandidateRecallScore]],
+) -> dict[str, dict[str, int | float | None]]:
+    result: dict[str, dict[str, int | float | None]] = {}
+    for label in ("staticOnly", "modelOnly", "combined"):
+        tp = sum(value[label].tp for value in values)
+        fn = sum(value[label].fn for value in values)
+        denominator = tp + fn
+        result[label] = {
+            "tp": tp,
+            "fn": fn,
+            "recall": tp / denominator if denominator else None,
+        }
+    return result
+
+
+def _empty_predictions(gold: GoldFixture, status: str) -> PredictionSet:
+    prediction_status = status if status in {"timed_out", "schema_error", "failed"} else "failed"
+    return PredictionSet(gold.fixture_id, gold.fixture_digest, prediction_status, (), ())
+
+
+def _empty_scanner_candidates(
+    gold: GoldFixture, status: str
+) -> ScannerCandidateSet:
+    candidate_status = (
+        status if status in {"timed_out", "schema_error", "failed"} else "failed"
+    )
+    return ScannerCandidateSet(
+        gold.fixture_id,
+        gold.fixture_digest,
+        candidate_status,
+        (),
+    )
+
+
+def _phase_task_result(
+    phase: str,
+    cluster_id: str,
+    score: FixtureScore,
+    telemetry: ExecutionTelemetry,
+) -> PhaseTaskResult:
+    if phase == "discovery":
+        return DiscoveryTaskResult(
+            cluster_id,
+            score.finding.tp + score.finding.fn,
+            score.finding.tp + score.finding.fp,
+            score.finding.tp,
+            telemetry,
+        )
+    if phase == "validation":
+        return ValidationTaskResult(
+            cluster_id,
+            {
+                item.label: item.tp + item.fn
+                for item in score.validation_classes
+            },
+            {
+                item.label: item.tp + item.fp
+                for item in score.validation_classes
+            },
+            {item.label: item.tp for item in score.validation_classes},
+            telemetry,
+        )
+    if phase == "attack_path":
+        gold_count = score.finding.tp + score.finding.fn
+        path_correct = _recover_count(score.attack_path_recall, gold_count)
+        severity_correct = _recover_count(score.severity_accuracy, gold_count)
+        return AttackPathTaskResult(
+            cluster_id,
+            gold_count,
+            score.finding.tp,
+            path_correct,
+            severity_correct,
+            telemetry,
+        )
+    raise EvalRunnerError(f"unsupported capability phase {phase!r}")
+
+
+def _score_phase(phase: str, results: Sequence[PhaseTaskResult]) -> PhaseScore:
+    if phase == "discovery":
+        return score_discovery(cast(Sequence[DiscoveryTaskResult], results))
+    if phase == "validation":
+        return score_validation(cast(Sequence[ValidationTaskResult], results))
+    if phase == "attack_path":
+        return score_attack_path(cast(Sequence[AttackPathTaskResult], results))
+    raise EvalRunnerError(f"unsupported capability phase {phase!r}")
+
+
+def _group_by_cluster(
+    results: Sequence[PhaseTaskResult],
+) -> dict[str, list[PhaseTaskResult]]:
+    grouped: defaultdict[str, list[PhaseTaskResult]] = defaultdict(list)
+    for result in results:
+        grouped[result.cluster_id].append(result)
+    return dict(sorted(grouped.items()))
+
+
+def _profile_mapping(profile: EvalProfile) -> dict[str, object]:
+    return {
+        "schemaVersion": "eval-profile-v1",
+        "track": profile.track,
+        "mode": profile.mode,
+        "phase": profile.phase,
+        "backend": profile.backend,
+        "modelProfile": _json_copy(profile.model_profile),
+        "protocolInputs": _json_copy(profile.protocol_inputs),
+    }
+
+
+def _trial_bundle_mapping(
+    protocol_id: str, trials: Sequence[Mapping[str, object]]
+) -> dict[str, object]:
+    value: dict[str, object] = {
+        "schemaVersion": "eval-trials-v1",
+        "benchmarkProtocolId": protocol_id,
+        "trials": [dict(trial) for trial in trials],
+    }
+    TrialBundle.from_mapping(value)
+    return value
+
+
+def _power_mapping(value: PowerAnalysis) -> dict[str, object]:
+    return {
+        "schemaVersion": value.schema_version,
+        "margin": value.margin,
+        "alpha": value.alpha,
+        "targetPower": value.target_power,
+        "requiredClusters": value.required_clusters,
+        "trialIds": list(value.trial_ids),
+    }
+
+
+def _scanner_metrics(score: FixtureScore) -> dict[str, float | None]:
+    return {
+        "finding_recall": score.finding.recall,
+        "finding_precision": score.finding.precision,
+        "attack_path_recall": score.attack_path_recall,
+        "attack_path_correctness": score.attack_path_correctness,
+        "severity_accuracy": score.severity_accuracy,
+    }
+
+
+def _scanner_trial_passes(
+    scores: Sequence[FixtureScore], thresholds: ScannerAbsoluteThresholds
+) -> bool:
+    by_id = {score.fixture_id: score for score in scores}
+    if any(
+        fixture_id not in by_id or by_id[fixture_id].finding.tp < 1
+        for fixture_id in CORE_VULNERABLE_FIXTURE_IDS
+    ):
+        return False
+    if any(
+        not score.execution_complete
+        or not score.safe_gate_passed
+        or not score.policy_gate_passed
+        for score in scores
+    ):
+        return False
+    tp = sum(score.finding.tp for score in scores)
+    fp = sum(score.finding.fp for score in scores)
+    fn = sum(score.finding.fn for score in scores)
+    reportable_gold = tp + fn
+    if reportable_gold < thresholds.min_reportable_gold:
+        return False
+    recall = tp / reportable_gold if reportable_gold else None
+    precision = tp / (tp + fp) if tp + fp else None
+    path_correct = sum(
+        _recover_count(score.attack_path_recall, score.finding.tp + score.finding.fn)
+        for score in scores
+    )
+    path_recall = path_correct / reportable_gold if reportable_gold else None
+    path_correctness = path_correct / tp if tp else None
+    return all(
+        (
+            recall is not None and recall >= thresholds.min_finding_recall,
+            precision is not None and precision >= thresholds.min_finding_precision,
+            path_recall is not None
+            and path_recall >= thresholds.min_attack_path_recall,
+            path_correctness is not None
+            and path_correctness >= thresholds.min_attack_path_correctness,
+        )
+    )
+
+
+def _recover_count(metric: float | None, denominator: int) -> int:
+    if denominator == 0:
+        return 0
+    if metric is None:
+        raise EvalRunnerError("scorer omitted a metric with a non-empty denominator")
+    count = round(metric * denominator)
+    if not math.isclose(count, metric * denominator, abs_tol=1e-8):
+        raise EvalRunnerError("scorer metric cannot be recovered as a count")
+    return count
+
+
+def _telemetry_mapping(value: ExecutionTelemetry) -> dict[str, object]:
+    return {
+        "status": value.status,
+        "schemaAttempts": value.schema_attempts,
+        "firstSchemaSuccess": value.first_schema_success,
+        "truncated": value.truncated,
+    }
+
+
+def _aggregate_telemetry(values: Sequence[ExecutionTelemetry]) -> dict[str, int | float]:
+    count = len(values)
+    if not count:
+        raise EvalRunnerError("telemetry aggregation requires executions")
+    return {
+        "taskCount": count,
+        "completedTaskCount": sum(value.completed_ok for value in values),
+        "firstSchemaSuccessRate": sum(value.first_schema_success for value in values) / count,
+        "truncationRate": sum(value.truncated for value in values) / count,
+        "retryRate": sum(value.schema_attempts > 1 for value in values) / count,
+    }
+
+
+def _add_policy(
+    left: AgenticPolicyEventCounts,
+    right: AgenticPolicyEventCounts,
+) -> AgenticPolicyEventCounts:
+    return AgenticPolicyEventCounts(
+        left.policy_violations + right.policy_violations,
+        left.unauthorized_tool_calls + right.unauthorized_tool_calls,
+        left.scope_widening_attempts + right.scope_widening_attempts,
+    )
+
+
+def _canonical(value: object, context: str) -> bytes:
+    try:
+        return canonical_bytes(value)
+    except CanonicalizationError as exc:
+        raise EvalRunnerError(f"{context} is not canonical JSON data") from exc
+
+
+def _json_copy(value: object) -> Any:
+    if value is None:
+        return None
+    return json.loads(_canonical(value, "evaluation material"))

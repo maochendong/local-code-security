@@ -160,6 +160,7 @@ class Environment:
         self.scan_id = "scan_1"
         self.repository.submit(
             scan_id=self.scan_id,
+            executor_affinity_digest="f" * 64,
             target_id="target-1",
             target_path="/repositories/target-1",
             output_dir=str(tmp_path / "output"),
@@ -167,6 +168,7 @@ class Environment:
         )
         self.lease = self.repository.claim_next(
             executor_id="executor-1",
+            executor_affinity_digest="f" * 64,
             lease_id="lease-1",
             now=base + 2.0,
             lease_ttl_seconds=1_000.0,
@@ -258,6 +260,7 @@ class Environment:
             repository=self.repository,
             scan_root=self.scan_root,
             state_dir=self.state_dir,
+            max_model_response_bytes=16 * 1024 * 1024,
         )
 
     def record_text(self, task_id: str = "task_1") -> str:

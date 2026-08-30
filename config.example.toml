@@ -13,6 +13,8 @@ reasoning_mode = "disabled"
 reasoning_request = { chat_template_kwargs = { enable_thinking = false } }
 max_schema_retries = 2
 qualification = "experimental"
+# Exact model identity fields and qualification_bundle are intentionally omitted
+# until a real profile receives a sealed benchmark qualification receipt.
 tokenizer = { type = "conservative", chars_per_token = 3.0, safety_margin = 0.25 }
 
 [models.deepseek_local]
@@ -27,6 +29,8 @@ reasoning_mode = "disabled"
 reasoning_request = { chat_template_kwargs = { enable_thinking = false } }
 max_schema_retries = 2
 qualification = "experimental"
+# Exact model identity fields and qualification_bundle are intentionally omitted
+# until a real profile receives a sealed benchmark qualification receipt.
 tokenizer = { type = "conservative", chars_per_token = 3.0, safety_margin = 0.25 }
 
 [scheduler]
@@ -43,6 +47,17 @@ max_model_calls = 128
 max_agent_tasks = 64
 max_total_input_tokens = 4000000
 
+[limits.deep]
+max_wall_clock_seconds = 86400
+max_model_calls = 512
+max_agent_tasks = 256
+max_total_input_tokens = 16000000
+
+[deep_scan]
+stop_after_no_new = 3
+max_discovery_passes = 12
+stop_after_consecutive_errors = 2
+
 [semgrep]
 command = ["semgrep"]
 expected_version = "1.170.0"
@@ -54,6 +69,12 @@ max_output_bytes = 33554432
 max_file_bytes = 2097152
 max_response_bytes = 16777216
 allowed_tokenizer_hosts = ["127.0.0.1", "localhost", "::1"]
+
+[mcp]
+# Public MCP starts scans only below one of these resolved local directories.
+allowed_repository_roots = ["~/src"]
+max_wait_timeout_ms = 30000
+event_page_limit = 256
 
 [agents.local]
 command = ["code-security-agent-jsonl"]

@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Final
 
 from code_security.domain.coverage import BASELINE_RISK_SURFACES
+from code_security.domain.errors import DomainError
+from code_security.domain.identity import StrongCandidateIdentity, finding_fingerprint
 from code_security.domain.models import (
     canonical_relative_path,
     digest_components,
@@ -25,7 +27,7 @@ from code_security.domain.states import (
     require_phase_transition,
 )
 
-MIGRATION_VERSION: Final = 2
+MIGRATION_VERSION: Final = 6
 REQUIRED_ARTIFACT_KINDS: Final = frozenset({"manifest", "findings", "coverage", "report", "sarif"})
 
 
@@ -51,6 +53,9 @@ class ScanRecord:
     executor_id: str | None
     lease_expires_at: float | None
     terminal_reason: str | None
+    requested_by: str | None = None
+    submission_session_id: str | None = None
+    executor_affinity_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +68,7 @@ class ScanContext:
     scope: str
     recipe: Mapping[str, Any]
     resource_budget: Mapping[str, Any]
+    executor_affinity_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +90,15 @@ class ScanEvent:
     payload: Mapping[str, Any]
     created_at: float
     is_terminal: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ScanEventPage:
+    scan_id: str
+    status: ScanStatus
+    events: tuple[ScanEvent, ...]
+    global_latest_seq: int
+    has_more: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +247,62 @@ class StoredCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class FindingProjectionEntry:
+    finding_id: str
+    fingerprint: str
+    rule_id: str
+    identity_anchor: str
+    instance_discriminator: str
+    occurrence_id: str
+    candidate_id: str
+    title: str
+    summary: str
+    severity: str
+    confidence: float
+
+
+@dataclass(frozen=True, slots=True)
+class FindingRecord:
+    finding_id: str
+    fingerprint: str
+    rule_id: str
+    identity_anchor: str
+    instance_discriminator: str
+    first_seen_at: float
+    last_seen_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class FindingOccurrenceRecord:
+    occurrence_id: str
+    finding_id: str
+    scan_id: str
+    candidate_id: str
+    provisional: bool
+    title: str
+    summary: str
+    severity: str
+    confidence: float
+
+
+@dataclass(frozen=True, slots=True)
+class ScanPassRecord:
+    pass_id: str
+    scan_id: str
+    pass_index: int
+    focus: str
+    input_size: int
+    candidates_before: int
+    candidates_after: int
+    new_candidates: int
+    prompt_digest: str | None
+    status: str
+    error_code: str | None
+    started_at: float | None
+    completed_at: float | None
+
+
+@dataclass(frozen=True, slots=True)
 class ModelCallEntry:
     call_id: str
     phase: ScanPhase
@@ -241,6 +312,10 @@ class ModelCallEntry:
     context_window: int
     working_context: int
     estimated_input_tokens: int
+    request_count: int
+    measured_input_tokens: int
+    measured_output_tokens: int
+    usage_unavailable_count: int
     usage_available: bool
     input_tokens: int | None
     output_tokens: int | None
@@ -888,9 +963,192 @@ _MIGRATION_2: tuple[str, ...] = (
     "CREATE INDEX agent_submissions_scan_idx ON agent_submissions(scan_id, status)",
 )
 
+_MIGRATION_3: tuple[str, ...] = (
+    "ALTER TABLE scan_progress ADD COLUMN consecutive_errors INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE scan_progress ADD COLUMN current_focus TEXT",
+    "ALTER TABLE scan_progress ADD COLUMN deep_stop_reason TEXT",
+    "CREATE INDEX scan_passes_scan_idx ON scan_passes(scan_id, pass_index)",
+    """
+    CREATE TRIGGER scan_contract_inventory_guard
+    BEFORE UPDATE OF status ON scans
+    WHEN NEW.status IN ('completed','completed_partial') AND NEW.snapshot_digest IS NULL
+    BEGIN
+      SELECT RAISE(ABORT, 'formal contract requires a recorded inventory snapshot');
+    END
+    """,
+)
+
+_MIGRATION_4: tuple[str, ...] = (
+    "ALTER TABLE scans ADD COLUMN executor_affinity_digest TEXT",
+    """
+    CREATE INDEX scans_affinity_queue_idx
+    ON scans(status, executor_affinity_digest, queued_at, scan_id)
+    """,
+    """
+    INSERT INTO scan_events(
+      scan_id,seq,event_type,phase,payload_json,created_at,is_terminal
+    )
+    SELECT legacy.scan_id,
+      (SELECT COALESCE(MAX(existing.seq),0)+1
+       FROM scan_events AS existing WHERE existing.scan_id=legacy.scan_id),
+      'scan.executor_affinity_unavailable',legacy.phase,
+      '{"reason":"executor_affinity_unavailable"}',legacy.updated_at,0
+    FROM scans AS legacy
+    WHERE legacy.status IN ('queued','running')
+      AND legacy.executor_affinity_digest IS NULL
+    """,
+)
+
+_MIGRATION_5: tuple[str, ...] = (
+    """
+    ALTER TABLE scan_progress
+    ADD COLUMN findings_projected INTEGER NOT NULL DEFAULT 0
+      CHECK(findings_projected IN (0,1))
+    """,
+    """
+    CREATE INDEX finding_occurrences_scan_finding_idx
+    ON finding_occurrences(scan_id,finding_id,provisional)
+    """,
+    """
+    CREATE TRIGGER finding_canonical_identity_immutable
+    BEFORE UPDATE OF finding_id,fingerprint,rule_id,identity_anchor,instance_discriminator
+    ON findings
+    BEGIN
+      SELECT RAISE(ABORT, 'canonical finding identity is immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER finding_seen_window_monotonic
+    BEFORE UPDATE OF first_seen_at,last_seen_at ON findings
+    WHEN NEW.first_seen_at>OLD.first_seen_at
+      OR NEW.last_seen_at<OLD.last_seen_at
+      OR NEW.first_seen_at>NEW.last_seen_at
+    BEGIN
+      SELECT RAISE(ABORT, 'finding seen window must expand monotonically');
+    END
+    """,
+    """
+    CREATE TRIGGER scan_contract_finding_projection_guard
+    BEFORE UPDATE OF status ON scans
+    WHEN NEW.status IN ('completed','completed_partial') AND (
+      COALESCE((SELECT findings_projected FROM scan_progress
+                WHERE scan_id=NEW.scan_id),0) <> 1
+      OR (SELECT findings_total FROM scan_progress
+          WHERE scan_id=NEW.scan_id) <>
+         (SELECT COUNT(*) FROM finding_occurrences
+          WHERE scan_id=NEW.scan_id)
+      OR EXISTS(
+           SELECT 1 FROM finding_occurrences
+           WHERE scan_id=NEW.scan_id AND provisional<>0
+         )
+      OR EXISTS(
+           SELECT 1
+           FROM candidates AS candidate
+           JOIN candidate_validations AS validation
+             ON validation.scan_id=candidate.scan_id
+            AND validation.candidate_id=candidate.candidate_id
+           JOIN candidate_attack_paths AS attack_path
+             ON attack_path.scan_id=candidate.scan_id
+            AND attack_path.candidate_id=candidate.candidate_id
+           LEFT JOIN finding_occurrences AS occurrence
+             ON occurrence.scan_id=candidate.scan_id
+            AND occurrence.candidate_id=candidate.candidate_id
+           WHERE candidate.scan_id=NEW.scan_id
+             AND validation.disposition='reportable'
+             AND attack_path.decision='reportable'
+             AND occurrence.occurrence_id IS NULL
+         )
+      OR EXISTS(
+           SELECT 1
+           FROM finding_occurrences AS occurrence
+           LEFT JOIN candidates AS candidate
+             ON candidate.scan_id=occurrence.scan_id
+            AND candidate.candidate_id=occurrence.candidate_id
+           LEFT JOIN candidate_validations AS validation
+             ON validation.scan_id=occurrence.scan_id
+            AND validation.candidate_id=occurrence.candidate_id
+           LEFT JOIN candidate_attack_paths AS attack_path
+             ON attack_path.scan_id=occurrence.scan_id
+            AND attack_path.candidate_id=occurrence.candidate_id
+           LEFT JOIN findings AS finding
+             ON finding.finding_id=occurrence.finding_id
+           WHERE occurrence.scan_id=NEW.scan_id AND (
+             candidate.candidate_id IS NULL
+             OR validation.disposition IS NOT 'reportable'
+             OR attack_path.decision IS NOT 'reportable'
+             OR finding.finding_id IS NULL
+             OR LENGTH(finding.fingerprint)<>75
+             OR finding.finding_id IS NOT
+                ('finding_' || SUBSTR(finding.fingerprint,12,24))
+             OR finding.rule_id IS NOT candidate.family_id
+             OR finding.identity_anchor IS NOT candidate.stable_key
+             OR finding.instance_discriminator IS NOT candidate.instance_discriminator
+             OR occurrence.title IS NOT candidate.title
+             OR occurrence.summary IS NOT candidate.impact
+             OR occurrence.severity IS NOT attack_path.severity
+             OR occurrence.confidence IS NOT validation.confidence
+           )
+         )
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'finding projection invariants are not satisfied');
+    END
+    """,
+)
+
+_MIGRATION_6: tuple[str, ...] = (
+    """
+    ALTER TABLE model_calls
+    ADD COLUMN request_count INTEGER NOT NULL DEFAULT 1
+      CHECK(request_count >= 0)
+    """,
+    """
+    ALTER TABLE model_calls
+    ADD COLUMN measured_input_tokens INTEGER NOT NULL DEFAULT 0
+      CHECK(measured_input_tokens >= 0)
+    """,
+    """
+    ALTER TABLE model_calls
+    ADD COLUMN measured_output_tokens INTEGER NOT NULL DEFAULT 0
+      CHECK(measured_output_tokens >= 0)
+    """,
+    """
+    ALTER TABLE model_calls
+    ADD COLUMN usage_unavailable_count INTEGER NOT NULL DEFAULT 0
+      CHECK(usage_unavailable_count >= 0 AND usage_unavailable_count <= request_count)
+    """,
+    """
+    UPDATE model_calls
+    SET request_count=schema_attempts,
+        measured_input_tokens=COALESCE(input_tokens,0),
+        measured_output_tokens=COALESCE(output_tokens,0),
+        usage_unavailable_count=
+          CASE WHEN usage_available=1 THEN 0 ELSE schema_attempts END
+    """,
+    """
+    UPDATE scan_progress
+    SET model_calls=COALESCE(
+          (SELECT SUM(model_call.request_count)
+           FROM model_calls AS model_call
+           WHERE model_call.scan_id=scan_progress.scan_id),0),
+        measured_input_tokens=COALESCE(
+          (SELECT SUM(model_call.measured_input_tokens)
+           FROM model_calls AS model_call
+           WHERE model_call.scan_id=scan_progress.scan_id),0),
+        input_usage_unavailable_calls=COALESCE(
+          (SELECT SUM(model_call.usage_unavailable_count)
+           FROM model_calls AS model_call
+           WHERE model_call.scan_id=scan_progress.scan_id),0)
+    """,
+)
+
 _MIGRATIONS: Final = (
     ("m1-active-ledger", _MIGRATION_1),
     ("m2-agent-ledger", _MIGRATION_2),
+    ("m3-deep-and-public-mcp", _MIGRATION_3),
+    ("m4-executor-affinity", _MIGRATION_4),
+    ("m5-authoritative-findings", _MIGRATION_5),
+    ("m6-authoritative-model-usage", _MIGRATION_6),
 )
 
 
@@ -952,6 +1210,7 @@ class SQLiteScanRepository:
         target_id: str,
         target_path: str,
         output_dir: str,
+        executor_affinity_digest: str,
         now: float,
         display_name: str | None = None,
         mode: str = "standard",
@@ -966,6 +1225,7 @@ class SQLiteScanRepository:
             raise ValueError("mode must be standard or deep")
         _require_identifier("scan_id", scan_id)
         _require_identifier("target_id", target_id)
+        executor_affinity_digest = require_sha256(executor_affinity_digest)
         with self._transaction() as connection:
             existing_target = connection.execute(
                 "SELECT canonical_path FROM security_targets WHERE target_id=?",
@@ -988,9 +1248,10 @@ class SQLiteScanRepository:
                 """
                 INSERT INTO scans(
                   scan_id,target_id,mode,status,phase,scope,output_dir,recipe_json,
-                  resource_budget_json,priority,requested_by,submission_session_id,
+                  resource_budget_json,executor_affinity_digest,priority,
+                  requested_by,submission_session_id,
                   queued_at,created_at,updated_at
-                ) VALUES(?,?,?,'queued','queued',?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,'queued','queued',?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     scan_id,
@@ -1000,6 +1261,7 @@ class SQLiteScanRepository:
                     output_dir,
                     _json(recipe or {}),
                     _json(resource_budget or {}),
+                    executor_affinity_digest,
                     priority,
                     requested_by,
                     submission_session_id,
@@ -1042,7 +1304,7 @@ class SQLiteScanRepository:
                 """
                 SELECT scans.scan_id,scans.target_id,targets.canonical_path AS target_path,
                   scans.output_dir,scans.mode,scans.scope,scans.recipe_json,
-                  scans.resource_budget_json
+                  scans.resource_budget_json,scans.executor_affinity_digest
                 FROM scans
                 JOIN security_targets AS targets ON targets.target_id=scans.target_id
                 WHERE scans.scan_id=?
@@ -1064,6 +1326,7 @@ class SQLiteScanRepository:
             scope=row["scope"],
             recipe=recipe,
             resource_budget=resource_budget,
+            executor_affinity_digest=row["executor_affinity_digest"],
         )
 
     def schema_version(self) -> int:
@@ -1392,6 +1655,311 @@ class SQLiteScanRepository:
         with self._connection() as connection:
             return self._file_chunks_locked(connection, scan_id)
 
+    def begin_scan_pass(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        pass_id: str,
+        pass_index: int,
+        focus: str,
+        input_size: int,
+        prompt_digest: str | None,
+        now: float,
+    ) -> ScanPassRecord | None:
+        """Begin one contiguous, serial Deep discovery pass under the holder fence."""
+
+        _require_identifier("pass_id", pass_id)
+        _require_positive_integer("pass_index", pass_index)
+        focus = _required_text("scan pass focus", focus)
+        _require_nonnegative_integer("scan pass input_size", input_size)
+        prompt_digest = None if prompt_digest is None else require_sha256(prompt_digest)
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase.DISCOVERY,),
+            )
+            if phase is None:
+                return None
+            scan = connection.execute(
+                "SELECT mode FROM scans WHERE scan_id=?", (scan_id,)
+            ).fetchone()
+            if scan is None or scan["mode"] != "deep":
+                raise RepositoryError("scan passes are only valid for Deep scans")
+            existing = connection.execute(
+                "SELECT * FROM scan_passes WHERE pass_id=?", (pass_id,)
+            ).fetchone()
+            if existing is not None:
+                record = _scan_pass_from_row(existing)
+                if (
+                    record.scan_id != scan_id
+                    or record.pass_index != pass_index
+                    or record.focus != focus
+                    or record.input_size != input_size
+                    or record.prompt_digest != prompt_digest
+                ):
+                    raise RepositoryError("scan pass replay conflicts with accepted input")
+                return record
+            open_pass = connection.execute(
+                "SELECT pass_id FROM scan_passes WHERE scan_id=? AND status='running'",
+                (scan_id,),
+            ).fetchone()
+            if open_pass is not None:
+                raise RepositoryError("another Deep scan pass is already running")
+            last = connection.execute(
+                "SELECT MAX(pass_index) AS value FROM scan_passes WHERE scan_id=?",
+                (scan_id,),
+            ).fetchone()
+            expected = int(last["value"] or 0) + 1
+            if pass_index != expected:
+                raise RepositoryError("Deep scan pass indexes must be contiguous")
+            candidates_before = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM candidates WHERE scan_id=?", (scan_id,)
+                ).fetchone()[0]
+            )
+            connection.execute(
+                """
+                INSERT INTO scan_passes(
+                  pass_id,scan_id,pass_index,focus,input_size,candidates_before,
+                  candidates_after,new_candidates,prompt_digest,status,error_code,
+                  started_at,completed_at
+                ) VALUES(?,?,?,?,?,?,?,0,?,'running',NULL,?,NULL)
+                """,
+                (
+                    pass_id,
+                    scan_id,
+                    pass_index,
+                    focus,
+                    input_size,
+                    candidates_before,
+                    candidates_before,
+                    prompt_digest,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE scan_progress
+                SET current_pass=?,current_focus=?,updated_at=? WHERE scan_id=?
+                """,
+                (pass_index, focus, now, scan_id),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="scan.pass_started",
+                phase=phase,
+                payload={"passId": pass_id, "passIndex": pass_index, "focus": focus},
+                now=now,
+            )
+            row = connection.execute(
+                "SELECT * FROM scan_passes WHERE pass_id=?", (pass_id,)
+            ).fetchone()
+            assert row is not None
+            return _scan_pass_from_row(row)
+
+    def complete_scan_pass(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        pass_id: str,
+        now: float,
+        stop_reason: str | None = None,
+    ) -> ScanPassRecord | None:
+        stop_reason = _optional_text("deep stop reason", stop_reason)
+        return self._finish_scan_pass(
+            scan_id=scan_id,
+            lease_id=lease_id,
+            generation=generation,
+            pass_id=pass_id,
+            status="completed",
+            error_code=None,
+            increment_errors=False,
+            update_no_new=True,
+            deep_stop_reason=stop_reason,
+            now=now,
+        )
+
+    def fail_scan_pass(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        pass_id: str,
+        error_code: str,
+        now: float,
+        stop_reason: str | None = None,
+    ) -> ScanPassRecord | None:
+        error_code = _required_text("scan pass error_code", error_code)
+        stop_reason = _optional_text("deep stop reason", stop_reason)
+        return self._finish_scan_pass(
+            scan_id=scan_id,
+            lease_id=lease_id,
+            generation=generation,
+            pass_id=pass_id,
+            status="failed",
+            error_code=error_code,
+            increment_errors=True,
+            update_no_new=False,
+            deep_stop_reason=stop_reason,
+            now=now,
+        )
+
+    def stop_scan_pass(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        pass_id: str,
+        reason: str,
+        now: float,
+    ) -> ScanPassRecord | None:
+        reason = _required_text("scan pass stop reason", reason)
+        return self._finish_scan_pass(
+            scan_id=scan_id,
+            lease_id=lease_id,
+            generation=generation,
+            pass_id=pass_id,
+            status="budget_stopped",
+            error_code=reason,
+            increment_errors=False,
+            update_no_new=False,
+            deep_stop_reason=reason,
+            now=now,
+        )
+
+    def scan_passes(self, scan_id: str) -> tuple[ScanPassRecord, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM scan_passes WHERE scan_id=? ORDER BY pass_index",
+                (scan_id,),
+            ).fetchall()
+        return tuple(_scan_pass_from_row(row) for row in rows)
+
+    def _finish_scan_pass(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        pass_id: str,
+        status: str,
+        error_code: str | None,
+        increment_errors: bool,
+        update_no_new: bool,
+        deep_stop_reason: str | None,
+        now: float,
+    ) -> ScanPassRecord | None:
+        _require_identifier("pass_id", pass_id)
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase.DISCOVERY,),
+            )
+            if phase is None:
+                return None
+            row = connection.execute(
+                "SELECT * FROM scan_passes WHERE pass_id=? AND scan_id=?",
+                (pass_id, scan_id),
+            ).fetchone()
+            if row is None:
+                raise RepositoryError("Deep scan pass is unknown")
+            existing = _scan_pass_from_row(row)
+            if existing.status != "running":
+                if existing.status == status and existing.error_code == error_code:
+                    return existing
+                raise RepositoryError("Deep scan pass already has a conflicting terminal result")
+            candidates_after = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM candidates WHERE scan_id=?", (scan_id,)
+                ).fetchone()[0]
+            )
+            if candidates_after < existing.candidates_before:
+                raise RepositoryError("candidate ledger shrank during a Deep scan pass")
+            new_candidates = candidates_after - existing.candidates_before
+            connection.execute(
+                """
+                UPDATE scan_passes
+                SET candidates_after=?,new_candidates=?,status=?,error_code=?,completed_at=?
+                WHERE pass_id=? AND scan_id=? AND status='running'
+                """,
+                (
+                    candidates_after,
+                    new_candidates,
+                    status,
+                    error_code,
+                    now,
+                    pass_id,
+                    scan_id,
+                ),
+            )
+            if update_no_new:
+                connection.execute(
+                    """
+                    UPDATE scan_progress SET
+                      no_new_streak=CASE WHEN ?>0 THEN 0 ELSE no_new_streak+1 END,
+                      consecutive_errors=0,
+                      deep_stop_reason=COALESCE(?,deep_stop_reason),updated_at=?
+                    WHERE scan_id=?
+                    """,
+                    (new_candidates, deep_stop_reason, now, scan_id),
+                )
+            elif increment_errors:
+                connection.execute(
+                    """
+                    UPDATE scan_progress SET consecutive_errors=consecutive_errors+1,
+                      deep_stop_reason=COALESCE(?,deep_stop_reason),updated_at=?
+                    WHERE scan_id=?
+                    """,
+                    (deep_stop_reason, now, scan_id),
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE scan_progress SET deep_stop_reason=?,updated_at=? WHERE scan_id=?
+                    """,
+                    (deep_stop_reason, now, scan_id),
+                )
+            event_type = {
+                "completed": "scan.pass_completed",
+                "failed": "scan.pass_failed",
+                "budget_stopped": "scan.pass_stopped",
+            }[status]
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type=event_type,
+                phase=phase,
+                payload={
+                    "passId": pass_id,
+                    "passIndex": existing.pass_index,
+                    "focus": existing.focus,
+                    "newCandidates": new_candidates,
+                    "errorCode": error_code,
+                    "stopReason": deep_stop_reason,
+                },
+                now=now,
+            )
+            updated = connection.execute(
+                "SELECT * FROM scan_passes WHERE pass_id=?", (pass_id,)
+            ).fetchone()
+            assert updated is not None
+            return _scan_pass_from_row(updated)
+
     def record_candidate(
         self,
         *,
@@ -1599,6 +2167,11 @@ class SQLiteScanRepository:
     ) -> bool:
         validation = _validation_entry(validation)
         _require_identifier("candidate_id", candidate_id)
+        allowed_phases = (
+            (ScanPhase.VALIDATION, ScanPhase.ATTACK_PATH, ScanPhase.COVERAGE)
+            if validation.disposition == "deferred"
+            else (ScanPhase.VALIDATION,)
+        )
         with self._transaction(durable=True) as connection:
             phase = self._holder_phase(
                 connection,
@@ -1606,7 +2179,7 @@ class SQLiteScanRepository:
                 lease_id=lease_id,
                 generation=generation,
                 now=now,
-                allowed_phases=(ScanPhase.VALIDATION,),
+                allowed_phases=allowed_phases,
             )
             if phase is None:
                 return False
@@ -1901,6 +2474,226 @@ class SQLiteScanRepository:
             for row in candidate_rows
         )
 
+    def project_findings(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        findings: Sequence[FindingProjectionEntry],
+        now: float,
+    ) -> bool:
+        """Stage the exact host-canonical finding set under the finalization fence.
+
+        Occurrences remain provisional until ``seal`` commits the artifact set and
+        terminal status in the same transaction. A cancel that wins that race can
+        therefore leave auditable rows, but can never publish them as findings.
+        """
+
+        projected = _finding_projection_entries(findings, scan_id=scan_id)
+        with self._transaction(durable=True) as connection:
+            phase = self._holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase.FINALIZATION,),
+            )
+            if phase is None:
+                return False
+            progress = connection.execute(
+                "SELECT findings_projected FROM scan_progress WHERE scan_id=?",
+                (scan_id,),
+            ).fetchone()
+            if progress is None:
+                raise RepositoryError("scan has no progress ledger")
+            existing = self._finding_projections_locked(connection, scan_id=scan_id)
+            if bool(progress["findings_projected"]):
+                if existing != projected:
+                    raise RepositoryError("scan already has a conflicting finding projection")
+                return True
+            if existing:
+                raise RepositoryError("uncommitted finding occurrences already exist")
+
+            expected = self._expected_finding_projections_locked(
+                connection, scan_id=scan_id
+            )
+            if projected != expected:
+                raise RepositoryError(
+                    "finding projection does not match the canonical reportable candidate set"
+                )
+
+            for item in projected:
+                global_row = connection.execute(
+                    """
+                    SELECT * FROM findings WHERE finding_id=? OR fingerprint=?
+                    """,
+                    (item.finding_id, item.fingerprint),
+                ).fetchone()
+                if global_row is None:
+                    connection.execute(
+                        """
+                        INSERT INTO findings(
+                          finding_id,fingerprint,rule_id,identity_anchor,
+                          instance_discriminator,first_seen_at,last_seen_at
+                        ) VALUES(?,?,?,?,?,?,?)
+                        """,
+                        (
+                            item.finding_id,
+                            item.fingerprint,
+                            item.rule_id,
+                            item.identity_anchor,
+                            item.instance_discriminator,
+                            now,
+                            now,
+                        ),
+                    )
+                else:
+                    persisted = _finding_record_from_row(global_row)
+                    if (
+                        persisted.finding_id != item.finding_id
+                        or persisted.fingerprint != item.fingerprint
+                        or persisted.rule_id != item.rule_id
+                        or persisted.identity_anchor != item.identity_anchor
+                        or persisted.instance_discriminator
+                        != item.instance_discriminator
+                    ):
+                        raise RepositoryError(
+                            "finding fingerprint already has conflicting canonical identity"
+                        )
+                    connection.execute(
+                        """
+                        UPDATE findings
+                        SET first_seen_at=MIN(first_seen_at,?),
+                            last_seen_at=MAX(last_seen_at,?)
+                        WHERE finding_id=?
+                        """,
+                        (now, now, item.finding_id),
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO finding_occurrences(
+                      occurrence_id,finding_id,scan_id,candidate_id,provisional,
+                      title,summary,severity,confidence
+                    ) VALUES(?,?,?,?,1,?,?,?,?)
+                    """,
+                    (
+                        item.occurrence_id,
+                        item.finding_id,
+                        scan_id,
+                        item.candidate_id,
+                        item.title,
+                        item.summary,
+                        item.severity,
+                        item.confidence,
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE scan_progress
+                SET findings_total=?,findings_projected=1,updated_at=?
+                WHERE scan_id=?
+                """,
+                (len(projected), now, scan_id),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="findings.projected",
+                phase=phase,
+                payload={"findingsTotal": len(projected), "provisional": True},
+                now=now,
+            )
+            return True
+
+    def finding_record(self, finding_id: str) -> FindingRecord:
+        _require_identifier("finding_id", finding_id)
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM findings WHERE finding_id=?", (finding_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(finding_id)
+        return _finding_record_from_row(row)
+
+    def finding_occurrences(self, scan_id: str) -> tuple[FindingOccurrenceRecord, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM finding_occurrences
+                WHERE scan_id=? ORDER BY candidate_id,occurrence_id
+                """,
+                (scan_id,),
+            ).fetchall()
+        return tuple(_finding_occurrence_from_row(row) for row in rows)
+
+    @staticmethod
+    def _finding_projections_locked(
+        connection: sqlite3.Connection, *, scan_id: str
+    ) -> tuple[FindingProjectionEntry, ...]:
+        rows = connection.execute(
+            """
+            SELECT occurrence.occurrence_id,occurrence.candidate_id,
+              occurrence.title,occurrence.summary,occurrence.severity,
+              occurrence.confidence,finding.finding_id,finding.fingerprint,
+              finding.rule_id,finding.identity_anchor,finding.instance_discriminator
+            FROM finding_occurrences AS occurrence
+            JOIN findings AS finding ON finding.finding_id=occurrence.finding_id
+            WHERE occurrence.scan_id=?
+            ORDER BY occurrence.candidate_id,occurrence.occurrence_id
+            """,
+            (scan_id,),
+        ).fetchall()
+        return tuple(_finding_projection_from_row(row) for row in rows)
+
+    @staticmethod
+    def _expected_finding_projections_locked(
+        connection: sqlite3.Connection, *, scan_id: str
+    ) -> tuple[FindingProjectionEntry, ...]:
+        incomplete = connection.execute(
+            """
+            SELECT candidate.candidate_id
+            FROM candidates AS candidate
+            JOIN candidate_validations AS validation
+              ON validation.scan_id=candidate.scan_id
+             AND validation.candidate_id=candidate.candidate_id
+            LEFT JOIN candidate_attack_paths AS attack_path
+              ON attack_path.scan_id=candidate.scan_id
+             AND attack_path.candidate_id=candidate.candidate_id
+            WHERE candidate.scan_id=? AND validation.disposition='reportable'
+              AND attack_path.candidate_id IS NULL
+            LIMIT 1
+            """,
+            (scan_id,),
+        ).fetchone()
+        if incomplete is not None:
+            raise RepositoryError("reportable candidate has no complete attack path")
+        rows = connection.execute(
+            """
+            SELECT candidate.*,validation.confidence,
+              attack_path.severity,attack_path.decision
+            FROM candidates AS candidate
+            JOIN candidate_validations AS validation
+              ON validation.scan_id=candidate.scan_id
+             AND validation.candidate_id=candidate.candidate_id
+            JOIN candidate_attack_paths AS attack_path
+              ON attack_path.scan_id=candidate.scan_id
+             AND attack_path.candidate_id=candidate.candidate_id
+            WHERE candidate.scan_id=?
+              AND validation.disposition='reportable'
+              AND attack_path.decision='reportable'
+            ORDER BY candidate.candidate_id
+            """,
+            (scan_id,),
+        ).fetchall()
+        return tuple(
+            _canonical_projection_from_candidate_row(
+                connection, scan_id=scan_id, row=row
+            )
+            for row in rows
+        )
+
     def record_model_call(
         self,
         *,
@@ -1944,10 +2737,12 @@ class SQLiteScanRepository:
                 INSERT INTO model_calls(
                   scan_id,call_id,phase,schema_name,pass_index,candidate_id,provider,
                   model,context_window,working_context,estimated_input_tokens,
+                  request_count,measured_input_tokens,measured_output_tokens,
+                  usage_unavailable_count,
                   input_tokens,output_tokens,usage_available,duration_seconds,
                   finish_reason,schema_attempts,request_digest,response_digest,status,
                   error_code,created_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     scan_id,
@@ -1961,6 +2756,10 @@ class SQLiteScanRepository:
                     entry.context_window,
                     entry.working_context,
                     entry.estimated_input_tokens,
+                    entry.request_count,
+                    entry.measured_input_tokens,
+                    entry.measured_output_tokens,
+                    entry.usage_unavailable_count,
                     entry.input_tokens,
                     entry.output_tokens,
                     int(entry.usage_available),
@@ -1977,15 +2776,16 @@ class SQLiteScanRepository:
             connection.execute(
                 """
                 UPDATE scan_progress SET
-                  model_calls=model_calls+1,
+                  model_calls=model_calls+?,
                   measured_input_tokens=measured_input_tokens+?,
                   input_usage_unavailable_calls=input_usage_unavailable_calls+?,
                   updated_at=?
                 WHERE scan_id=?
                 """,
                 (
-                    entry.input_tokens if entry.usage_available else 0,
-                    int(not entry.usage_available),
+                    entry.request_count,
+                    entry.measured_input_tokens,
+                    entry.usage_unavailable_count,
                     now,
                     scan_id,
                 ),
@@ -1999,6 +2799,7 @@ class SQLiteScanRepository:
                     "callId": entry.call_id,
                     "status": entry.status,
                     "usageAvailable": entry.usage_available,
+                    "requestCount": entry.request_count,
                 },
                 now=now,
             )
@@ -2012,7 +2813,7 @@ class SQLiteScanRepository:
             ).fetchall()
         return tuple(_model_call_from_row(row) for row in rows)
 
-    def scan_progress(self, scan_id: str) -> Mapping[str, int | float]:
+    def scan_progress(self, scan_id: str) -> Mapping[str, int | float | str | None]:
         with self._connection() as connection:
             row = connection.execute(
                 "SELECT * FROM scan_progress WHERE scan_id=?", (scan_id,)
@@ -2026,8 +2827,10 @@ class SQLiteScanRepository:
             "candidates_total",
             "validations_total",
             "findings_total",
+            "findings_projected",
             "current_pass",
             "no_new_streak",
+            "consecutive_errors",
             "model_calls",
             "agent_tasks",
             "measured_input_tokens",
@@ -2036,6 +2839,8 @@ class SQLiteScanRepository:
         return {
             **{key: int(row[key]) for key in integer_fields},
             "wall_clock_seconds": float(row["wall_clock_seconds"]),
+            "current_focus": row["current_focus"],
+            "deep_stop_reason": row["deep_stop_reason"],
         }
 
     def begin_agent_task(
@@ -2479,7 +3284,7 @@ class SQLiteScanRepository:
                     """,
                     (AgentTaskStatus.ABANDONED.value, task_id),
                 )
-                self._append_event(
+                self._append_event_if_nonterminal_locked(
                     connection,
                     scan_id=scan_id,
                     event_type="agent.submission_abandoned",
@@ -2545,7 +3350,7 @@ class SQLiteScanRepository:
                     """,
                     (AgentTaskStatus.ABANDONED.value, row["task_id"]),
                 )
-                self._append_event(
+                self._append_event_if_nonterminal_locked(
                     connection,
                     scan_id=scan_id,
                     event_type="agent.submission_abandoned",
@@ -2642,7 +3447,7 @@ class SQLiteScanRepository:
             ).rowcount
             phase = ScanPhase(task["phase"])
             if abandoned == 1:
-                self._append_event(
+                self._append_event_if_nonterminal_locked(
                     connection,
                     scan_id=scan_id,
                     event_type="agent.submission_abandoned",
@@ -2650,7 +3455,7 @@ class SQLiteScanRepository:
                     payload={"taskId": task_id, "reason": error_code},
                     now=now,
                 )
-            self._append_event(
+            self._append_event_if_nonterminal_locked(
                 connection,
                 scan_id=scan_id,
                 event_type="agent.task_failed",
@@ -2691,6 +3496,7 @@ class SQLiteScanRepository:
         self,
         *,
         executor_id: str,
+        executor_affinity_digest: str,
         lease_id: str,
         now: float,
         lease_ttl_seconds: float,
@@ -2698,6 +3504,7 @@ class SQLiteScanRepository:
         per_target_limit: int = 1,
     ) -> Lease | None:
         _require_identifier("executor_id", executor_id)
+        executor_affinity_digest = require_sha256(executor_affinity_digest)
         _require_identifier("lease_id", lease_id)
         _require_positive("lease_ttl_seconds", lease_ttl_seconds)
         _require_positive_integer("global_limit", global_limit)
@@ -2714,6 +3521,7 @@ class SQLiteScanRepository:
                 SELECT queued.scan_id,queued.target_id,queued.lease_generation
                 FROM scans AS queued
                 WHERE queued.status='queued'
+                  AND queued.executor_affinity_digest=?
                   AND (
                     SELECT COUNT(*) FROM scans AS active
                     WHERE active.status='running' AND active.target_id=queued.target_id
@@ -2721,7 +3529,7 @@ class SQLiteScanRepository:
                 ORDER BY queued.queued_at ASC, queued.scan_id ASC
                 LIMIT 1
                 """,
-                (per_target_limit,),
+                (executor_affinity_digest, per_target_limit),
             ).fetchone()
             if row is None:
                 return None
@@ -2733,6 +3541,7 @@ class SQLiteScanRepository:
                   status='running',phase='preflight',executor_id=?,lease_id=?,
                   lease_generation=?,lease_expires_at=?,heartbeat_at=?,started_at=?,updated_at=?
                 WHERE scan_id=? AND status='queued' AND lease_generation=?
+                  AND executor_affinity_digest=?
                 """,
                 (
                     executor_id,
@@ -2744,6 +3553,7 @@ class SQLiteScanRepository:
                     now,
                     row["scan_id"],
                     row["lease_generation"],
+                    executor_affinity_digest,
                 ),
             ).rowcount
             if changed != 1:
@@ -2868,14 +3678,22 @@ class SQLiteScanRepository:
             )
             return True
 
-    def events_since(self, scan_id: str, *, after_seq: int = 0) -> tuple[ScanEvent, ...]:
+    def events_page(
+        self,
+        scan_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 256,
+    ) -> tuple[ScanEvent, ...]:
+        _require_nonnegative_integer("after_seq", after_seq)
+        _require_positive_integer("limit", limit)
         with self._connection() as connection:
             rows = connection.execute(
                 """
                 SELECT * FROM scan_events WHERE scan_id=? AND seq>?
-                ORDER BY seq ASC
+                ORDER BY seq ASC LIMIT ?
                 """,
-                (scan_id, after_seq),
+                (scan_id, after_seq, limit),
             ).fetchall()
         return tuple(
             ScanEvent(
@@ -2889,6 +3707,70 @@ class SQLiteScanRepository:
             )
             for row in rows
         )
+
+    def event_page(
+        self,
+        scan_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 256,
+    ) -> ScanEventPage:
+        """Read one bounded event page and its global watermark atomically."""
+
+        _require_nonnegative_integer("after_seq", after_seq)
+        _require_positive_integer("limit", limit)
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            scan = connection.execute(
+                "SELECT status FROM scans WHERE scan_id=?",
+                (scan_id,),
+            ).fetchone()
+            if scan is None:
+                raise KeyError(scan_id)
+            rows = connection.execute(
+                """
+                SELECT * FROM scan_events WHERE scan_id=? AND seq>?
+                ORDER BY seq ASC LIMIT ?
+                """,
+                (scan_id, after_seq, limit),
+            ).fetchall()
+            watermark = connection.execute(
+                "SELECT COALESCE(MAX(seq),0) AS latest_seq FROM scan_events WHERE scan_id=?",
+                (scan_id,),
+            ).fetchone()
+        events = tuple(
+            ScanEvent(
+                scan_id=row["scan_id"],
+                seq=int(row["seq"]),
+                event_type=row["event_type"],
+                phase=ScanPhase(row["phase"]),
+                payload=json.loads(row["payload_json"]),
+                created_at=float(row["created_at"]),
+                is_terminal=bool(row["is_terminal"]),
+            )
+            for row in rows
+        )
+        global_latest_seq = int(watermark["latest_seq"])
+        consumed_seq = events[-1].seq if events else after_seq
+        return ScanEventPage(
+            scan_id=scan_id,
+            status=ScanStatus(scan["status"]),
+            events=events,
+            global_latest_seq=global_latest_seq,
+            has_more=global_latest_seq > consumed_seq,
+        )
+
+    def events_since(self, scan_id: str, *, after_seq: int = 0) -> tuple[ScanEvent, ...]:
+        _require_nonnegative_integer("after_seq", after_seq)
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS count FROM scan_events WHERE scan_id=? AND seq>?",
+                (scan_id, after_seq),
+            ).fetchone()
+        count = int(row["count"])
+        if count == 0:
+            return ()
+        return self.events_page(scan_id, after_seq=after_seq, limit=count)
 
     def request_cancel(
         self,
@@ -3014,6 +3896,13 @@ class SQLiteScanRepository:
             ).fetchone()
             if scan is None or cancel is None:
                 return False
+            self._close_running_scan_pass_locked(
+                connection,
+                scan_id=scan_id,
+                error_code="MODEL_CANCELLED",
+                terminal_reason="user_cancelled",
+                now=now,
+            )
             changed = connection.execute(
                 """
                 UPDATE scans SET status='cancelled',terminal_reason='user_cancelled',
@@ -3048,6 +3937,56 @@ class SQLiteScanRepository:
         with self._transaction(durable=True) as connection:
             return self._reap_expired_locked(connection, now=now)
 
+    def interrupt_session_owned_queued(
+        self,
+        *,
+        submission_session_id: str,
+        terminal_reason: str,
+        now: float,
+    ) -> tuple[str, ...]:
+        """Interrupt only unclaimed scans owned by one terminating session."""
+
+        _require_identifier("submission_session_id", submission_session_id)
+        terminal_reason = _required_text("terminal_reason", terminal_reason)
+        with self._transaction(durable=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT scan_id,phase FROM scans
+                WHERE status='queued' AND submission_session_id=?
+                ORDER BY queued_at,scan_id
+                """,
+                (submission_session_id,),
+            ).fetchall()
+            interrupted: list[str] = []
+            for row in rows:
+                changed = connection.execute(
+                    """
+                    UPDATE scans SET status='interrupted',terminal_reason=?,
+                      completed_at=?,updated_at=?
+                    WHERE scan_id=? AND status='queued' AND submission_session_id=?
+                    """,
+                    (
+                        terminal_reason,
+                        now,
+                        now,
+                        row["scan_id"],
+                        submission_session_id,
+                    ),
+                ).rowcount
+                if changed != 1:
+                    continue
+                self._append_event(
+                    connection,
+                    scan_id=str(row["scan_id"]),
+                    event_type="scan.interrupted",
+                    phase=ScanPhase(row["phase"]),
+                    payload={"terminalReason": terminal_reason},
+                    now=now,
+                    terminal=True,
+                )
+                interrupted.append(str(row["scan_id"]))
+        return tuple(interrupted)
+
     def finish_without_contract(
         self,
         *,
@@ -3079,6 +4018,13 @@ class SQLiteScanRepository:
             ).fetchone()
             if scan is None:
                 return False
+            self._close_running_scan_pass_locked(
+                connection,
+                scan_id=scan_id,
+                error_code=error_code or terminal_reason,
+                terminal_reason=terminal_reason,
+                now=now,
+            )
             changed = connection.execute(
                 """
                 UPDATE scans SET status=?,terminal_reason=?,error_code=?,completed_at=?,updated_at=?
@@ -3239,6 +4185,13 @@ class SQLiteScanRepository:
                 return False
             if coverage_complete and int(coverage["follow_up"] or 0) != 0:
                 return False
+            connection.execute(
+                """
+                UPDATE finding_occurrences SET provisional=0
+                WHERE scan_id=? AND provisional=1
+                """,
+                (scan_id,),
+            )
             connection.executemany(
                 """
                 INSERT INTO scan_artifacts(
@@ -3490,6 +4443,13 @@ class SQLiteScanRepository:
             ).fetchone()
             status = ScanStatus.CANCELLED if cancel is not None else ScanStatus.INTERRUPTED
             reason = "user_cancelled" if cancel is not None else "lease_expired"
+            self._close_running_scan_pass_locked(
+                connection,
+                scan_id=str(row["scan_id"]),
+                error_code=("MODEL_CANCELLED" if cancel is not None else "LEASE_EXPIRED"),
+                terminal_reason=reason,
+                now=now,
+            )
             changed = connection.execute(
                 """
                 UPDATE scans SET status=?,terminal_reason=?,completed_at=?,updated_at=?
@@ -3529,6 +4489,86 @@ class SQLiteScanRepository:
             reaped.append(ReapedScan(row["scan_id"], status))
         return tuple(reaped)
 
+    def _close_running_scan_pass_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        scan_id: str,
+        error_code: str,
+        terminal_reason: str,
+        now: float,
+    ) -> bool:
+        """Close an in-flight Deep pass before its scan becomes immutable.
+
+        Control requests intentionally fence the normal pass-ledger API, and
+        lease expiry cannot use it at all.  Terminal transitions therefore own
+        this small transaction-local repair step so a terminal scan can never
+        retain a logically running pass.
+        """
+
+        error_code = _required_text("scan pass terminal error_code", error_code)
+        terminal_reason = _required_text("terminal_reason", terminal_reason)
+        rows = connection.execute(
+            "SELECT * FROM scan_passes WHERE scan_id=? AND status='running'",
+            (scan_id,),
+        ).fetchall()
+        if not rows:
+            return False
+        if len(rows) != 1:
+            raise RepositoryError("scan has more than one running Deep pass")
+        existing = _scan_pass_from_row(rows[0])
+        candidates_after = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM candidates WHERE scan_id=?", (scan_id,)
+            ).fetchone()[0]
+        )
+        if candidates_after < existing.candidates_before:
+            raise RepositoryError("candidate ledger shrank during a Deep scan pass")
+        new_candidates = candidates_after - existing.candidates_before
+        changed = connection.execute(
+            """
+            UPDATE scan_passes
+            SET candidates_after=?,new_candidates=?,status='failed',error_code=?,
+              completed_at=?
+            WHERE pass_id=? AND scan_id=? AND status='running'
+            """,
+            (
+                candidates_after,
+                new_candidates,
+                error_code,
+                now,
+                existing.pass_id,
+                scan_id,
+            ),
+        ).rowcount
+        if changed != 1:
+            raise RepositoryError("running Deep pass terminalization lost its transaction fence")
+        connection.execute(
+            """
+            UPDATE scan_progress
+            SET consecutive_errors=consecutive_errors+1,updated_at=?
+            WHERE scan_id=?
+            """,
+            (now, scan_id),
+        )
+        self._append_event(
+            connection,
+            scan_id=scan_id,
+            event_type="scan.pass_failed",
+            phase=ScanPhase.DISCOVERY,
+            payload={
+                "passId": existing.pass_id,
+                "passIndex": existing.pass_index,
+                "focus": existing.focus,
+                "newCandidates": new_candidates,
+                "errorCode": error_code,
+                "stopReason": None,
+                "terminalReason": terminal_reason,
+            },
+            now=now,
+        )
+        return True
+
     @contextmanager
     def _connection(self, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
         connection = self._connect(durable=durable)
@@ -3560,6 +4600,32 @@ class SQLiteScanRepository:
         connection.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
         connection.execute(f"PRAGMA synchronous={'FULL' if durable else 'NORMAL'}")
         return connection
+
+    @staticmethod
+    def _append_event_if_nonterminal_locked(
+        connection: sqlite3.Connection,
+        *,
+        scan_id: str,
+        event_type: str,
+        phase: ScanPhase,
+        payload: Mapping[str, Any],
+        now: float,
+    ) -> int | None:
+        row = connection.execute(
+            "SELECT status FROM scans WHERE scan_id=?", (scan_id,)
+        ).fetchone()
+        if row is None:
+            raise RepositoryError("event references an unknown scan")
+        if ScanStatus(row["status"]).is_terminal:
+            return None
+        return SQLiteScanRepository._append_event(
+            connection,
+            scan_id=scan_id,
+            event_type=event_type,
+            phase=phase,
+            payload=payload,
+            now=now,
+        )
 
     @staticmethod
     def _append_event(
@@ -3599,6 +4665,9 @@ def _scan_record(row: sqlite3.Row) -> ScanRecord:
         executor_id=row["executor_id"],
         lease_expires_at=row["lease_expires_at"],
         terminal_reason=row["terminal_reason"],
+        requested_by=row["requested_by"],
+        submission_session_id=row["submission_session_id"],
+        executor_affinity_digest=row["executor_affinity_digest"],
     )
 
 
@@ -3826,6 +4895,195 @@ def _candidate_from_row(row: sqlite3.Row) -> CandidateEntry:
     )
 
 
+def _finding_projection_entries(
+    values: Sequence[FindingProjectionEntry], *, scan_id: str
+) -> tuple[FindingProjectionEntry, ...]:
+    normalized = tuple(
+        sorted(
+            (_finding_projection_entry(item, scan_id=scan_id) for item in values),
+            key=lambda item: (item.candidate_id, item.occurrence_id),
+        )
+    )
+    unique_fields = (
+        "candidate_id",
+        "occurrence_id",
+        "finding_id",
+        "fingerprint",
+    )
+    for field in unique_fields:
+        field_values = [getattr(item, field) for item in normalized]
+        if len(field_values) != len(set(field_values)):
+            raise ValueError(f"finding projection has duplicate {field}")
+    return normalized
+
+
+def _finding_projection_entry(
+    item: FindingProjectionEntry, *, scan_id: str
+) -> FindingProjectionEntry:
+    if not isinstance(item, FindingProjectionEntry):
+        raise TypeError("findings must contain FindingProjectionEntry values")
+    fingerprint = _prefixed_digest("finding fingerprint", item.fingerprint, "finding-v1")
+    finding_id = _required_text("finding_id", item.finding_id)
+    expected_finding_id = f"finding_{fingerprint.rsplit(':', 1)[-1][:24]}"
+    if finding_id != expected_finding_id:
+        raise ValueError("finding_id does not match its fingerprint")
+    identity_anchor = _prefixed_digest(
+        "finding identity_anchor", item.identity_anchor, "identity-v1"
+    )
+    candidate_id = _required_text("finding candidate_id", item.candidate_id)
+    _require_identifier("finding candidate_id", candidate_id)
+    occurrence_id = _required_text("finding occurrence_id", item.occurrence_id)
+    expected_occurrence_id = (
+        "occurrence_"
+        f"{digest_components('occurrence-v1', scan_id, candidate_id)[:24]}"
+    )
+    if occurrence_id != expected_occurrence_id:
+        raise ValueError("occurrence_id does not match its scan candidate")
+    severity = _required_text("finding severity", item.severity)
+    if severity not in {"low", "medium", "high", "critical"}:
+        raise ValueError("unknown finding severity")
+    if isinstance(item.confidence, bool) or not isinstance(item.confidence, (int, float)):
+        raise ValueError("finding confidence must be a finite number")
+    confidence = float(item.confidence)
+    if not math.isfinite(confidence) or not 0 <= confidence <= 1:
+        raise ValueError("finding confidence must be in [0, 1]")
+    return FindingProjectionEntry(
+        finding_id,
+        fingerprint,
+        _required_text("finding rule_id", item.rule_id),
+        identity_anchor,
+        _required_text("finding instance_discriminator", item.instance_discriminator),
+        occurrence_id,
+        candidate_id,
+        _required_text("finding title", item.title),
+        _required_text("finding summary", item.summary),
+        severity,
+        confidence,
+    )
+
+
+def _canonical_projection_from_candidate_row(
+    connection: sqlite3.Connection, *, scan_id: str, row: sqlite3.Row
+) -> FindingProjectionEntry:
+    candidate_id = str(row["candidate_id"])
+    if row["identity_strength"] != "strong":
+        raise RepositoryError("reportable finding requires a strong candidate identity")
+    symbols = connection.execute(
+        """
+        SELECT DISTINCT symbol_id FROM candidate_locations
+        WHERE scan_id=? AND candidate_id=? AND symbol_id IS NOT NULL
+        ORDER BY symbol_id
+        """,
+        (scan_id, candidate_id),
+    ).fetchall()
+    identities: list[StrongCandidateIdentity] = []
+    for symbol in symbols:
+        try:
+            identity = StrongCandidateIdentity(
+                str(row["family_id"]),
+                str(symbol["symbol_id"]),
+                str(row["source_boundary_kind"]),
+                str(row["control_kind"]),
+                str(row["sink_kind"]),
+                str(row["instance_discriminator"]),
+            )
+        except DomainError:
+            continue
+        if identity.stable_key == row["stable_key"]:
+            identities.append(identity)
+    fingerprints = {finding_fingerprint(identity) for identity in identities}
+    if len(fingerprints) != 1:
+        raise RepositoryError(
+            "strong candidate identity cannot be reconstructed from host-resolved evidence"
+        )
+    fingerprint = fingerprints.pop()
+    return FindingProjectionEntry(
+        finding_id=f"finding_{fingerprint.rsplit(':', 1)[-1][:24]}",
+        fingerprint=fingerprint,
+        rule_id=str(row["family_id"]),
+        identity_anchor=str(row["stable_key"]),
+        instance_discriminator=str(row["instance_discriminator"]),
+        occurrence_id=(
+            "occurrence_"
+            f"{digest_components('occurrence-v1', scan_id, candidate_id)[:24]}"
+        ),
+        candidate_id=candidate_id,
+        title=str(row["title"]),
+        summary=str(row["impact"]),
+        severity=str(row["severity"]),
+        confidence=float(row["confidence"]),
+    )
+
+
+def _finding_projection_from_row(row: sqlite3.Row) -> FindingProjectionEntry:
+    return FindingProjectionEntry(
+        finding_id=str(row["finding_id"]),
+        fingerprint=str(row["fingerprint"]),
+        rule_id=str(row["rule_id"]),
+        identity_anchor=str(row["identity_anchor"]),
+        instance_discriminator=str(row["instance_discriminator"]),
+        occurrence_id=str(row["occurrence_id"]),
+        candidate_id=str(row["candidate_id"]),
+        title=str(row["title"]),
+        summary=str(row["summary"]),
+        severity=str(row["severity"]),
+        confidence=float(row["confidence"]),
+    )
+
+
+def _finding_record_from_row(row: sqlite3.Row) -> FindingRecord:
+    return FindingRecord(
+        finding_id=str(row["finding_id"]),
+        fingerprint=str(row["fingerprint"]),
+        rule_id=str(row["rule_id"]),
+        identity_anchor=str(row["identity_anchor"]),
+        instance_discriminator=str(row["instance_discriminator"]),
+        first_seen_at=float(row["first_seen_at"]),
+        last_seen_at=float(row["last_seen_at"]),
+    )
+
+
+def _finding_occurrence_from_row(row: sqlite3.Row) -> FindingOccurrenceRecord:
+    return FindingOccurrenceRecord(
+        occurrence_id=str(row["occurrence_id"]),
+        finding_id=str(row["finding_id"]),
+        scan_id=str(row["scan_id"]),
+        candidate_id=str(row["candidate_id"]),
+        provisional=bool(row["provisional"]),
+        title=str(row["title"]),
+        summary=str(row["summary"]),
+        severity=str(row["severity"]),
+        confidence=float(row["confidence"]),
+    )
+
+
+def _prefixed_digest(name: str, value: str, prefix: str) -> str:
+    normalized = _required_text(name, value)
+    actual_prefix, separator, digest = normalized.partition(":")
+    if separator != ":" or actual_prefix != prefix:
+        raise ValueError(f"{name} must use the {prefix} prefix")
+    require_sha256(digest)
+    return normalized
+
+
+def _scan_pass_from_row(row: sqlite3.Row) -> ScanPassRecord:
+    return ScanPassRecord(
+        pass_id=str(row["pass_id"]),
+        scan_id=str(row["scan_id"]),
+        pass_index=int(row["pass_index"]),
+        focus=str(row["focus"]),
+        input_size=int(row["input_size"]),
+        candidates_before=int(row["candidates_before"]),
+        candidates_after=int(row["candidates_after"]),
+        new_candidates=int(row["new_candidates"]),
+        prompt_digest=row["prompt_digest"],
+        status=str(row["status"]),
+        error_code=row["error_code"],
+        started_at=(None if row["started_at"] is None else float(row["started_at"])),
+        completed_at=(None if row["completed_at"] is None else float(row["completed_at"])),
+    )
+
+
 def _candidate_observation_entry(
     item: CandidateObservationEntry,
 ) -> CandidateObservationEntry:
@@ -3972,15 +5230,38 @@ def _model_call_entry(item: ModelCallEntry) -> ModelCallEntry:
     if item.working_context > item.context_window:
         raise ValueError("working_context cannot exceed context_window")
     _require_nonnegative_integer("estimated_input_tokens", item.estimated_input_tokens)
+    _require_nonnegative_integer("request_count", item.request_count)
+    _require_nonnegative_integer("measured_input_tokens", item.measured_input_tokens)
+    _require_nonnegative_integer("measured_output_tokens", item.measured_output_tokens)
+    _require_nonnegative_integer(
+        "usage_unavailable_count", item.usage_unavailable_count
+    )
+    if item.usage_unavailable_count > item.request_count:
+        raise ValueError("usage_unavailable_count cannot exceed request_count")
+    if item.request_count == 0 and (
+        item.measured_input_tokens != 0
+        or item.measured_output_tokens != 0
+        or item.usage_unavailable_count != 0
+    ):
+        raise ValueError("a zero-request model call cannot report request usage")
     if not isinstance(item.usage_available, bool):
         raise TypeError("usage_available must be boolean")
     if item.usage_available:
+        if item.request_count == 0 or item.usage_unavailable_count != 0:
+            raise ValueError("available usage requires every actual request to report usage")
         if item.input_tokens is None or item.output_tokens is None:
             raise ValueError("available usage requires input and output token counts")
         _require_nonnegative_integer("input_tokens", item.input_tokens)
         _require_nonnegative_integer("output_tokens", item.output_tokens)
+        if (
+            item.input_tokens != item.measured_input_tokens
+            or item.output_tokens != item.measured_output_tokens
+        ):
+            raise ValueError("available usage totals must match measured request totals")
     elif item.input_tokens is not None or item.output_tokens is not None:
         raise ValueError("unavailable usage must not be reported as zero")
+    elif item.request_count > 0 and item.usage_unavailable_count == 0:
+        raise ValueError("all measured requests must use the available aggregate form")
     request_digest = require_sha256(item.request_digest)
     response_digest = None if item.response_digest is None else require_sha256(item.response_digest)
     if item.status not in {
@@ -4010,26 +5291,30 @@ def _model_call_entry(item: ModelCallEntry) -> ModelCallEntry:
     if item.status != "completed" and error_code is None:
         raise ValueError("non-completed model call requires an error code")
     return ModelCallEntry(
-        item.call_id,
-        phase,
-        schema_name,
-        provider,
-        model,
-        item.context_window,
-        item.working_context,
-        item.estimated_input_tokens,
-        item.usage_available,
-        item.input_tokens,
-        item.output_tokens,
-        request_digest,
-        item.status,
-        item.pass_index,
-        candidate_id,
-        item.duration_seconds,
-        finish_reason,
-        item.schema_attempts,
-        response_digest,
-        error_code,
+        call_id=item.call_id,
+        phase=phase,
+        schema_name=schema_name,
+        provider=provider,
+        model=model,
+        context_window=item.context_window,
+        working_context=item.working_context,
+        estimated_input_tokens=item.estimated_input_tokens,
+        request_count=item.request_count,
+        measured_input_tokens=item.measured_input_tokens,
+        measured_output_tokens=item.measured_output_tokens,
+        usage_unavailable_count=item.usage_unavailable_count,
+        usage_available=item.usage_available,
+        input_tokens=item.input_tokens,
+        output_tokens=item.output_tokens,
+        request_digest=request_digest,
+        status=item.status,
+        pass_index=item.pass_index,
+        candidate_id=candidate_id,
+        duration_seconds=item.duration_seconds,
+        finish_reason=finish_reason,
+        schema_attempts=item.schema_attempts,
+        response_digest=response_digest,
+        error_code=error_code,
     )
 
 
@@ -4043,6 +5328,10 @@ def _model_call_from_row(row: sqlite3.Row) -> ModelCallEntry:
         context_window=int(row["context_window"]),
         working_context=int(row["working_context"]),
         estimated_input_tokens=int(row["estimated_input_tokens"]),
+        request_count=int(row["request_count"]),
+        measured_input_tokens=int(row["measured_input_tokens"]),
+        measured_output_tokens=int(row["measured_output_tokens"]),
+        usage_unavailable_count=int(row["usage_unavailable_count"]),
         usage_available=bool(row["usage_available"]),
         input_tokens=(None if row["input_tokens"] is None else int(row["input_tokens"])),
         output_tokens=(None if row["output_tokens"] is None else int(row["output_tokens"])),

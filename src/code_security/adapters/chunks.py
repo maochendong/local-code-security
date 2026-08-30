@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -74,10 +74,13 @@ def build_chunk_index(
     model_profile_digest: str = "none",
     tokenizer_digest: str = "conservative-v1",
     chat_template_digest: str = "none",
+    cancel_probe: Callable[[], None] | None = None,
 ) -> ChunkIndex:
     chunks: list[SourceChunk] = []
     symbols: list[Symbol] = []
+    _probe_cancel(cancel_probe)
     for item in inventory.reviewable_files:
+        _probe_cancel(cancel_probe)
         path = snapshot_root / item.path
         text = path.read_text(encoding="utf-8", errors="replace")
         if item.language == "python":
@@ -103,11 +106,15 @@ def build_chunk_index(
                     **{**source.__dict__, "cache_key": hashlib.sha256(cache_material).hexdigest()}
                 )
             )
+        _probe_cancel(cancel_probe)
     return ChunkIndex(tuple(chunks), tuple(symbols))
 
 
 def pack_review_batches(
-    chunks: Iterable[SourceChunk], *, evidence_token_budget: int = 30 * 1024
+    chunks: Iterable[SourceChunk],
+    *,
+    evidence_token_budget: int = 30 * 1024,
+    cancel_probe: Callable[[], None] | None = None,
 ) -> tuple[ReviewBatch, ...]:
     if evidence_token_budget <= 0:
         raise ChunkError("evidence_token_budget must be positive")
@@ -115,6 +122,7 @@ def pack_review_batches(
     current: list[SourceChunk] = []
     current_tokens = 0
     for chunk in chunks:
+        _probe_cancel(cancel_probe)
         if chunk.estimated_tokens > evidence_token_budget:
             raise ChunkError(f"semantic chunk exceeds evidence budget: {chunk.path}:{chunk.symbol}")
         if current and current_tokens + chunk.estimated_tokens > evidence_token_budget:
@@ -126,6 +134,11 @@ def pack_review_batches(
     if current:
         batches.append(_make_batch(len(batches), current, current_tokens))
     return tuple(batches)
+
+
+def _probe_cancel(cancel_probe: Callable[[], None] | None) -> None:
+    if cancel_probe is not None:
+        cancel_probe()
 
 
 def chunk_content(snapshot_root: Path, chunk: SourceChunk) -> str:

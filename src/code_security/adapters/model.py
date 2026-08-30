@@ -48,7 +48,7 @@ class TokenCounter(Protocol):
 
 
 class ModelCallObserver(Protocol):
-    """Receives one callback per schema attempt, without raw request/response data."""
+    """Receives one callback per outbound HTTP attempt, without raw content."""
 
     def started(self, estimated_input_tokens: int) -> object: ...
 
@@ -90,10 +90,14 @@ class EndpointTokenCounter:
         self,
         config: TokenizerConfig,
         *,
+        max_response_bytes: int,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 10.0,
     ) -> None:
+        if max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be positive")
         self._config = config
+        self._max_response_bytes = max_response_bytes
         self._transport = transport
         self._timeout = timeout
 
@@ -102,15 +106,34 @@ class EndpointTokenCounter:
         if self._config.api_key_env and (key := os.environ.get(self._config.api_key_env)):
             headers["authorization"] = f"Bearer {key}"
         async with httpx.AsyncClient(
-            transport=self._transport, timeout=self._timeout, headers=headers
-        ) as client:
-            response = await client.post(
-                self._config.url or "", json={"model": self._config.model, "text": text}
+            transport=self._transport,
+            timeout=self._timeout,
+            headers=headers,
+            trust_env=False,
+        ) as client, client.stream(
+            "POST",
+            self._config.url or "",
+            json={"model": self._config.model, "text": text},
+        ) as response:
+            response.raise_for_status()
+            content = await _read_bounded_response(
+                response,
+                self._max_response_bytes,
+                label="tokenizer endpoint response",
             )
-        response.raise_for_status()
-        value = response.json()
-        if isinstance(value.get("count"), int):
-            return int(value["count"])
+        try:
+            value = json.loads(content)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ModelBackendError("tokenizer endpoint returned invalid JSON") from exc
+        if not isinstance(value, Mapping):
+            raise ModelBackendError("tokenizer endpoint response must be an object")
+        if "count" in value:
+            count = value["count"]
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise ModelBackendError(
+                    "tokenizer endpoint count must be a non-negative integer"
+                )
+            return int(count)
         if isinstance(value.get("tokens"), list):
             return len(value["tokens"])
         raise ModelBackendError("tokenizer endpoint returned neither count nor tokens")
@@ -171,6 +194,10 @@ class ModelExecutionAudit:
     error_code: str | None
     schema_attempts: int
     estimated_input_tokens: int
+    request_count: int
+    measured_input_tokens: int
+    measured_output_tokens: int
+    usage_unavailable_count: int
     input_tokens: int | None
     output_tokens: int | None
     usage_available: bool
@@ -188,16 +215,53 @@ class ModelResult:
     attempts: tuple[ModelCallAttempt, ...]
 
 
+@dataclass
+class _ExecutionUsage:
+    """Authoritative aggregate of requests that crossed the HTTP boundary."""
+
+    request_count: int = 0
+    estimated_input_tokens: int = 0
+    measured_input_tokens: int = 0
+    measured_output_tokens: int = 0
+    usage_unavailable_count: int = 0
+    request_digest: str | None = None
+
+    def started(self, estimated_input_tokens: int, request_digest: str) -> None:
+        self.request_count += 1
+        self.estimated_input_tokens += estimated_input_tokens
+        if self.request_digest is None:
+            self.request_digest = request_digest
+
+    def finished(self, usage: ModelUsage) -> None:
+        if (
+            not usage.available
+            or usage.input_tokens is None
+            or usage.output_tokens is None
+        ):
+            self.usage_unavailable_count += 1
+            return
+        self.measured_input_tokens += usage.input_tokens
+        self.measured_output_tokens += usage.output_tokens
+
+    def abandoned(self) -> None:
+        self.usage_unavailable_count += 1
+
+
 def build_token_counter(
     config: TokenizerConfig,
     *,
+    max_response_bytes: int,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> TokenCounter:
     try:
         if config.kind == "file":
             return FileTokenCounter(config.path or Path(), config.sha256 or "")
         if config.kind == "endpoint":
-            return EndpointTokenCounter(config, transport=transport)
+            return EndpointTokenCounter(
+                config,
+                max_response_bytes=max_response_bytes,
+                transport=transport,
+            )
         return ConservativeTokenCounter(config.chars_per_token, config.safety_margin)
     except (OSError, ValueError, ModelBackendError):
         if config.fallback == "conservative":
@@ -221,7 +285,9 @@ class StructuredModelBackend:
         self.profile = profile
         self.security = security
         self.token_counter = token_counter or build_token_counter(
-            profile.tokenizer, transport=transport
+            profile.tokenizer,
+            max_response_bytes=security.max_response_bytes,
+            transport=transport,
         )
         self.transport = transport
         self.timeout_seconds = timeout_seconds
@@ -236,12 +302,19 @@ class StructuredModelBackend:
         observer: ModelCallObserver | None = None,
     ) -> ModelResult:
         attempts: list[ModelCallAttempt] = []
+        execution_usage = _ExecutionUsage()
         try:
-            result = await self._execute(task, cancellation, observer, attempts)
+            result = await self._execute(
+                task,
+                cancellation,
+                observer,
+                attempts,
+                execution_usage,
+            )
         except BaseException as exc:
-            self._record_execution(task, attempts, exc)
+            self._record_execution(task, attempts, execution_usage, exc)
             raise
-        self._record_execution(task, attempts, None)
+        self._record_execution(task, attempts, execution_usage, None)
         return result
 
     async def _execute(
@@ -250,6 +323,7 @@ class StructuredModelBackend:
         cancellation: CancellationToken | None,
         observer: ModelCallObserver | None,
         attempts: list[ModelCallAttempt],
+        execution_usage: _ExecutionUsage,
     ) -> ModelResult:
         cancellation = cancellation or CancellationToken()
         messages: list[dict[str, Any]] = [
@@ -264,6 +338,7 @@ class StructuredModelBackend:
                 raise ModelCancelled(cancellation.reason or "cancelled")
             request_body = self._request_body(task, messages)
             request_bytes = canonical_bytes(request_body)
+            request_digest = hashlib.sha256(request_bytes).hexdigest()
             estimated_input = await self.token_counter.count(request_bytes.decode("utf-8"))
             if estimated_input + self.profile.max_output_tokens > self.profile.working_context:
                 raise ModelContextExceeded(
@@ -272,28 +347,36 @@ class StructuredModelBackend:
                     f"{self.profile.working_context}"
                 )
 
-            reservation = observer.started(estimated_input) if observer else None
             started = time.monotonic()
-            try:
-                status, headers, response_bytes, transport_attempts = (
-                    await self._post_with_retries(request_body, cancellation)
+            status, headers, response_bytes, transport_attempts, reservation = (
+                await self._post_with_retries(
+                    request_body,
+                    cancellation,
+                    observer=observer,
+                    execution_usage=execution_usage,
+                    estimated_input_tokens=estimated_input,
+                    request_digest=request_digest,
                 )
-                duration_ms = int((time.monotonic() - started) * 1000)
+            )
+            duration_ms = int((time.monotonic() - started) * 1000)
+            try:
                 content, finish_reason, usage = _decode_openai_response(
                     status, headers, response_bytes
                 )
             except BaseException:
                 if observer is not None:
                     observer.abandoned(reservation)
+                execution_usage.abandoned()
                 raise
             if observer is not None:
                 observer.finished(reservation, usage)
+            execution_usage.finished(usage)
             response_digest = hashlib.sha256(response_bytes).hexdigest()
             attempt = ModelCallAttempt(
                 schema_attempt=schema_attempt,
                 transport_attempts=transport_attempts,
                 estimated_input_tokens=estimated_input,
-                request_digest=hashlib.sha256(request_bytes).hexdigest(),
+                request_digest=request_digest,
                 response_digest=response_digest,
                 finish_reason=finish_reason,
                 usage=usage,
@@ -338,11 +421,14 @@ class StructuredModelBackend:
         self,
         task: StructuredTask,
         attempts: list[ModelCallAttempt],
+        execution_usage: _ExecutionUsage,
         error: BaseException | None,
     ) -> None:
         if self.execution_observer is None:
             return
-        self.execution_observer.recorded(_execution_audit(task, attempts, error))
+        self.execution_observer.recorded(
+            _execution_audit(task, attempts, execution_usage, error)
+        )
 
     def _request_body(
         self, task: StructuredTask, messages: list[dict[str, Any]]
@@ -372,36 +458,62 @@ class StructuredModelBackend:
         return body
 
     async def _post_with_retries(
-        self, body: Mapping[str, Any], cancellation: CancellationToken
-    ) -> tuple[int, Mapping[str, str], bytes, int]:
+        self,
+        body: Mapping[str, Any],
+        cancellation: CancellationToken,
+        *,
+        observer: ModelCallObserver | None,
+        execution_usage: _ExecutionUsage,
+        estimated_input_tokens: int,
+        request_digest: str,
+    ) -> tuple[int, Mapping[str, str], bytes, int, object | None]:
         last_error: Exception | None = None
         for attempt in range(1, self.max_transport_attempts + 1):
             if cancellation.cancelled:
                 raise ModelCancelled(cancellation.reason or "cancelled")
+            reservation = observer.started(estimated_input_tokens) if observer else None
+            execution_usage.started(estimated_input_tokens, request_digest)
             try:
                 status, headers, response = await self._post_once(body, cancellation)
             except ModelCancelled:
+                if observer is not None:
+                    observer.abandoned(reservation)
+                execution_usage.abandoned()
                 raise
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                if observer is not None:
+                    observer.abandoned(reservation)
+                execution_usage.abandoned()
                 last_error = exc
                 if attempt >= self.max_transport_attempts:
                     break
                 await self.sleep(_backoff(attempt))
                 continue
+            except BaseException:
+                if observer is not None:
+                    observer.abandoned(reservation)
+                execution_usage.abandoned()
+                raise
             if status == 429 or status >= 500:
+                if observer is not None:
+                    observer.abandoned(reservation)
+                execution_usage.abandoned()
                 last_error = ModelHTTPError(f"transient model HTTP status {status}")
                 if attempt >= self.max_transport_attempts:
                     break
                 await self.sleep(_backoff(attempt))
                 continue
             if status >= 400:
+                if observer is not None:
+                    observer.abandoned(reservation)
+                execution_usage.abandoned()
                 text = response[:2048].decode("utf-8", errors="replace").lower()
                 if "context" in text and any(
                     word in text for word in ("length", "limit", "window")
                 ):
                     raise ModelContextExceeded(f"model rejected context: HTTP {status}")
                 raise ModelHTTPError(f"permanent model HTTP status {status}")
-            return status, headers, response, attempt
+            return status, headers, response, attempt, reservation
         raise ModelHTTPError(f"model request failed after retries: {type(last_error).__name__}")
 
     async def _post_once(
@@ -415,16 +527,17 @@ class StructuredModelBackend:
         async def request() -> tuple[int, Mapping[str, str], bytes]:
             timeout = httpx.Timeout(self.timeout_seconds)
             async with httpx.AsyncClient(
-                transport=self.transport, timeout=timeout, headers=headers
+                transport=self.transport,
+                timeout=timeout,
+                headers=headers,
+                trust_env=False,
             ) as client, client.stream("POST", url, json=body) as response:
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in response.aiter_bytes():
-                    total += len(chunk)
-                    if total > self.security.max_response_bytes:
-                        raise ModelHTTPError("model response exceeded max_response_bytes")
-                    chunks.append(chunk)
-                return response.status_code, dict(response.headers), b"".join(chunks)
+                content = await _read_bounded_response(
+                    response,
+                    self.security.max_response_bytes,
+                    label="model response",
+                )
+                return response.status_code, dict(response.headers), content
 
         request_task = asyncio.create_task(request())
         cancel_task = asyncio.create_task(cancellation.wait())
@@ -440,14 +553,40 @@ class StructuredModelBackend:
         return await request_task
 
 
+async def _read_bounded_response(
+    response: httpx.Response,
+    max_response_bytes: int,
+    *,
+    label: str,
+) -> bytes:
+    """Read a decoded HTTP response without ever retaining more than the limit."""
+
+    content_length = response.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_length = int(content_length)
+        except ValueError:
+            declared_length = -1
+        if declared_length > max_response_bytes:
+            raise ModelHTTPError(f"{label} exceeded max_response_bytes")
+
+    content = bytearray()
+    chunk_size = min(64 * 1024, max_response_bytes + 1)
+    async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+        if len(content) + len(chunk) > max_response_bytes:
+            raise ModelHTTPError(f"{label} exceeded max_response_bytes")
+        content.extend(chunk)
+    return bytes(content)
+
+
 def _execution_audit(
     task: StructuredTask,
     attempts: list[ModelCallAttempt],
+    execution_usage: _ExecutionUsage,
     error: BaseException | None,
 ) -> ModelExecutionAudit:
-    if attempts:
-        request_digest = attempts[0].request_digest
-        response_digest = attempts[-1].response_digest
+    if execution_usage.request_digest is not None:
+        request_digest = execution_usage.request_digest
     else:
         task_digest = {
             "phase": task.phase,
@@ -457,18 +596,13 @@ def _execution_audit(
             "userPromptDigest": hashlib.sha256(task.user_prompt.encode()).hexdigest(),
         }
         request_digest = hashlib.sha256(canonical_bytes(task_digest)).hexdigest()
-        response_digest = None
-    usage_available = bool(attempts) and all(item.usage.available for item in attempts)
-    input_tokens = (
-        sum(item.usage.input_tokens or 0 for item in attempts)
-        if usage_available
-        else None
+    response_digest = attempts[-1].response_digest if attempts else None
+    usage_available = (
+        execution_usage.request_count > 0
+        and execution_usage.usage_unavailable_count == 0
     )
-    output_tokens = (
-        sum(item.usage.output_tokens or 0 for item in attempts)
-        if usage_available
-        else None
-    )
+    input_tokens = execution_usage.measured_input_tokens if usage_available else None
+    output_tokens = execution_usage.measured_output_tokens if usage_available else None
     if error is None:
         status = "completed"
         error_code = None
@@ -490,7 +624,11 @@ def _execution_audit(
         status=status,
         error_code=error_code,
         schema_attempts=max(1, len(attempts)),
-        estimated_input_tokens=sum(item.estimated_input_tokens for item in attempts),
+        estimated_input_tokens=execution_usage.estimated_input_tokens,
+        request_count=execution_usage.request_count,
+        measured_input_tokens=execution_usage.measured_input_tokens,
+        measured_output_tokens=execution_usage.measured_output_tokens,
+        usage_unavailable_count=execution_usage.usage_unavailable_count,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         usage_available=usage_available,

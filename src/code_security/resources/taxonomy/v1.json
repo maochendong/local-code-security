@@ -67,5 +67,49 @@
     "configuration-supply-chain",
     "business-logic-state",
     "concurrency-resource-exhaustion"
+  ],
+  "deepFocuses": [
+    {
+      "id": "deep-broad-review",
+      "surfaceIds": [
+        "authentication",
+        "authorization",
+        "tenant-isolation",
+        "injection",
+        "command-execution",
+        "template-expression",
+        "file-path-archive",
+        "parser-deserialization",
+        "network-ssrf",
+        "secrets-cryptography",
+        "configuration-supply-chain",
+        "business-logic-state",
+        "concurrency-resource-exhaustion"
+      ]
+    },
+    {
+      "id": "deep-auth-boundaries",
+      "surfaceIds": ["authentication", "authorization", "tenant-isolation"]
+    },
+    {
+      "id": "deep-injection-execution",
+      "surfaceIds": ["injection", "command-execution", "template-expression"]
+    },
+    {
+      "id": "deep-file-parser",
+      "surfaceIds": ["file-path-archive", "parser-deserialization"]
+    },
+    {
+      "id": "deep-network-ssrf",
+      "surfaceIds": ["network-ssrf"]
+    },
+    {
+      "id": "deep-config-supply-chain",
+      "surfaceIds": ["secrets-cryptography", "configuration-supply-chain"]
+    },
+    {
+      "id": "deep-business-logic-concurrency",
+      "surfaceIds": ["business-logic-state", "concurrency-resource-exhaustion"]
+    }
   ]
 }

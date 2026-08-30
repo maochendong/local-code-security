@@ -79,6 +79,10 @@ async def test_audit_aggregates_schema_attempts_without_raw_content() -> None:
     assert audit.status == "completed"
     assert audit.error_code is None
     assert audit.schema_attempts == 2
+    assert audit.request_count == 2
+    assert audit.measured_input_tokens == 20
+    assert audit.measured_output_tokens == 10
+    assert audit.usage_unavailable_count == 0
     assert audit.input_tokens == 20
     assert audit.output_tokens == 10
     assert audit.usage_available
@@ -144,5 +148,45 @@ async def test_cancelled_task_is_audited_without_sending_a_request() -> None:
 
     assert recorder.values[0].status == "cancelled"
     assert recorder.values[0].usage_available is False
+    assert recorder.values[0].request_count == 0
+    assert recorder.values[0].measured_input_tokens == 0
+    assert recorder.values[0].measured_output_tokens == 0
+    assert recorder.values[0].usage_unavailable_count == 0
     assert recorder.values[0].response_digest is None
     assert len(recorder.values[0].request_digest) == 64
+
+
+@pytest.mark.asyncio
+async def test_audit_counts_transient_transport_attempt_as_unavailable_usage() -> None:
+    responses = iter(
+        (
+            httpx.Response(503, json={"error": "temporary"}),
+            _response('{"value":"fixed"}'),
+        )
+    )
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return next(responses)
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    recorder = AuditRecorder()
+    backend = StructuredModelBackend(
+        _profile(),
+        SecurityConfig(),
+        transport=httpx.MockTransport(handler),
+        execution_observer=recorder,
+        sleep=no_sleep,
+    )
+
+    await backend.execute(_task())
+
+    audit = recorder.values[0]
+    assert audit.request_count == 2
+    assert audit.usage_available is False
+    assert audit.input_tokens is None
+    assert audit.output_tokens is None
+    assert audit.measured_input_tokens == 10
+    assert audit.measured_output_tokens == 5
+    assert audit.usage_unavailable_count == 1

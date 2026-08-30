@@ -300,6 +300,7 @@ def canonicalize_model_candidates(
     ledger: CandidateLedger,
     task_id: str | None = None,
     pass_id: str | None = None,
+    origin_kind: OriginKind = OriginKind.STRUCTURED_MODEL,
 ) -> CanonicalizationResult:
     raw_items = payload.get("candidates")
     if not isinstance(raw_items, list):
@@ -318,6 +319,7 @@ def canonicalize_model_candidates(
                 chunks=chunks,
                 task_id=task_id,
                 pass_id=pass_id,
+                origin_kind=origin_kind,
             )
             is_new = ledger.add(candidate, observation)
             accepted.append((ledger.get(candidate.candidate_id), is_new))
@@ -384,6 +386,7 @@ def _canonical_candidate(
     chunks: ChunkIndex,
     task_id: str | None,
     pass_id: str | None,
+    origin_kind: OriginKind,
 ) -> tuple[CandidateRecord, CandidateObservation]:
     family_id = canonical_family_id(_required_text(raw, "familyId"))
     source_kind = _taxonomy(raw, "sourceBoundaryKind", SOURCE_BOUNDARY_KINDS)
@@ -413,7 +416,7 @@ def _canonical_candidate(
         )
     else:
         identity = WeakCandidateIdentity(
-            OriginKind.STRUCTURED_MODEL,
+            origin_kind,
             origin_source_id,
             family_id,
             primary.path,
@@ -445,7 +448,7 @@ def _canonical_candidate(
         locations=locations,
     )
     observation = CandidateObservation(
-        OriginKind.STRUCTURED_MODEL,
+        origin_kind,
         origin_source_id,
         anchor,
         task_id=task_id,

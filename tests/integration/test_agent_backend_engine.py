@@ -53,7 +53,8 @@ class FakeBackend:
 
 
 class EmptySemgrep:
-    def run(self, target_root: Path) -> SemgrepRunResult:
+    def run(self, target_root: Path, cancellation=None) -> SemgrepRunResult:  # type: ignore[no-untyped-def]
+        del cancellation
         return SemgrepRunResult("1.170.0", "a" * 64, ("semgrep", "scan"), ())
 
 
@@ -293,6 +294,7 @@ async def test_discovery_phase_routed_to_real_agent_end_to_end(tmp_path: Path) -
     scan_root = state_dir / "scan-1"
     repository.submit(
         scan_id="scan-1",
+        executor_affinity_digest="f" * 64,
         target_id="target-1",
         target_path=str(repo),
         output_dir=str(scan_root),
@@ -300,6 +302,7 @@ async def test_discovery_phase_routed_to_real_agent_end_to_end(tmp_path: Path) -
     )
     lease = repository.claim_next(
         executor_id="executor-1",
+        executor_affinity_digest="f" * 64,
         lease_id="lease-1",
         now=base + 2.0,
         lease_ttl_seconds=1_000.0,
@@ -320,6 +323,7 @@ async def test_discovery_phase_routed_to_real_agent_end_to_end(tmp_path: Path) -
         repository=repository,
         scan_root=scan_root,
         state_dir=state_dir,
+        max_model_response_bytes=16 * 1024 * 1024,
     )
     audit = RepositoryModelAuditObserver(
         repository,
@@ -355,6 +359,7 @@ async def test_discovery_phase_routed_to_real_agent_end_to_end(tmp_path: Path) -
         scan_id="scan-1",
         lease_id=lease.lease_id,
         generation=lease.generation,
+        max_response_bytes=16 * 1024 * 1024,
         audit=audit,
     )
     # The child locates its script and scenario inside the read-only snapshot
@@ -439,6 +444,11 @@ async def test_discovery_phase_routed_to_real_agent_end_to_end(tmp_path: Path) -
     assert outcome.status is ScanStatus.COMPLETED
     assert len(outcome.contracts.findings.payload["findings"]) == 1
     assert tracker.snapshot().agent_tasks == 1
+    assert {
+        observation.origin_kind.value
+        for candidate in outcome.ledger.candidates
+        for observation in candidate.observations
+    } == {"local_agent"}
 
     connection = sqlite3.connect(state_dir / "ledger.sqlite3")
     connection.row_factory = sqlite3.Row

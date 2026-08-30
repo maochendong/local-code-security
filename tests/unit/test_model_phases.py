@@ -82,11 +82,11 @@ def _candidate() -> dict[str, Any]:
 @pytest.mark.asyncio
 async def test_discovery_uses_untrusted_envelope_and_independent_task(tmp_path: Path) -> None:
     repo, inventory, chunks = _repo(tmp_path)
-    backend = FakeBackend([{"candidates": [_candidate()]}])
+    backend = FakeBackend([{"candidates": [_candidate(), _candidate(), {}]}])
     runner = StructuredPhaseRunner(backend, _profile())
     ledger = CandidateLedger("scan-1")
 
-    await runner.discover(
+    result = await runner.discover(
         scan_id="scan-1",
         inventory=inventory,
         chunks=chunks,
@@ -105,6 +105,15 @@ async def test_discovery_uses_untrusted_envelope_and_independent_task(tmp_path: 
     assert envelope["dataClassification"] == "untrusted_repository_data"
     assert "db.execute" in envelope["chunks"][0]["content"]
     assert len(ledger.candidates) == 1
+    assert result.new_candidates == 1
+    assert result.duplicate_candidates == 1
+    assert result.rejected_candidates == 1
+    assert envelope["discoveryPass"] == {
+        "focusId": None,
+        "passId": "standard-pass-1",
+        "passIndex": 1,
+        "surfaceIds": [],
+    }
 
 
 @pytest.mark.asyncio

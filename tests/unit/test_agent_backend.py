@@ -49,6 +49,15 @@ class FakeDriver:
         item = self.results.pop(0)
         if isinstance(item, BaseException):
             raise item
+        # AgentHostDriver updates this task-shared sink while proxying each
+        # request. Mirror that boundary so LocalAgentBackend's logical audit is
+        # tested against host-observed telemetry, not the JSONL completion usage.
+        telemetry = request.model_telemetry
+        if telemetry is not None:
+            telemetry.request_count += item.request_count
+            telemetry.measured_input_tokens += item.measured_input_tokens
+            telemetry.measured_output_tokens += item.measured_output_tokens
+            telemetry.usage_unavailable_count += item.usage_unavailable_count
         return item
 
 
@@ -84,6 +93,10 @@ def _outcome(payload: dict[str, Any] | None = None) -> AgentRunOutcome:
         usage=ModelUsage(100, 20, True),
         denied_tool_calls=0,
         schema_rejections=0,
+        request_count=1,
+        measured_input_tokens=100,
+        measured_output_tokens=20,
+        usage_unavailable_count=0,
     )
 
 
@@ -150,6 +163,7 @@ def _backend(
         scan_id=SCAN_ID,
         lease_id="lease-1",
         generation=1,
+        max_response_bytes=16 * 1024 * 1024,
         audit=audit,
     )
 
@@ -173,15 +187,26 @@ async def test_happy_path_returns_model_result(tmp_path: Path) -> None:
     assert result.payload == {"candidates": []}
     assert result.usage.available is True
     assert result.attempts[0].transport_attempts == 1
-    assert [event[0] for event in observer.events] == ["started", "finished"]
+    # The host-side per-HTTP proxy, not the logical agent task wrapper, owns
+    # model-call accounting. The fake driver does not issue HTTP requests.
+    assert observer.events == []
     assert tracker.snapshot().agent_tasks == 1
     assert len(audit.records) == 1
     assert audit.records[0].status == "completed"
     assert audit.records[0].phase == "discovery"
+    assert audit.records[0].request_count == 1
+    assert audit.records[0].measured_input_tokens == 100
+    assert audit.records[0].measured_output_tokens == 20
+    assert audit.records[0].usage_unavailable_count == 0
+    assert audit.records[0].usage_available is True
+    assert audit.records[0].input_tokens == 100
+    assert audit.records[0].output_tokens == 20
     request = driver.requests[0]
     assert request.parent_task_id is None
     assert request.result_schema == "candidate-set-v1"
     assert request.task_input == {"scanId": SCAN_ID}
+    assert request.model_call_observer is observer
+    assert request.token_counter is not None
 
 
 async def test_retry_uses_fresh_task_id_with_parent_link(tmp_path: Path) -> None:
@@ -209,6 +234,39 @@ async def test_exhausted_retries_raise_backend_error_with_code(tmp_path: Path) -
     assert audit.records[-1].error_code == "AGENT_PROTOCOL_ERROR"
 
 
+async def test_non_agent_failure_audits_requests_already_forwarded(tmp_path: Path) -> None:
+    from code_security.domain.errors import BudgetExceeded
+
+    class BudgetFailingDriver:
+        async def run(self, request: Any, cancellation: CancellationToken) -> AgentRunOutcome:
+            del cancellation
+            telemetry = request.model_telemetry
+            assert telemetry is not None
+            telemetry.request_count = 1
+            telemetry.usage_unavailable_count = 1
+            raise BudgetExceeded(("model_calls",))
+
+    audit = RecordingAudit()
+    backend = _backend(
+        tmp_path,
+        BudgetFailingDriver(),  # type: ignore[arg-type]
+        audit=audit,
+    )
+
+    with pytest.raises(BudgetExceeded):
+        await backend.execute(_task(), CancellationToken(), RecordingObserver())
+
+    assert len(audit.records) == 1
+    recorded = audit.records[0]
+    assert recorded.status == "failed"
+    assert recorded.error_code == "RESOURCE_BUDGET_EXHAUSTED"
+    assert recorded.request_count == 1
+    assert recorded.usage_unavailable_count == 1
+    assert recorded.usage_available is False
+    assert recorded.input_tokens is None
+    assert recorded.output_tokens is None
+
+
 async def test_agent_cancel_maps_to_model_cancel(tmp_path: Path) -> None:
     driver = FakeDriver([AgentCancelled("user_cancelled")])
     observer = RecordingObserver()
@@ -216,9 +274,10 @@ async def test_agent_cancel_maps_to_model_cancel(tmp_path: Path) -> None:
 
     with pytest.raises(ModelCancelled, match="user_cancelled"):
         await backend.execute(_task(), CancellationToken(), observer)
-    assert [event[0] for event in observer.events] == ["started", "abandoned"]
+    assert observer.events == []
     task = driver.requests[0]
     assert task.task_id.startswith("task_")
+    assert task.model_call_observer is observer
 
 
 async def test_uninitialized_context_fails_all_attempts(tmp_path: Path) -> None:

@@ -131,6 +131,9 @@ class ResourceUsageSnapshot:
 @dataclass(frozen=True, slots=True)
 class BudgetDecision:
     exhausted_dimensions: tuple[BudgetDimension, ...]
+    usage: ResourceUsageSnapshot | None = None
+    resource_budget: ResourceBudget | None = None
+    requested_input_tokens: int | None = None
 
     @property
     def allowed(self) -> bool:
@@ -138,7 +141,44 @@ class BudgetDecision:
 
     def require_allowed(self) -> None:
         if not self.allowed:
-            raise BudgetExceeded(tuple(self.exhausted_dimensions))
+            raise BudgetExceeded(
+                tuple(self.exhausted_dimensions),
+                budget=self.diagnostics(),
+            )
+
+    def diagnostics(self) -> dict[str, object] | None:
+        if self.usage is None or self.resource_budget is None:
+            return None
+        usage = self.usage
+        budget = self.resource_budget
+        return {
+            "dimensions": [item.value for item in self.exhausted_dimensions],
+            "usage": {
+                "wallClockSeconds": {
+                    "used": usage.wall_clock_seconds,
+                    "limit": budget.max_wall_clock_seconds,
+                },
+                "modelCalls": {
+                    "used": usage.model_calls,
+                    "limit": budget.max_model_calls,
+                },
+                "agentTasks": {
+                    "used": usage.agent_tasks,
+                    "limit": budget.max_agent_tasks,
+                },
+                "totalInputTokens": {
+                    "used": usage.input_tokens.input_tokens,
+                    "limit": budget.max_total_input_tokens,
+                    "usageAvailable": (
+                        usage.input_tokens.availability is UsageAvailability.AVAILABLE
+                    ),
+                    "measuredUsed": usage.measured_input_tokens,
+                    "unavailableCalls": usage.unavailable_input_usage_calls,
+                    "reservedEstimate": usage.reserved_estimated_input_tokens,
+                    "requestedEstimate": self.requested_input_tokens,
+                },
+            },
+        }
 
 
 class ResourceTracker:
@@ -198,7 +238,12 @@ class ResourceTracker:
             > self.budget.max_total_input_tokens
         ):
             exhausted.append(BudgetDimension.TOTAL_INPUT_TOKENS)
-        return BudgetDecision(tuple(dict.fromkeys(exhausted)))
+        return BudgetDecision(
+            tuple(dict.fromkeys(exhausted)),
+            snapshot,
+            self.budget,
+            estimated_input_tokens,
+        )
 
     def begin_model_call(self, estimated_input_tokens: int | None = None) -> int:
         self.evaluate_model_call(estimated_input_tokens).require_allowed()
@@ -225,7 +270,11 @@ class ResourceTracker:
         exhausted = self._common_exhaustion(snapshot)
         if snapshot.agent_tasks >= self.budget.max_agent_tasks:
             exhausted.append(BudgetDimension.AGENT_TASKS)
-        return BudgetDecision(tuple(dict.fromkeys(exhausted)))
+        return BudgetDecision(
+            tuple(dict.fromkeys(exhausted)),
+            snapshot,
+            self.budget,
+        )
 
     def begin_agent_task(self) -> None:
         self.evaluate_agent_task().require_allowed()
@@ -239,7 +288,11 @@ class ResourceTracker:
             and snapshot.measured_input_tokens >= self.budget.max_total_input_tokens
         ):
             exhausted.append(BudgetDimension.TOTAL_INPUT_TOKENS)
-        return BudgetDecision(tuple(dict.fromkeys(exhausted)))
+        return BudgetDecision(
+            tuple(dict.fromkeys(exhausted)),
+            snapshot,
+            self.budget,
+        )
 
     def _common_exhaustion(
         self, snapshot: ResourceUsageSnapshot

@@ -62,6 +62,27 @@ def test_coverage_closes_only_after_every_baseline_surface_is_final() -> None:
     coverage.require_complete()
 
 
+def test_needs_follow_up_is_closed_for_partial_but_not_complete() -> None:
+    coverage = CoverageSnapshot(
+        tuple(
+            SurfaceCoverage(
+                surface,
+                CoverageDisposition.NEEDS_FOLLOW_UP,
+                reason="deep_discovery_capped",
+            )
+            for surface in BASELINE_RISK_SURFACES
+        )
+    )
+
+    assert coverage.is_closed_for_partial
+    assert not coverage.is_complete
+    with pytest.raises(CoverageInvariantError, match="not complete"):
+        coverage.require_complete()
+
+    reopened = coverage.with_surface(SurfaceCoverage(BASELINE_RISK_SURFACES[0]))
+    assert not reopened.is_closed_for_partial
+
+
 def test_snapshot_rejects_missing_duplicate_and_extra_surfaces() -> None:
     initial = CoverageSnapshot.initial()
     with pytest.raises(CoverageInvariantError):

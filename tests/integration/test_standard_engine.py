@@ -37,14 +37,16 @@ class EmptySemgrep:
     def __init__(self) -> None:
         self.target_roots: list[Path] = []
 
-    def run(self, target_root: Path) -> SemgrepRunResult:
+    def run(self, target_root: Path, cancellation=None) -> SemgrepRunResult:  # type: ignore[no-untyped-def]
+        del cancellation
         assert target_root.is_dir()
         self.target_roots.append(target_root)
         return SemgrepRunResult("1.170.0", "a" * 64, ("semgrep", "scan"), ())
 
 
 class FailedSemgrep:
-    def run(self, target_root: Path) -> SemgrepRunResult:
+    def run(self, target_root: Path, cancellation=None) -> SemgrepRunResult:  # type: ignore[no-untyped-def]
+        del cancellation
         raise RuntimeError("unexpected fake")
 
 

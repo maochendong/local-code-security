@@ -11,7 +11,7 @@
     "snapshotDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "scanStatus": {"enum": ["completed", "completed_partial"]},
     "terminalReason": {"type": ["string", "null"]},
-    "mode": {"const": "standard"},
+    "mode": {"enum": ["standard", "deep"]},
     "coverageComplete": {"type": "boolean"},
     "recipe": {"type": "object"},
     "startedAt": {"type": "string", "format": "date-time"},

@@ -4,7 +4,7 @@ import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from code_security.adapters.inventory import Inventory
 from code_security.application.candidates import (
@@ -56,8 +56,11 @@ def build_contract_bundle(
     ledger: CandidateLedger,
     file_coverage: FileCoverageSnapshot,
     surface_coverage: CoverageSnapshot,
+    mode: Literal["standard", "deep"] = "standard",
     registry: SchemaRegistry | None = None,
 ) -> ContractBundle:
+    if mode not in {"standard", "deep"}:
+        raise ContractError("scan mode must be standard or deep")
     if status not in {ScanStatus.COMPLETED, ScanStatus.COMPLETED_PARTIAL}:
         raise ContractError("formal contracts require a completed scan status")
     if status is ScanStatus.COMPLETED and terminal_reason is not None:
@@ -79,7 +82,10 @@ def build_contract_bundle(
         raise ContractError("formal contracts cannot contain pending files")
     if status is ScanStatus.COMPLETED and not file_coverage.is_complete:
         raise ContractError("complete contracts cannot contain failed or unreviewed files")
-    surface_coverage.require_complete()
+    if status is ScanStatus.COMPLETED:
+        surface_coverage.require_complete()
+    elif not surface_coverage.is_closed_for_partial:
+        raise ContractError("partial contracts must disposition every baseline surface")
 
     findings: list[dict[str, Any]] = []
     for candidate in ledger.candidates:
@@ -103,7 +109,7 @@ def build_contract_bundle(
         "snapshotDigest": inventory.snapshot_digest,
         "scanStatus": status.value,
         "terminalReason": terminal_reason,
-        "mode": "standard",
+        "mode": mode,
         "coverageComplete": status is ScanStatus.COMPLETED,
         "recipe": dict(recipe),
         "startedAt": _rfc3339(started_at),
@@ -227,7 +233,7 @@ def _surface_payload(item: SurfaceCoverage) -> dict[str, Any]:
     return {
         "taxonomyId": item.surface.value,
         "disposition": item.disposition.value,
-        "reason": item.reason or f"standard_scan_{item.disposition.value}",
+        "reason": item.reason or f"scan_{item.disposition.value}",
         "candidateIds": sorted(item.candidate_refs),
     }
 

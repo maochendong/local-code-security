@@ -82,7 +82,11 @@ async def test_file_and_endpoint_tokenizers_cover_all_explicit_result_shapes(
     config = TokenizerConfig(
         kind="endpoint", url="http://tokenizer.test/tokenize", model="edge"
     )
-    counter = EndpointTokenCounter(config, transport=httpx.MockTransport(endpoint))
+    counter = EndpointTokenCounter(
+        config,
+        max_response_bytes=1024,
+        transport=httpx.MockTransport(endpoint),
+    )
     assert await counter.count("one") == 7
     assert await counter.count("two") == 3
     with pytest.raises(ModelBackendError, match="neither count nor tokens"):
@@ -90,14 +94,102 @@ async def test_file_and_endpoint_tokenizers_cover_all_explicit_result_shapes(
 
 
 @pytest.mark.asyncio
+async def test_endpoint_tokenizer_rejects_oversized_response_without_buffering_it() -> None:
+    secret = "tokenizer-response-must-not-leak"
+
+    async def endpoint(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=(secret * 20).encode("utf-8"))
+
+    counter = EndpointTokenCounter(
+        TokenizerConfig(
+            kind="endpoint",
+            url="http://tokenizer.test/tokenize",
+            model="edge",
+        ),
+        max_response_bytes=64,
+        transport=httpx.MockTransport(endpoint),
+    )
+    with pytest.raises(ModelBackendError, match="tokenizer endpoint response exceeded") as exc:
+        await counter.count("one")
+    assert secret not in str(exc.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_count", [True, -1])
+async def test_endpoint_tokenizer_rejects_unsafe_count_values(
+    invalid_count: object,
+) -> None:
+    async def endpoint(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"count": invalid_count})
+
+    counter = EndpointTokenCounter(
+        TokenizerConfig(
+            kind="endpoint",
+            url="http://tokenizer.test/tokenize",
+            model="edge",
+        ),
+        max_response_bytes=1_024,
+        transport=httpx.MockTransport(endpoint),
+    )
+
+    with pytest.raises(ModelBackendError, match="non-negative integer"):
+        await counter.count("untrusted source text")
+
+
+@pytest.mark.asyncio
+async def test_model_and_tokenizer_clients_ignore_ambient_http_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from code_security.adapters import model as model_module
+
+    original_client = httpx.AsyncClient
+    trust_env_values: list[object] = []
+
+    def recording_client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        trust_env_values.append(kwargs.get("trust_env"))
+        return original_client(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(model_module.httpx, "AsyncClient", recording_client)
+
+    async def tokenizer_endpoint(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"count": 1})
+
+    counter = EndpointTokenCounter(
+        TokenizerConfig(
+            kind="endpoint",
+            url="http://tokenizer.test/tokenize",
+            model="edge",
+        ),
+        max_response_bytes=1_024,
+        transport=httpx.MockTransport(tokenizer_endpoint),
+    )
+    assert await counter.count("text") == 1
+
+    async def model_endpoint(_: httpx.Request) -> httpx.Response:
+        return _response('{"value":"ok"}')
+
+    backend = StructuredModelBackend(
+        _profile(),
+        SecurityConfig(),
+        transport=httpx.MockTransport(model_endpoint),
+    )
+    assert (await backend.execute(_task())).payload == {"value": "ok"}
+    assert trust_env_values == [False, False]
+
+
+@pytest.mark.asyncio
 async def test_tokenizer_builder_uses_only_explicit_conservative_fallback(tmp_path: Path) -> None:
     missing = tmp_path / "missing.json"
     with pytest.raises(OSError):
-        build_token_counter(TokenizerConfig(kind="file", path=missing, sha256="0" * 64))
+        build_token_counter(
+            TokenizerConfig(kind="file", path=missing, sha256="0" * 64),
+            max_response_bytes=1024,
+        )
     counter = build_token_counter(
         TokenizerConfig(
             kind="file", path=missing, sha256="0" * 64, fallback="conservative"
-        )
+        ),
+        max_response_bytes=1024,
     )
     assert isinstance(counter, ConservativeTokenCounter)
     assert await counter.count("abcdef") >= 1

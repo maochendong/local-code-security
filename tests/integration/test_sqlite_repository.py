@@ -27,6 +27,7 @@ from code_security.adapters.sqlite import (
     SQLiteScanRepository,
     ValidationEntry,
 )
+from code_security.application.queries import ScanQueryService
 from code_security.domain.coverage import BASELINE_RISK_SURFACES
 from code_security.domain.errors import InvalidCanonicalPath
 from code_security.domain.models import sha256_text
@@ -45,6 +46,7 @@ def _multiprocess_claim_worker(
     barrier.wait()
     lease = repository.claim_next(
         executor_id=f"executor-{suffix}",
+        executor_affinity_digest="f" * 64,
         lease_id=f"lease-{suffix}",
         now=12.0,
         lease_ttl_seconds=100.0,
@@ -128,6 +130,7 @@ def submit(
 ) -> None:
     repository.submit(
         scan_id=scan_id,
+        executor_affinity_digest="f" * 64,
         target_id=target_id,
         target_path=f"/repositories/{target_id}",
         output_dir=f"/scan-output/{scan_id}",
@@ -150,7 +153,45 @@ def artifacts() -> tuple[ArtifactToSeal, ...]:
 
 
 def advance_to_finalization(repository: SQLiteScanRepository, lease: Lease) -> None:
-    for index, (expected, requested) in enumerate(pairwise(STANDARD_PHASE_ORDER[1:]), start=1):
+    current = repository.get_scan(lease.scan_id).phase
+    if current is ScanPhase.PREFLIGHT:
+        assert repository.promote_phase(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            expected_phase=ScanPhase.PREFLIGHT,
+            requested_phase=ScanPhase.INVENTORY,
+            now=19.0,
+        )
+        assert repository.record_inventory(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            snapshot_digest=sha256_text(f"empty:{lease.scan_id}"),
+            revision=None,
+            files=(),
+            now=19.1,
+        )
+        assert repository.promote_phase(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            expected_phase=ScanPhase.INVENTORY,
+            requested_phase=ScanPhase.SEMANTIC_CHUNKS,
+            now=19.2,
+        )
+        assert repository.record_chunks(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            chunks=(),
+            now=19.3,
+        )
+        current = ScanPhase.SEMANTIC_CHUNKS
+    start = STANDARD_PHASE_ORDER.index(current)
+    for index, (expected, requested) in enumerate(
+        pairwise(STANDARD_PHASE_ORDER[start:]), start=1
+    ):
         assert repository.promote_phase(
             scan_id=lease.scan_id,
             lease_id=lease.lease_id,
@@ -171,6 +212,13 @@ def close_coverage(repository: SQLiteScanRepository, lease: Lease) -> None:
             disposition="reviewed",
             now=40.0,
         )
+    assert repository.project_findings(
+        scan_id=lease.scan_id,
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        findings=(),
+        now=40.1,
+    )
 
 
 def advance_to_phase(
@@ -305,6 +353,7 @@ def prepare_semgrep_scan(
     submit(repository, scan_id, target_id=target_id, now=claim_now - 1)
     lease = repository.claim_next(
         executor_id=f"executor-{scan_id}",
+        executor_affinity_digest="f" * 64,
         lease_id=f"lease-{scan_id}",
         now=claim_now,
         lease_ttl_seconds=1_000.0,
@@ -336,7 +385,7 @@ def test_migration_is_idempotent_and_creates_all_m1_active_tables(
     repository: SQLiteScanRepository,
 ) -> None:
     repository.initialize(now=2.0)
-    assert repository.schema_version() == 2
+    assert repository.schema_version() == 6
     expected = {
         "schema_migrations",
         "security_targets",
@@ -440,6 +489,7 @@ def test_submit_and_read_apis_reject_invalid_or_unknown_scans(
     with pytest.raises(ValueError):
         repository.submit(
             scan_id="scan",
+            executor_affinity_digest="f" * 64,
             target_id="target",
             target_path="/repo",
             output_dir="/output",
@@ -449,6 +499,7 @@ def test_submit_and_read_apis_reject_invalid_or_unknown_scans(
     with pytest.raises(ValueError):
         repository.submit(
             scan_id="bad scan",
+            executor_affinity_digest="f" * 64,
             target_id="target",
             target_path="/repo",
             output_dir="/output",
@@ -462,6 +513,7 @@ def test_submit_and_read_apis_reject_invalid_or_unknown_scans(
     with pytest.raises(RepositoryError, match="rebound"):
         repository.submit(
             scan_id="second",
+            executor_affinity_digest="f" * 64,
             target_id="stable-target",
             target_path="/different/repository",
             output_dir="/output/second",
@@ -479,6 +531,7 @@ def test_two_repository_connections_cannot_exceed_global_quota_one(
     def claim(repo: SQLiteScanRepository, suffix: str) -> object:
         return repo.claim_next(
             executor_id=f"executor-{suffix}",
+            executor_affinity_digest="f" * 64,
             lease_id=f"lease-{suffix}",
             now=12.0,
             lease_ttl_seconds=30.0,
@@ -561,6 +614,7 @@ def test_per_target_quota_skips_blocked_fifo_item_for_next_eligible_target(
     submit(repository, "scan-b1", target_id="target-b", now=12.0)
     first = repository.claim_next(
         executor_id="executor-1",
+        executor_affinity_digest="f" * 64,
         lease_id="lease-1",
         now=13.0,
         lease_ttl_seconds=30.0,
@@ -568,6 +622,7 @@ def test_per_target_quota_skips_blocked_fifo_item_for_next_eligible_target(
     )
     second = repository.claim_next(
         executor_id="executor-2",
+        executor_affinity_digest="f" * 64,
         lease_id="lease-2",
         now=14.0,
         lease_ttl_seconds=30.0,
@@ -583,7 +638,11 @@ def test_claim_validates_limits_and_returns_none_for_an_empty_queue(
 ) -> None:
     assert (
         repository.claim_next(
-            executor_id="executor", lease_id="lease", now=1.0, lease_ttl_seconds=1.0
+            executor_id="executor",
+            executor_affinity_digest="f" * 64,
+            lease_id="lease",
+            now=1.0,
+            lease_ttl_seconds=1.0,
         )
         is None
     )
@@ -594,6 +653,7 @@ def test_claim_validates_limits_and_returns_none_for_an_empty_queue(
     ):
         values = {
             "executor_id": "executor",
+            "executor_affinity_digest": "f" * 64,
             "lease_id": "lease",
             "now": 1.0,
             "lease_ttl_seconds": 1.0,
@@ -608,7 +668,11 @@ def test_stale_generation_cannot_heartbeat_promote_or_append_event(
 ) -> None:
     submit(repository, "scan-1")
     lease = repository.claim_next(
-        executor_id="executor", lease_id="lease", now=11.0, lease_ttl_seconds=30.0
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease",
+        now=11.0,
+        lease_ttl_seconds=30.0,
     )
     assert lease is not None
     assert not repository.heartbeat(
@@ -652,7 +716,11 @@ def test_expired_holder_cannot_write_and_claim_transaction_reaps_it(
     submit(repository, "expired", target_id="target-a", now=10.0)
     submit(repository, "next", target_id="target-b", now=11.0)
     lease = repository.claim_next(
-        executor_id="executor-1", lease_id="lease-1", now=12.0, lease_ttl_seconds=5.0
+        executor_id="executor-1",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease-1",
+        now=12.0,
+        lease_ttl_seconds=5.0,
     )
     assert lease is not None and lease.scan_id == "expired"
     assert not repository.heartbeat(
@@ -671,7 +739,11 @@ def test_expired_holder_cannot_write_and_claim_transaction_reaps_it(
         now=17.0,
     )
     claimed = repository.claim_next(
-        executor_id="executor-2", lease_id="lease-2", now=17.0, lease_ttl_seconds=5.0
+        executor_id="executor-2",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease-2",
+        now=17.0,
+        lease_ttl_seconds=5.0,
     )
     assert claimed is not None and claimed.scan_id == "next"
     assert repository.get_scan("expired").status is ScanStatus.INTERRUPTED
@@ -697,7 +769,11 @@ def test_queued_and_running_cancel_are_idempotent_and_holder_fenced(
 
     submit(repository, "running", now=20.0)
     lease = repository.claim_next(
-        executor_id="executor", lease_id="lease", now=21.0, lease_ttl_seconds=30.0
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease",
+        now=21.0,
+        lease_ttl_seconds=30.0,
     )
     assert lease is not None
     assert (
@@ -729,7 +805,11 @@ def test_cancel_validation_and_different_idempotency_key_do_not_duplicate_intent
         )
     submit(repository, "running")
     lease = repository.claim_next(
-        executor_id="executor", lease_id="lease", now=11.0, lease_ttl_seconds=30.0
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease",
+        now=11.0,
+        lease_ttl_seconds=30.0,
     )
     assert lease is not None
     with pytest.raises(ValueError):
@@ -749,14 +829,22 @@ def test_expired_lease_is_interrupted_or_cancelled_when_cancel_precedes_reaper(
 ) -> None:
     submit(repository, "interrupted", now=10.0)
     first = repository.claim_next(
-        executor_id="executor-1", lease_id="lease-1", now=11.0, lease_ttl_seconds=5.0
+        executor_id="executor-1",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease-1",
+        now=11.0,
+        lease_ttl_seconds=5.0,
     )
     assert first is not None
     assert repository.reap_expired(now=16.0)[0].status is ScanStatus.INTERRUPTED
 
     submit(repository, "cancelled", now=20.0)
     second = repository.claim_next(
-        executor_id="executor-2", lease_id="lease-2", now=21.0, lease_ttl_seconds=5.0
+        executor_id="executor-2",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease-2",
+        now=21.0,
+        lease_ttl_seconds=5.0,
     )
     assert second is not None
     repository.request_cancel(
@@ -770,7 +858,11 @@ def test_seal_is_atomic_complete_and_beats_only_later_cancel(
 ) -> None:
     submit(repository, "scan-1")
     lease = repository.claim_next(
-        executor_id="executor", lease_id="lease", now=11.0, lease_ttl_seconds=100.0
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease",
+        now=11.0,
+        lease_ttl_seconds=100.0,
     )
     assert lease is not None
     advance_to_finalization(repository, lease)
@@ -819,12 +911,55 @@ def test_seal_is_atomic_complete_and_beats_only_later_cancel(
         connection.close()
 
 
+def test_formal_contract_rejects_an_unrecorded_inventory_snapshot(
+    repository: SQLiteScanRepository,
+) -> None:
+    submit(repository, "missing-inventory")
+    lease = repository.claim_next(
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease-missing-inventory",
+        now=11.0,
+        lease_ttl_seconds=100.0,
+    )
+    assert lease is not None
+    for index, (expected, requested) in enumerate(
+        pairwise(STANDARD_PHASE_ORDER[1:]), start=1
+    ):
+        assert repository.promote_phase(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            expected_phase=expected,
+            requested_phase=requested,
+            now=20.0 + index,
+        )
+    close_coverage(repository, lease)
+
+    with pytest.raises(sqlite3.IntegrityError, match="recorded inventory"):
+        repository.seal(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            status=ScanStatus.COMPLETED,
+            artifacts=artifacts(),
+            coverage_complete=True,
+            now=50.0,
+        )
+    assert repository.artifacts(lease.scan_id) == ()
+    assert repository.get_scan(lease.scan_id).status is ScanStatus.RUNNING
+
+
 def test_cancel_committed_before_seal_prevents_artifact_contract(
     repository: SQLiteScanRepository,
 ) -> None:
     submit(repository, "scan-1")
     lease = repository.claim_next(
-        executor_id="executor", lease_id="lease", now=11.0, lease_ttl_seconds=100.0
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease",
+        now=11.0,
+        lease_ttl_seconds=100.0,
     )
     assert lease is not None
     advance_to_finalization(repository, lease)
@@ -853,7 +988,11 @@ def test_multiprocess_cancel_vs_seal_has_exactly_one_committed_winner(
 ) -> None:
     submit(repository, "scan-1")
     lease = repository.claim_next(
-        executor_id="executor", lease_id="lease", now=11.0, lease_ttl_seconds=100.0
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease",
+        now=11.0,
+        lease_ttl_seconds=100.0,
     )
     assert lease is not None
     advance_to_finalization(repository, lease)
@@ -905,7 +1044,11 @@ def test_seal_rejects_invalid_sets_stale_fences_and_open_coverage(
 ) -> None:
     submit(repository, "scan-1")
     lease = repository.claim_next(
-        executor_id="executor", lease_id="lease", now=11.0, lease_ttl_seconds=100.0
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease",
+        now=11.0,
+        lease_ttl_seconds=100.0,
     )
     assert lease is not None
     advance_to_finalization(repository, lease)
@@ -956,7 +1099,11 @@ def test_partial_seal_requires_reason_and_allows_needs_follow_up_surface(
 ) -> None:
     submit(repository, "scan-1")
     lease = repository.claim_next(
-        executor_id="executor", lease_id="lease", now=11.0, lease_ttl_seconds=100.0
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease",
+        now=11.0,
+        lease_ttl_seconds=100.0,
     )
     assert lease is not None
     advance_to_finalization(repository, lease)
@@ -998,7 +1145,11 @@ def test_valid_holder_can_finish_without_contract_but_stale_or_cancelled_holder_
 ) -> None:
     submit(repository, "failed")
     lease = repository.claim_next(
-        executor_id="executor", lease_id="lease", now=11.0, lease_ttl_seconds=100.0
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease",
+        now=11.0,
+        lease_ttl_seconds=100.0,
     )
     assert lease is not None
     assert not repository.finish_without_contract(
@@ -1024,7 +1175,11 @@ def test_valid_holder_can_finish_without_contract_but_stale_or_cancelled_holder_
 
     submit(repository, "cancel-first", now=20.0)
     cancelled_lease = repository.claim_next(
-        executor_id="executor-2", lease_id="lease-2", now=21.0, lease_ttl_seconds=100.0
+        executor_id="executor-2",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease-2",
+        now=21.0,
+        lease_ttl_seconds=100.0,
     )
     assert cancelled_lease is not None
     repository.request_cancel(
@@ -1045,7 +1200,11 @@ def test_finish_without_contract_validates_status_and_reason(
 ) -> None:
     submit(repository, "scan-1")
     lease = repository.claim_next(
-        executor_id="executor", lease_id="lease", now=11.0, lease_ttl_seconds=100.0
+        executor_id="executor",
+        executor_affinity_digest="f" * 64,
+        lease_id="lease",
+        now=11.0,
+        lease_ttl_seconds=100.0,
     )
     assert lease is not None
     with pytest.raises(ValueError):
@@ -1126,6 +1285,7 @@ def test_inventory_and_chunks_are_fenced_idempotent_and_auditable(
     submit(repository, "ledger-scan")
     lease = repository.claim_next(
         executor_id="executor-ledger",
+        executor_affinity_digest="f" * 64,
         lease_id="lease-ledger",
         now=11.0,
         lease_ttl_seconds=1_000.0,
@@ -1409,6 +1569,10 @@ def test_model_call_ledger_preserves_usage_unknown_and_never_stores_raw_content(
         duration_seconds=2.5,
         finish_reason="stop",
         schema_attempts=1,
+        request_count=2,
+        measured_input_tokens=4_096,
+        measured_output_tokens=512,
+        usage_unavailable_count=0,
     )
     unknown = ModelCallEntry(
         call_id="call-usage-unknown",
@@ -1425,6 +1589,10 @@ def test_model_call_ledger_preserves_usage_unknown_and_never_stores_raw_content(
         request_digest=sha256_text("second request envelope"),
         response_digest=sha256_text("second response envelope"),
         status="completed",
+        request_count=1,
+        measured_input_tokens=0,
+        measured_output_tokens=0,
+        usage_unavailable_count=1,
     )
     failed = ModelCallEntry(
         call_id="call-context-failed",
@@ -1442,6 +1610,10 @@ def test_model_call_ledger_preserves_usage_unknown_and_never_stores_raw_content(
         response_digest=None,
         status="failed",
         error_code="MODEL_CONTEXT_EXCEEDED",
+        request_count=0,
+        measured_input_tokens=0,
+        measured_output_tokens=0,
+        usage_unavailable_count=0,
     )
     assert repository.record_model_call(
         scan_id=lease.scan_id,
@@ -1538,7 +1710,8 @@ def test_model_call_ledger_preserves_usage_unknown_and_never_stores_raw_content(
     progress = repository.scan_progress(lease.scan_id)
     assert progress["model_calls"] == 3
     assert progress["measured_input_tokens"] == 4_096
-    assert progress["input_usage_unavailable_calls"] == 2
+    assert progress["input_usage_unavailable_calls"] == 1
+    assert ScanQueryService(repository).status(lease.scan_id)["progress"]["modelCalls"] == 3
 
     connection = sqlite3.connect(repository.database_path)
     try:
@@ -1547,7 +1720,14 @@ def test_model_call_ledger_preserves_usage_unknown_and_never_stores_raw_content(
         connection.close()
     assert "prompt" not in columns
     assert "response" not in columns
-    assert {"request_digest", "response_digest"} <= columns
+    assert {
+        "request_digest",
+        "response_digest",
+        "request_count",
+        "measured_input_tokens",
+        "measured_output_tokens",
+        "usage_unavailable_count",
+    } <= columns
 
 
 def test_ledger_is_scan_owned_cancel_fenced_and_terminally_immutable(

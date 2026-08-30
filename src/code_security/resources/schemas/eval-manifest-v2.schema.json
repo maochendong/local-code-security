@@ -1,0 +1,320 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-security:eval-manifest-v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "bundleId",
+    "bundleKind",
+    "benchmarkProtocolId",
+    "track",
+    "mode",
+    "phase",
+    "backend",
+    "budgetTier",
+    "modelProfile",
+    "protocolInputs",
+    "decoding",
+    "budgets",
+    "trials",
+    "runtime",
+    "referenceMetadata",
+    "artifacts"
+  ],
+  "properties": {
+    "schemaVersion": {"const": "eval-manifest-v2"},
+    "bundleId": {"$ref": "#/$defs/digest"},
+    "bundleKind": {"enum": ["candidate", "reference", "qualification"]},
+    "benchmarkProtocolId": {"$ref": "#/$defs/digest"},
+    "track": {
+      "enum": [
+        "scanner-e2e",
+        "model-capability-core",
+        "model-capability-agentic"
+      ]
+    },
+    "mode": {"enum": ["scanner", "core", "agentic"]},
+    "phase": {"enum": ["full", "discovery", "validation", "attack_path"]},
+    "backend": {"enum": ["scan-engine", "structured-model", "local-agent-jsonl"]},
+    "budgetTier": {"type": ["integer", "null"]},
+    "modelProfile": {"$ref": "#/$defs/modelProfile"},
+    "protocolInputs": {"$ref": "#/$defs/protocolInputs"},
+    "decoding": {"$ref": "#/$defs/decoding"},
+    "budgets": {"$ref": "#/$defs/budgets"},
+    "trials": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/trial"}
+    },
+    "runtime": {"$ref": "#/$defs/runtime"},
+    "referenceMetadata": {
+      "oneOf": [
+        {"type": "null"},
+        {"$ref": "#/$defs/referenceMetadata"}
+      ]
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/artifact"}
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "track": {"const": "scanner-e2e"},
+        "mode": {"const": "scanner"},
+        "phase": {"const": "full"},
+        "backend": {"const": "scan-engine"},
+        "budgetTier": {"type": "null"},
+        "protocolInputs": {
+          "properties": {
+            "analyzer": {
+              "properties": {
+                "mode": {"const": "frozen"},
+                "version": {"type": "string", "minLength": 1},
+                "digest": {"$ref": "#/$defs/digest"}
+              }
+            },
+            "agent": {"type": ["string", "null"]},
+            "toolset": {"type": ["string", "null"]}
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "track": {"const": "model-capability-core"},
+        "mode": {"const": "core"},
+        "phase": {"enum": ["discovery", "validation", "attack_path"]},
+        "backend": {"const": "structured-model"},
+        "budgetTier": {"enum": [32768, 49152, 65536]},
+        "protocolInputs": {
+          "properties": {
+            "analyzer": {"$ref": "#/$defs/disabledAnalyzer"},
+            "agent": {"type": "null"},
+            "toolset": {"type": "null"}
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "track": {"const": "model-capability-agentic"},
+        "mode": {"const": "agentic"},
+        "phase": {"enum": ["discovery", "validation", "attack_path"]},
+        "backend": {"const": "local-agent-jsonl"},
+        "budgetTier": {"enum": [32768, 49152, 65536]},
+        "protocolInputs": {
+          "properties": {
+            "analyzer": {"$ref": "#/$defs/disabledAnalyzer"},
+            "agent": {"$ref": "#/$defs/digest"},
+            "toolset": {"$ref": "#/$defs/digest"}
+          }
+        }
+      }
+    }
+  ],
+  "allOf": [
+    {
+      "if": {"properties": {"bundleKind": {"const": "reference"}}},
+      "then": {"properties": {"referenceMetadata": {"$ref": "#/$defs/referenceMetadata"}}}
+    }
+  ],
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "modelProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "modelId",
+        "artifactRevision",
+        "artifactDigest",
+        "quantization",
+        "serverVersion",
+        "tokenizerDigest",
+        "chatTemplateDigest"
+      ],
+      "properties": {
+        "provider": {"type": "string", "minLength": 1},
+        "modelId": {"type": "string", "minLength": 1},
+        "artifactRevision": {"type": "string", "minLength": 1},
+        "artifactDigest": {
+          "oneOf": [{"$ref": "#/$defs/digest"}, {"const": "unavailable"}]
+        },
+        "quantization": {"type": "string", "minLength": 1},
+        "serverVersion": {"type": "string", "minLength": 1},
+        "tokenizerDigest": {"$ref": "#/$defs/digestOrUnavailable"},
+        "chatTemplateDigest": {"$ref": "#/$defs/digestOrUnavailable"}
+      }
+    },
+    "digestOrUnavailable": {
+      "oneOf": [{"$ref": "#/$defs/digest"}, {"const": "unavailable"}]
+    },
+    "analyzer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "version", "digest"],
+      "properties": {
+        "mode": {"enum": ["disabled", "frozen"]},
+        "version": {"type": ["string", "null"]},
+        "digest": {
+          "oneOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]
+        }
+      }
+    },
+    "disabledAnalyzer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "version", "digest"],
+      "properties": {
+        "mode": {"const": "disabled"},
+        "version": {"type": "null"},
+        "digest": {"type": "null"}
+      }
+    },
+    "protocolInputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "corpus",
+        "gold",
+        "scorer",
+        "taskPackets",
+        "prompt",
+        "schema",
+        "taxonomy",
+        "analyzer",
+        "adapter",
+        "agent",
+        "toolset",
+        "budget",
+        "decoding"
+      ],
+      "properties": {
+        "corpus": {"$ref": "#/$defs/digest"},
+        "gold": {"$ref": "#/$defs/digest"},
+        "scorer": {"$ref": "#/$defs/digest"},
+        "taskPackets": {"$ref": "#/$defs/digest"},
+        "prompt": {"$ref": "#/$defs/digest"},
+        "schema": {"$ref": "#/$defs/digest"},
+        "taxonomy": {"$ref": "#/$defs/digest"},
+        "analyzer": {"$ref": "#/$defs/analyzer"},
+        "adapter": {"$ref": "#/$defs/digest"},
+        "agent": {"oneOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
+        "toolset": {"oneOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
+        "budget": {"$ref": "#/$defs/digest"},
+        "decoding": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "decoding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "temperature",
+        "topP",
+        "reasoningMode",
+        "reasoningRequest",
+        "structuredOutput",
+        "maxSchemaRetries",
+        "tokenizerKind"
+      ],
+      "properties": {
+        "temperature": {"type": "number", "minimum": 0},
+        "topP": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "reasoningMode": {"enum": ["disabled", "enabled"]},
+        "reasoningRequest": {"type": "object"},
+        "structuredOutput": {"enum": ["json_schema", "json_object", "grammar"]},
+        "maxSchemaRetries": {"type": "integer", "minimum": 0, "maximum": 2},
+        "tokenizerKind": {"enum": ["file", "endpoint", "conservative"]}
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contextWindow",
+        "workingContext",
+        "reservedCompletion",
+        "maxOutputTokens",
+        "maxCalls",
+        "maxWallClockSeconds",
+        "maxVisibleEvidenceBytes"
+      ],
+      "properties": {
+        "contextWindow": {"type": "integer", "minimum": 1},
+        "workingContext": {"type": "integer", "minimum": 1},
+        "reservedCompletion": {"type": "integer", "minimum": 16384},
+        "maxOutputTokens": {"type": "integer", "minimum": 1},
+        "maxCalls": {"type": "integer", "minimum": 1},
+        "maxWallClockSeconds": {"type": "integer", "minimum": 1},
+        "maxVisibleEvidenceBytes": {"type": "integer", "minimum": 1}
+      }
+    },
+    "trial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trialId", "seed"],
+      "properties": {
+        "trialId": {"type": "string", "minLength": 1},
+        "seed": {"type": "integer"}
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pythonVersion", "platform", "hardware", "capturedAt"],
+      "properties": {
+        "pythonVersion": {"type": "string", "minLength": 1},
+        "platform": {"type": "string", "minLength": 1},
+        "hardware": {"type": "string", "minLength": 1},
+        "capturedAt": {"type": "string", "format": "date-time"}
+      }
+    },
+    "referenceMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "endpoint",
+        "region",
+        "apiVersion",
+        "serverFingerprint",
+        "canaryDigest",
+        "capturedAt",
+        "mutableAlias",
+        "maxBaselineAgeDays"
+      ],
+      "properties": {
+        "provider": {"type": "string", "minLength": 1},
+        "endpoint": {"type": "string", "minLength": 1},
+        "region": {"type": "string", "minLength": 1},
+        "apiVersion": {"type": "string", "minLength": 1},
+        "serverFingerprint": {"type": "string", "minLength": 1},
+        "canaryDigest": {"$ref": "#/$defs/digest"},
+        "capturedAt": {"type": "string", "format": "date-time"},
+        "mutableAlias": {"type": "boolean"},
+        "maxBaselineAgeDays": {"type": ["integer", "null"], "minimum": 1}
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "mediaType", "sha256", "size"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._/-]+\\.json$"
+        },
+        "mediaType": {"const": "application/json"},
+        "sha256": {"$ref": "#/$defs/digest"},
+        "size": {"type": "integer", "minimum": 1}
+      }
+    }
+  }
+}

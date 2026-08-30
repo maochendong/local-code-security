@@ -15,7 +15,7 @@ def _config(tmp_path: Path) -> Path:
     path = tmp_path / "config.toml"
     path.write_text(
         f"""
-state_dir = "{tmp_path / 'state'}"
+state_dir = "{tmp_path / "state"}"
 selected_model = "local"
 
 [models.local]
@@ -78,11 +78,37 @@ def test_foreground_cli_returns_partial_and_cross_process_show_reads_sealed_refs
     assert len(json.loads(shown.stdout)["artifacts"]) == 5
 
 
-@pytest.mark.parametrize("arguments", [("mcp",), ("scan", ".", "--mode", "deep")])
-def test_m1_unavailable_surfaces_use_stable_error_and_exit_two(
-    tmp_path: Path, arguments: tuple[str, ...]
+def test_deep_cli_runs_the_shared_engine_and_seals_truthful_partial(
+    tmp_path: Path,
 ) -> None:
-    result = _run(_config(tmp_path), *arguments)
+    config = _config(tmp_path)
+    target = tmp_path / "repo"
+    target.mkdir()
+    (target / "app.py").write_text("print('hello')\n", encoding="utf-8")
+
+    result = _run(config, "scan", str(target), "--mode", "deep")
 
     assert result.returncode == 2
-    assert json.loads(result.stderr)["error"]["code"] == "FEATURE_NOT_AVAILABLE"
+    lines = [json.loads(line) for line in result.stdout.splitlines()]
+    assert lines[0]["status"] == "queued"
+    assert lines[1]["status"] == "completed_partial"
+    manifest_ref = next(
+        item for item in lines[1]["artifacts"] if item["kind"] == "manifest"
+    )
+    manifest = json.loads(
+        (
+            tmp_path
+            / "state"
+            / "scans"
+            / lines[0]["scanId"]
+            / manifest_ref["path"]
+        ).read_text(encoding="utf-8")
+    )
+    assert manifest["mode"] == "deep"
+
+
+def test_mcp_fails_closed_without_an_explicit_repository_allowlist(tmp_path: Path) -> None:
+    result = _run(_config(tmp_path), "mcp")
+
+    assert result.returncode == 2
+    assert json.loads(result.stderr)["error"]["code"] == "ConfigError"

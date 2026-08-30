@@ -138,6 +138,10 @@ threat_model = "agent:local"
             "model_profile": "local",
             "session_mode": "per_task",
             "allow_unsandboxed_agent": False,
+            "startup_timeout_seconds": 10,
+            "task_timeout_seconds": 1800,
+            "cancel_grace_seconds": 5,
+            "completion_exit_grace_seconds": 2,
             "command": ["code-security-agent-jsonl"],
         }
     }

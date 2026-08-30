@@ -89,6 +89,52 @@ def test_missing_provider_usage_is_unavailable_not_zero() -> None:
     assert tracker.evaluate_model_call().allowed
 
 
+def test_budget_error_reports_used_limits_and_unavailable_token_usage() -> None:
+    tracker = ResourceTracker(
+        budget(max_model_calls=1),
+        ManualClock(),
+    )
+    reservation = tracker.begin_model_call(4)
+    tracker.finish_model_call(reservation, TokenUsage.unavailable())
+
+    with pytest.raises(BudgetExceeded) as raised:
+        tracker.begin_model_call(2)
+
+    diagnostics = raised.value.details["budget"]
+    assert diagnostics["dimensions"] == ["model_calls"]
+    assert diagnostics["usage"]["modelCalls"] == {"used": 1, "limit": 1}
+    assert diagnostics["usage"]["totalInputTokens"] == {
+        "used": None,
+        "limit": 10,
+        "usageAvailable": False,
+        "measuredUsed": 0,
+        "unavailableCalls": 1,
+        "reservedEstimate": 0,
+        "requestedEstimate": 2,
+    }
+
+
+def test_token_budget_error_reports_actual_and_requested_usage() -> None:
+    tracker = ResourceTracker(budget(), ManualClock())
+    reservation = tracker.begin_model_call(9)
+    tracker.finish_model_call(reservation, TokenUsage.measured(9))
+
+    with pytest.raises(BudgetExceeded) as raised:
+        tracker.begin_model_call(2)
+
+    diagnostics = raised.value.details["budget"]
+    assert diagnostics["dimensions"] == ["total_input_tokens"]
+    assert diagnostics["usage"]["totalInputTokens"] == {
+        "used": 9,
+        "limit": 10,
+        "usageAvailable": True,
+        "measuredUsed": 9,
+        "unavailableCalls": 0,
+        "reservedEstimate": 0,
+        "requestedEstimate": 2,
+    }
+
+
 def test_abandoned_request_counts_as_a_call_with_unavailable_usage() -> None:
     tracker = ResourceTracker(budget(), ManualClock())
     reservation = tracker.begin_model_call(5)

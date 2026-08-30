@@ -173,6 +173,12 @@ class CoverageSnapshot:
     def is_complete(self) -> bool:
         return not self.unresolved
 
+    @property
+    def is_closed_for_partial(self) -> bool:
+        """Whether every baseline surface has an explicit final or follow-up state."""
+
+        return all(item.disposition is not None for item in self.surfaces)
+
     def with_surface(self, coverage: SurfaceCoverage) -> CoverageSnapshot:
         if coverage.surface not in self.by_surface:
             raise CoverageInvariantError("model-created completeness surfaces are forbidden")

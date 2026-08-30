@@ -26,6 +26,17 @@ from .coverage import (
     SupplementalOpenQuestion,
     SurfaceCoverage,
 )
+from .deep import (
+    FIXED_DEEP_FOCUSES,
+    DeepFocus,
+    DeepPassController,
+    DeepPassDirective,
+    DeepPassResult,
+    DeepPassStatus,
+    DeepScanPolicy,
+    DeepStopDecision,
+    DeepStopReason,
+)
 from .errors import DomainError, ErrorCode
 from .identity import (
     CandidateIdentity,
@@ -68,6 +79,7 @@ from .states import (
 
 __all__ = [
     "BASELINE_RISK_SURFACES",
+    "FIXED_DEEP_FOCUSES",
     "REDACTED",
     "STANDARD_PHASE_ORDER",
     "TERMINAL_SCAN_STATUSES",
@@ -79,6 +91,14 @@ __all__ = [
     "CoverageEvidence",
     "CoverageEvidenceKind",
     "CoverageSnapshot",
+    "DeepFocus",
+    "DeepPassController",
+    "DeepPassDirective",
+    "DeepPassResult",
+    "DeepPassStatus",
+    "DeepScanPolicy",
+    "DeepStopDecision",
+    "DeepStopReason",
     "DomainError",
     "ErrorCode",
     "ExitCode",

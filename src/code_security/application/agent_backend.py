@@ -18,6 +18,7 @@ from typing import Any
 
 from code_security.adapters.agent_host import (
     AgentHostDriver,
+    AgentModelTelemetry,
     AgentRunOutcome,
     AgentRunRequest,
 )
@@ -36,7 +37,6 @@ from code_security.adapters.model import (
     ModelExecutionAudit,
     ModelExecutionObserver,
     ModelResult,
-    ModelUsage,
     StructuredTask,
     build_token_counter,
 )
@@ -74,6 +74,7 @@ class LocalAgentBackend:
         scan_id: str,
         lease_id: str,
         generation: int,
+        max_response_bytes: int,
         audit: ModelExecutionObserver | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -89,7 +90,10 @@ class LocalAgentBackend:
         self._generation = generation
         self._audit = audit
         self._clock = clock
-        self._token_counter = build_token_counter(profile.tokenizer)
+        self._token_counter = build_token_counter(
+            profile.tokenizer,
+            max_response_bytes=max_response_bytes,
+        )
 
     async def execute(
         self,
@@ -113,75 +117,101 @@ class LocalAgentBackend:
                 f"{self._profile.working_context}"
             )
 
-        reservation = observer.started(estimated_input) if observer else None
         started = time.monotonic()
+        model_telemetry = AgentModelTelemetry()
         attempts = 0
         parent_task_id: str | None = None
         last_error: AgentBackendError | None = None
-        try:
-            for _ in range(self._profile.max_schema_retries + 1):
-                if cancellation.cancelled:
-                    raise ModelCancelled(cancellation.reason or "cancelled")
-                attempts += 1
-                task_id = f"task_{uuid.uuid4().hex}"
-                self._tracker.begin_agent_task()
-                try:
-                    outcome = await self._driver.run(
-                        self._run_request(task, task_id, parent_task_id),
-                        cancellation,
-                    )
-                except AgentCancelled as exc:
-                    self._record_audit(
-                        task,
-                        status="cancelled",
-                        error_code=AgentCancelled.code,
-                        estimated_input=estimated_input,
-                        outcome=None,
-                        started=started,
-                        attempts=attempts,
-                    )
-                    raise ModelCancelled(str(exc) or "cancelled") from exc
-                except AgentBackendError as exc:
-                    last_error = exc
-                    parent_task_id = task_id
-                    continue
-                if observer is not None:
-                    observer.finished(reservation, outcome.usage)
+        for _ in range(self._profile.max_schema_retries + 1):
+            if cancellation.cancelled:
                 self._record_audit(
                     task,
-                    status="completed",
-                    error_code=None,
+                    status="cancelled",
+                    error_code=ModelCancelled.code,
                     estimated_input=estimated_input,
-                    outcome=outcome,
+                    outcome=None,
                     started=started,
                     attempts=attempts,
+                    model_telemetry=model_telemetry,
                 )
-                return self._result(task, estimated_input, outcome, started, attempts)
-            assert last_error is not None
+                raise ModelCancelled(cancellation.reason or "cancelled")
+            attempts += 1
+            task_id = f"task_{uuid.uuid4().hex}"
+            try:
+                self._tracker.begin_agent_task()
+                outcome = await self._driver.run(
+                    self._run_request(
+                        task,
+                        task_id,
+                        parent_task_id,
+                        observer,
+                        model_telemetry,
+                    ),
+                    cancellation,
+                )
+            except AgentCancelled as exc:
+                self._record_audit(
+                    task,
+                    status="cancelled",
+                    error_code=AgentCancelled.code,
+                    estimated_input=estimated_input,
+                    outcome=None,
+                    started=started,
+                    attempts=attempts,
+                    model_telemetry=model_telemetry,
+                )
+                raise ModelCancelled(str(exc) or "cancelled") from exc
+            except AgentBackendError as exc:
+                last_error = exc
+                parent_task_id = task_id
+                continue
+            except BaseException as exc:
+                self._record_audit(
+                    task,
+                    status="failed",
+                    error_code=str(getattr(exc, "code", type(exc).__name__)),
+                    estimated_input=estimated_input,
+                    outcome=None,
+                    started=started,
+                    attempts=attempts,
+                    model_telemetry=model_telemetry,
+                )
+                raise
             self._record_audit(
                 task,
-                status="failed",
-                error_code=last_error.code,
+                status="completed",
+                error_code=None,
                 estimated_input=estimated_input,
-                outcome=None,
+                outcome=outcome,
                 started=started,
                 attempts=attempts,
+                model_telemetry=model_telemetry,
             )
-            raise LocalAgentBackendError(
-                last_error.code,
-                f"agent phase {task.phase!r} failed after {attempts} task(s): "
-                f"{last_error}",
-            )
-        except BaseException:
-            if observer is not None:
-                observer.abandoned(reservation)
-            raise
+            return self._result(task, estimated_input, outcome, started, attempts)
+        assert last_error is not None
+        self._record_audit(
+            task,
+            status="failed",
+            error_code=last_error.code,
+            estimated_input=estimated_input,
+            outcome=None,
+            started=started,
+            attempts=attempts,
+            model_telemetry=model_telemetry,
+        )
+        raise LocalAgentBackendError(
+            last_error.code,
+            f"agent phase {task.phase!r} failed after {attempts} task(s): "
+            f"{last_error}",
+        )
 
     def _run_request(
         self,
         task: StructuredTask,
         task_id: str,
         parent_task_id: str | None,
+        observer: ModelCallObserver | None,
+        model_telemetry: AgentModelTelemetry,
     ) -> AgentRunRequest:
         assert task.packet is not None
         context = self._context
@@ -215,6 +245,9 @@ class LocalAgentBackend:
             lease_id=self._lease_id,
             generation=self._generation,
             parent_task_id=parent_task_id,
+            model_call_observer=observer,
+            token_counter=self._token_counter,
+            model_telemetry=model_telemetry,
         )
 
     @staticmethod
@@ -248,11 +281,12 @@ class LocalAgentBackend:
         outcome: AgentRunOutcome | None,
         started: float,
         attempts: int,
+        model_telemetry: AgentModelTelemetry,
     ) -> None:
         if self._audit is None:
             return
-        usage: ModelUsage | None = outcome.usage if outcome else None
-        available = bool(usage and usage.available)
+        request_count = model_telemetry.request_count
+        available = request_count > 0 and model_telemetry.usage_unavailable_count == 0
         self._audit.recorded(
             ModelExecutionAudit(
                 phase=task.phase,
@@ -261,8 +295,16 @@ class LocalAgentBackend:
                 error_code=error_code,
                 schema_attempts=attempts,
                 estimated_input_tokens=estimated_input,
-                input_tokens=usage.input_tokens if available and usage else None,
-                output_tokens=usage.output_tokens if available and usage else None,
+                request_count=request_count,
+                measured_input_tokens=model_telemetry.measured_input_tokens,
+                measured_output_tokens=model_telemetry.measured_output_tokens,
+                usage_unavailable_count=model_telemetry.usage_unavailable_count,
+                input_tokens=(
+                    model_telemetry.measured_input_tokens if available else None
+                ),
+                output_tokens=(
+                    model_telemetry.measured_output_tokens if available else None
+                ),
                 usage_available=available,
                 request_digest=sha256_bytes(canonical_bytes(task.packet or {})),
                 response_digest=outcome.payload_digest if outcome else None,
@@ -312,6 +354,10 @@ class RepositoryModelAuditObserver:
             context_window=self._profile.context_window,
             working_context=self._profile.working_context,
             estimated_input_tokens=audit.estimated_input_tokens,
+            request_count=audit.request_count,
+            measured_input_tokens=audit.measured_input_tokens,
+            measured_output_tokens=audit.measured_output_tokens,
+            usage_unavailable_count=audit.usage_unavailable_count,
             usage_available=audit.usage_available,
             input_tokens=audit.input_tokens,
             output_tokens=audit.output_tokens,

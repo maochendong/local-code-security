@@ -65,13 +65,22 @@ class InvalidPhaseTransition(DomainError):
 
 
 class BudgetExceeded(DomainError):
-    def __init__(self, dimensions: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        dimensions: tuple[str, ...],
+        *,
+        budget: Mapping[str, Any] | None = None,
+    ) -> None:
+        normalized = tuple(str(item) for item in dimensions)
+        details: dict[str, Any] = {"dimensions": normalized}
+        if budget is not None:
+            details["budget"] = dict(budget)
         super().__init__(
             ErrorCode.RESOURCE_BUDGET_EXHAUSTED,
             "one or more scan resource budgets are exhausted",
-            details={"dimensions": dimensions},
+            details=details,
         )
-        self.dimensions = dimensions
+        self.dimensions = normalized
 
 
 class MonotonicClockRegression(DomainError):

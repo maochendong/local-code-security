@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 import stat
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from code_security.adapters.model import CancellationToken, ModelCancelled
 from code_security.adapters.semgrep import (
     SemgrepExecutionError,
     SemgrepInvalidOutput,
@@ -104,6 +107,47 @@ def _write_fake_semgrep(tmp_path: Path, scan_body: str) -> tuple[Path, Path]:
     )
     executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
     return executable, record
+
+
+def _write_blocking_process_group_semgrep(
+    tmp_path: Path,
+    *,
+    blocked_phase: str,
+) -> tuple[Path, Path, Path]:
+    executable = tmp_path / f"blocking-semgrep-{blocked_phase}"
+    ready = tmp_path / f"{blocked_phase}-ready"
+    heartbeat = tmp_path / f"{blocked_phase}-child-heartbeat"
+    child = (
+        "import pathlib,time\n"
+        f"path=pathlib.Path({str(heartbeat)!r})\n"
+        "while True:\n"
+        "    with path.open('a', encoding='utf-8') as stream:\n"
+        "        stream.write('x')\n"
+        "    time.sleep(0.01)\n"
+    )
+    executable.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, pathlib, subprocess, sys, time\n"
+        f"blocked_phase={blocked_phase!r}\n"
+        f"ready=pathlib.Path({str(ready)!r})\n"
+        f"child={child!r}\n"
+        "phase='version' if sys.argv[1:] == ['--version'] else 'scan'\n"
+        "if phase == blocked_phase:\n"
+        "    subprocess.Popen([sys.executable, '-c', child])\n"
+        f"    heartbeat=pathlib.Path({str(heartbeat)!r})\n"
+        "    while not heartbeat.exists():\n"
+        "        time.sleep(0.005)\n"
+        "    ready.write_text('ready', encoding='utf-8')\n"
+        "    while True:\n"
+        "        time.sleep(1)\n"
+        "if phase == 'version':\n"
+        "    print('1.99.0')\n"
+        "else:\n"
+        "    print(json.dumps({'version':'1.99.0','results':[],'errors':[]}))\n",
+        encoding="utf-8",
+    )
+    executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
+    return executable, ready, heartbeat
 
 
 def test_rules_digest_is_location_independent_and_content_sensitive(tmp_path: Path) -> None:
@@ -418,3 +462,45 @@ def test_rules_digest_rejects_symlinks(tmp_path: Path) -> None:
     link.symlink_to(rule)
     with pytest.raises(SemgrepRulesMismatch, match="symbolic link"):
         compute_rules_digest((link,))
+
+
+@pytest.mark.parametrize("blocked_phase", ("version", "scan"))
+def test_runner_cancellation_kills_the_entire_process_group(
+    tmp_path: Path,
+    blocked_phase: str,
+) -> None:
+    executable, ready, heartbeat = _write_blocking_process_group_semgrep(
+        tmp_path,
+        blocked_phase=blocked_phase,
+    )
+    rule = tmp_path / "rule.yaml"
+    rule.write_text("rules: []\n", encoding="utf-8")
+    runner = SemgrepRunner(
+        executable=executable,
+        rules=(rule,),
+        expected_version="1.99.0",
+        expected_rules_digest=compute_rules_digest((rule,)),
+        timeout_seconds=30,
+    )
+    cancellation = CancellationToken()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            runner.run,
+            _target(tmp_path / "repo"),
+            cancellation,
+        )
+        deadline = time.monotonic() + 2
+        while not ready.exists() and not future.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists(), "fake Semgrep did not enter its blocking phase"
+        cancellation.cancel("user_cancelled")
+        with pytest.raises(ModelCancelled, match="user_cancelled"):
+            future.result(timeout=2)
+
+    deadline = time.monotonic() + 1
+    while not heartbeat.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert heartbeat.exists(), "child process never emitted a heartbeat"
+    settled_size = heartbeat.stat().st_size
+    time.sleep(0.15)
+    assert heartbeat.stat().st_size == settled_size

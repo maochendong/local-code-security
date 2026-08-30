@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+import signal
 import sys
 import time
 from pathlib import Path
@@ -26,7 +28,12 @@ from code_security.adapters.agent_sandbox import (
     select_sandbox,
 )
 from code_security.adapters.chunks import ChunkIndex
-from code_security.adapters.model import CancellationToken
+from code_security.adapters.model import (
+    CancellationToken,
+    ConservativeTokenCounter,
+    ModelBackendError,
+    ModelContextExceeded,
+)
 from code_security.adapters.sqlite import (
     AgentSubmissionStatus,
     AgentTaskStatus,
@@ -34,9 +41,13 @@ from code_security.adapters.sqlite import (
 )
 from code_security.application.agent_tools import AgentToolset
 from code_security.application.candidates import CandidateLedger
+from code_security.application.model_budget import ResourceBudgetObserver
 from code_security.config import AgentConfig, ModelProfile, TokenizerConfig
+from code_security.domain import ResourceBudget, ResourceTracker
+from code_security.domain.errors import BudgetExceeded
 from code_security.domain.models import sha256_text
 from code_security.domain.states import ScanPhase
+from tests.support.fake_openai import ScriptedResponse, chat_response, fake_openai_server
 
 pytestmark = pytest.mark.integration
 
@@ -134,6 +145,7 @@ class Environment:
         self.scan_id = "scan_1"
         self.repository.submit(
             scan_id=self.scan_id,
+            executor_affinity_digest="f" * 64,
             target_id="target-1",
             target_path="/repositories/target-1",
             output_dir=str(tmp_path / "output"),
@@ -141,6 +153,7 @@ class Environment:
         )
         self.lease = self.repository.claim_next(
             executor_id="executor-1",
+            executor_affinity_digest="f" * 64,
             lease_id="lease-1",
             now=base + 2.0,
             lease_ttl_seconds=1_000.0,
@@ -182,6 +195,8 @@ class Environment:
         *,
         task_id: str = "task_1",
         allow_unsandboxed: bool = True,
+        profile: ModelProfile | None = None,
+        model_call_observer: object | None = None,
         **agent_overrides: object,
     ) -> AgentRunRequest:
         scenario = self.snapshot / f"{name}.json"
@@ -209,7 +224,8 @@ class Environment:
             task_input={"dataClassification": "untrusted_repository_data"},
             agent_name="fake",
             agent=AgentConfig(**values),  # type: ignore[arg-type]
-            profile=ModelProfile(
+            profile=profile
+            or ModelProfile(
                 name="fake",
                 base_url="http://127.0.0.1:9/v1",
                 model="fake-local",
@@ -225,13 +241,16 @@ class Environment:
             ),
             lease_id=lease.lease_id,
             generation=lease.generation,
+            model_call_observer=model_call_observer,  # type: ignore[arg-type]
+            token_counter=ConservativeTokenCounter(),
         )
 
-    def driver(self) -> AgentHostDriver:
+    def driver(self, *, max_model_response_bytes: int = 16 * 1024 * 1024) -> AgentHostDriver:
         return AgentHostDriver(
             repository=self.repository,
             scan_root=self.scan_root,
             state_dir=self.state_dir,
+            max_model_response_bytes=max_model_response_bytes,
         )
 
     def record_text(self, task_id: str = "task_1") -> str:
@@ -462,6 +481,708 @@ async def test_cancellation_during_task(environment: Environment) -> None:
     task = environment.repository.agent_task("task_1")
     assert task is not None
     assert task.error_code == "AGENT_CANCELLED"
+
+
+async def test_host_injects_model_response_limit_into_agent_environment(
+    environment: Environment,
+) -> None:
+    script = environment.snapshot / "response_limit_probe.py"
+    script.write_text(
+        """
+import json
+import os
+import sys
+
+def send(value):
+    sys.stdout.write(json.dumps(value, separators=(\",\", \":\")) + \"\\n\")
+    sys.stdout.flush()
+
+send({
+    \"type\": \"agent.hello\",
+    \"protocol\": \"code-security-agent-jsonl/v1\",
+    \"agent\": {\"name\": \"env-probe\", \"version\": \"1\"},
+    \"capabilities\": {\"tools\": True, \"structuredResult\": True},
+})
+start = json.loads(sys.stdin.readline())
+send({
+    \"type\": \"agent.progress\",
+    \"message\": \"max-response=\" + os.environ[\"CODE_SECURITY_AGENT_MAX_RESPONSE_BYTES\"],
+})
+send({
+    \"type\": \"agent.tool.call\",
+    \"callId\": \"submit\",
+    \"name\": \"submit_phase_result\",
+    \"arguments\": {\"payload\": {\"candidates\": []}},
+})
+ack = json.loads(sys.stdin.readline())
+send({
+    \"type\": \"agent.task.completed\",
+    \"taskId\": start[\"taskId\"],
+    \"submissionId\": ack[\"result\"][\"submissionId\"],
+    \"sha256\": ack[\"result\"][\"sha256\"],
+})
+""".lstrip(),
+        encoding="utf-8",
+    )
+    request = environment.request(
+        "response_limit_probe",
+        [],
+        command=(sys.executable, str(script)),
+    )
+
+    outcome = await environment.driver(max_model_response_bytes=2_048).run(
+        request,
+        CancellationToken(),
+    )
+
+    assert outcome.payload == VALID_PAYLOAD
+    events = (environment.scan_root / "tasks" / "task_1" / "events.jsonl").read_text(
+        encoding="utf-8"
+    )
+    assert "max-response=2048" in events
+
+
+def _write_http_agent(
+    environment: Environment,
+    name: str,
+    call_count: int,
+    *,
+    authorization: str = "proxy",
+    requested_model: str | None = None,
+    requested_max_tokens: int = 64,
+    tolerate_http_error: bool = False,
+) -> Path:
+    script = environment.snapshot / f"{name}.py"
+    model_expression = (
+        repr(requested_model)
+        if requested_model is not None
+        else 'os.environ["CODE_SECURITY_AGENT_MODEL"]'
+    )
+    authorization_expression = (
+        repr("Bearer deliberately-wrong")
+        if authorization == "wrong"
+        else '("Bearer " + os.environ[os.environ["CODE_SECURITY_AGENT_API_KEY_ENV"]])'
+    )
+    script.write_text(
+        f"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+def send(value):
+    sys.stdout.write(json.dumps(value, separators=(\",\", \":\")) + \"\\n\")
+    sys.stdout.flush()
+
+send({{
+    \"type\": \"agent.hello\",
+    \"protocol\": \"code-security-agent-jsonl/v1\",
+    \"agent\": {{\"name\": \"http-agent\", \"version\": \"1\"}},
+    \"capabilities\": {{\"tools\": True, \"structuredResult\": True}},
+}})
+start = json.loads(sys.stdin.readline())
+for index in range({call_count}):
+    payload = json.dumps({{
+        \"model\": {model_expression},
+        \"messages\": [
+            {{\"role\": \"system\", \"content\": \"policy\"}},
+            {{\"role\": \"user\", \"content\": \"request-%d\" % index}},
+        ],
+        \"max_tokens\": {requested_max_tokens},
+    }}, separators=(\",\", \":\")).encode(\"utf-8\")
+    request = urllib.request.Request(
+        os.environ[\"CODE_SECURITY_AGENT_BASE_URL\"] + \"/chat/completions\",
+        data=payload,
+        headers={{
+            \"content-type\": \"application/json\",
+            \"authorization\": {authorization_expression},
+        }},
+        method=\"POST\",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            response.read()
+    except urllib.error.HTTPError:
+        if not {tolerate_http_error!r}:
+            raise
+send({{
+    \"type\": \"agent.tool.call\",
+    \"callId\": \"submit\",
+    \"name\": \"submit_phase_result\",
+    \"arguments\": {{\"payload\": {{\"candidates\": []}}}},
+}})
+ack = json.loads(sys.stdin.readline())
+send({{
+    \"type\": \"agent.task.completed\",
+    \"taskId\": start[\"taskId\"],
+    \"submissionId\": ack[\"result\"][\"submissionId\"],
+    \"sha256\": ack[\"result\"][\"sha256\"],
+}})
+""".lstrip(),
+        encoding="utf-8",
+    )
+    return script
+
+
+class _RecordingModelObserver:
+    def __init__(self) -> None:
+        self.started_estimates: list[int] = []
+        self.finished_usage: list[tuple[int | None, int | None, bool]] = []
+        self.abandoned_count = 0
+
+    def started(self, estimated_input_tokens: int) -> object:
+        self.started_estimates.append(estimated_input_tokens)
+        return len(self.started_estimates)
+
+    def finished(self, reservation: object, usage: object) -> None:
+        del reservation
+        self.finished_usage.append(
+            (usage.input_tokens, usage.output_tokens, usage.available)  # type: ignore[attr-defined]
+        )
+
+    def abandoned(self, reservation: object) -> None:
+        del reservation
+        self.abandoned_count += 1
+
+
+async def test_model_proxy_accounts_each_agent_http_call(
+    environment: Environment,
+) -> None:
+    observer = _RecordingModelObserver()
+    script = _write_http_agent(environment, "two_model_calls", 2)
+    responses = [
+        ScriptedResponse(
+            200,
+            chat_response(
+                '{"action":"tool"}',
+                usage={"prompt_tokens": 11, "completion_tokens": 2},
+            ),
+        ),
+        ScriptedResponse(
+            200,
+            chat_response(
+                '{"action":"submit"}',
+                usage={"prompt_tokens": 17, "completion_tokens": 3},
+            ),
+        ),
+    ]
+    with fake_openai_server(responses) as server:
+        profile = ModelProfile(
+            name="proxy-model",
+            base_url=server.base_url,
+            model="proxy-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            max_output_tokens=64,
+        )
+        request = environment.request(
+            "two_model_calls",
+            [],
+            command=(sys.executable, str(script)),
+            profile=profile,
+            model_call_observer=observer,
+        )
+        outcome = await environment.driver().run(request, CancellationToken())
+
+    assert outcome.payload == VALID_PAYLOAD
+    assert outcome.request_count == 2
+    assert outcome.measured_input_tokens == 28
+    assert outcome.measured_output_tokens == 5
+    assert outcome.usage_unavailable_count == 0
+    assert len(server.requests) == 2
+    assert len(observer.started_estimates) == 2
+    assert all(estimate > 0 for estimate in observer.started_estimates)
+    assert observer.finished_usage == [(11, 2, True), (17, 3, True)]
+    assert observer.abandoned_count == 0
+
+
+async def test_model_proxy_stops_before_forwarding_call_over_scan_budget(
+    environment: Environment,
+) -> None:
+    tracker = ResourceTracker(
+        ResourceBudget(
+            max_wall_clock_seconds=60,
+            max_model_calls=1,
+            max_agent_tasks=10,
+            max_total_input_tokens=1_000_000,
+        )
+    )
+    script = _write_http_agent(environment, "budgeted_model_calls", 2)
+    responses = [
+        ScriptedResponse(
+            200,
+            chat_response(
+                '{"action":"tool"}',
+                usage={"prompt_tokens": 11, "completion_tokens": 2},
+            ),
+        )
+    ]
+    with fake_openai_server(responses) as server:
+        profile = ModelProfile(
+            name="proxy-model",
+            base_url=server.base_url,
+            model="proxy-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            max_output_tokens=64,
+        )
+        request = environment.request(
+            "budgeted_model_calls",
+            [],
+            command=(sys.executable, str(script)),
+            profile=profile,
+            model_call_observer=ResourceBudgetObserver(tracker),
+        )
+        with pytest.raises(BudgetExceeded):
+            await environment.driver().run(request, CancellationToken())
+
+    assert len(server.requests) == 1
+    usage = tracker.snapshot()
+    assert usage.model_calls == 1
+    assert usage.pending_model_calls == 0
+
+
+async def test_model_proxy_forwards_upstream_error_with_unavailable_accounting(
+    environment: Environment,
+) -> None:
+    observer = _RecordingModelObserver()
+    script = _write_http_agent(
+        environment,
+        "upstream_error",
+        1,
+        tolerate_http_error=True,
+    )
+    with fake_openai_server(
+        [ScriptedResponse(503, {"error": "provider unavailable"})]
+    ) as server:
+        profile = ModelProfile(
+            name="proxy-model",
+            base_url=server.base_url,
+            model="proxy-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            max_output_tokens=64,
+        )
+        request = environment.request(
+            "upstream_error",
+            [],
+            command=(sys.executable, str(script)),
+            profile=profile,
+            model_call_observer=observer,
+        )
+        outcome = await environment.driver().run(request, CancellationToken())
+
+    assert outcome.request_count == 1
+    assert outcome.measured_input_tokens == 0
+    assert outcome.measured_output_tokens == 0
+    assert outcome.usage_unavailable_count == 1
+    assert len(server.requests) == 1
+    assert len(observer.started_estimates) == 1
+    assert observer.finished_usage == []
+    assert observer.abandoned_count == 1
+
+
+async def test_model_proxy_rejects_oversized_request_before_forwarding(
+    environment: Environment,
+) -> None:
+    observer = _RecordingModelObserver()
+    script = _write_http_agent(
+        environment,
+        "oversized_request",
+        1,
+        tolerate_http_error=True,
+    )
+    with fake_openai_server([]) as server:
+        profile = ModelProfile(
+            name="proxy-model",
+            base_url=server.base_url,
+            model="proxy-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            max_output_tokens=64,
+        )
+        request = environment.request(
+            "oversized_request",
+            [],
+            command=(sys.executable, str(script)),
+            profile=profile,
+            model_call_observer=observer,
+        )
+        with pytest.raises(ModelContextExceeded, match="max_response_bytes"):
+            await environment.driver(max_model_response_bytes=64).run(
+                request,
+                CancellationToken(),
+            )
+
+    assert server.requests == []
+    assert observer.started_estimates == []
+
+
+async def test_model_proxy_bounds_upstream_response_without_leaking_body(
+    environment: Environment,
+) -> None:
+    observer = _RecordingModelObserver()
+    script = _write_http_agent(environment, "oversized_upstream_response", 1)
+    secret = "provider-secret-body-" + ("x" * 1_024)
+    with fake_openai_server([ScriptedResponse(200, secret.encode())]) as server:
+        profile = ModelProfile(
+            name="proxy-model",
+            base_url=server.base_url,
+            model="proxy-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            max_output_tokens=64,
+        )
+        request = environment.request(
+            "oversized_upstream_response",
+            [],
+            command=(sys.executable, str(script)),
+            profile=profile,
+            model_call_observer=observer,
+        )
+        with pytest.raises(ModelBackendError) as captured:
+            await environment.driver(max_model_response_bytes=512).run(
+                request,
+                CancellationToken(),
+            )
+
+    assert "exceeded max_response_bytes" in str(captured.value)
+    assert secret not in str(captured.value)
+    assert len(server.requests) == 1
+    assert len(observer.started_estimates) == 1
+    assert observer.finished_usage == []
+    assert observer.abandoned_count == 1
+
+
+async def test_model_proxy_rejects_full_request_context_before_forwarding(
+    environment: Environment,
+) -> None:
+    script = _write_http_agent(environment, "oversized_context", 1)
+    with fake_openai_server([]) as server:
+        profile = ModelProfile(
+            name="proxy-model",
+            base_url=server.base_url,
+            model="proxy-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            working_context=65,
+            max_output_tokens=64,
+        )
+        request = environment.request(
+            "oversized_context",
+            [],
+            command=(sys.executable, str(script)),
+            profile=profile,
+        )
+        with pytest.raises(ModelContextExceeded):
+            await environment.driver().run(request, CancellationToken())
+
+    assert server.requests == []
+
+
+async def test_model_proxy_rejects_wrong_bearer_without_counting_or_forwarding(
+    environment: Environment,
+) -> None:
+    observer = _RecordingModelObserver()
+    script = _write_http_agent(
+        environment,
+        "wrong_proxy_bearer",
+        1,
+        authorization="wrong",
+        tolerate_http_error=True,
+    )
+    with fake_openai_server([]) as server:
+        profile = ModelProfile(
+            name="proxy-model",
+            base_url=server.base_url,
+            model="proxy-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            max_output_tokens=64,
+        )
+        request = environment.request(
+            "wrong_proxy_bearer",
+            [],
+            command=(sys.executable, str(script)),
+            profile=profile,
+            model_call_observer=observer,
+        )
+        outcome = await environment.driver().run(request, CancellationToken())
+
+    assert outcome.payload == VALID_PAYLOAD
+    assert outcome.request_count == 0
+    assert outcome.measured_input_tokens == 0
+    assert outcome.measured_output_tokens == 0
+    assert outcome.usage_unavailable_count == 0
+    assert server.requests == []
+    assert observer.started_estimates == []
+
+
+@pytest.mark.parametrize(
+    ("requested_model", "requested_max_tokens"),
+    [("different-model", 64), (None, 65)],
+)
+async def test_model_proxy_rejects_execution_profile_tampering_before_forwarding(
+    environment: Environment,
+    requested_model: str | None,
+    requested_max_tokens: int,
+) -> None:
+    observer = _RecordingModelObserver()
+    script = _write_http_agent(
+        environment,
+        f"tampered_profile_{requested_max_tokens}",
+        1,
+        requested_model=requested_model,
+        requested_max_tokens=requested_max_tokens,
+    )
+    with fake_openai_server([]) as server:
+        profile = ModelProfile(
+            name="proxy-model",
+            base_url=server.base_url,
+            model="proxy-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            max_output_tokens=64,
+        )
+        request = environment.request(
+            f"tampered_profile_{requested_max_tokens}",
+            [],
+            command=(sys.executable, str(script)),
+            profile=profile,
+            model_call_observer=observer,
+        )
+        with pytest.raises(ModelBackendError, match="fixed execution profile"):
+            await environment.driver().run(request, CancellationToken())
+
+    assert server.requests == []
+    assert observer.started_estimates == []
+
+
+async def test_agent_environment_cannot_read_real_provider_secret(
+    environment: Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_secret = "real-provider-secret-must-stay-host-side"
+    monkeypatch.setenv("REAL_MODEL_SECRET", real_secret)
+    script = environment.snapshot / "provider_secret_probe.py"
+    script.write_text(
+        """
+import json
+import os
+import sys
+
+def send(value):
+    sys.stdout.write(json.dumps(value, separators=(\",\", \":\")) + \"\\n\")
+    sys.stdout.flush()
+
+send({
+    \"type\": \"agent.hello\",
+    \"protocol\": \"code-security-agent-jsonl/v1\",
+    \"agent\": {\"name\": \"secret-probe\", \"version\": \"1\"},
+    \"capabilities\": {\"tools\": True, \"structuredResult\": True},
+})
+start = json.loads(sys.stdin.readline())
+proxy_key_name = os.environ[\"CODE_SECURITY_AGENT_API_KEY_ENV\"]
+send({
+    \"type\": \"agent.progress\",
+    \"message\": (
+        \"real-secret-visible=\" + str(\"REAL_MODEL_SECRET\" in os.environ)
+        + \";proxy-token-present=\" + str(bool(os.environ.get(proxy_key_name)))
+    ),
+})
+send({
+    \"type\": \"agent.tool.call\",
+    \"callId\": \"submit\",
+    \"name\": \"submit_phase_result\",
+    \"arguments\": {\"payload\": {\"candidates\": []}},
+})
+ack = json.loads(sys.stdin.readline())
+send({
+    \"type\": \"agent.task.completed\",
+    \"taskId\": start[\"taskId\"],
+    \"submissionId\": ack[\"result\"][\"submissionId\"],
+    \"sha256\": ack[\"result\"][\"sha256\"],
+})
+""".lstrip(),
+        encoding="utf-8",
+    )
+    profile = ModelProfile(
+        name="secret-model",
+        base_url="http://127.0.0.1:9/v1",
+        model="secret-model",
+        tokenizer=TokenizerConfig(kind="conservative"),
+        api_key_env="REAL_MODEL_SECRET",
+    )
+    request = environment.request(
+        "provider_secret_probe",
+        [],
+        command=(sys.executable, str(script)),
+        profile=profile,
+    )
+
+    outcome = await environment.driver().run(request, CancellationToken())
+
+    assert outcome.request_count == 0
+    events = (environment.scan_root / "tasks" / "task_1" / "events.jsonl").read_text(
+        encoding="utf-8"
+    )
+    assert "real-secret-visible=False;proxy-token-present=True" in events
+    assert real_secret not in events
+
+
+async def test_model_proxy_replaces_incoming_bearer_with_provider_credential(
+    environment: Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider_secret = "host-only-provider-credential"
+    monkeypatch.setenv("REAL_MODEL_SECRET", provider_secret)
+    script = _write_http_agent(environment, "credential_relay", 1)
+    with fake_openai_server(
+        [
+            ScriptedResponse(
+                200,
+                chat_response(
+                    '{"action":"submit"}',
+                    usage={"prompt_tokens": 1, "completion_tokens": 1},
+                ),
+            )
+        ]
+    ) as server:
+        profile = ModelProfile(
+            name="secret-model",
+            base_url=server.base_url,
+            model="secret-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            api_key_env="REAL_MODEL_SECRET",
+            max_output_tokens=64,
+        )
+        request = environment.request(
+            "credential_relay",
+            [],
+            command=(sys.executable, str(script)),
+            profile=profile,
+        )
+        outcome = await environment.driver().run(request, CancellationToken())
+
+    assert outcome.request_count == 1
+    assert server.request_headers[0]["authorization"] == f"Bearer {provider_secret}"
+
+
+def _write_process_tree_agent(environment: Environment, name: str, mode: str) -> Path:
+    script = environment.snapshot / f"{name}.py"
+    script.write_text(
+        f"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+def send(value):
+    sys.stdout.write(json.dumps(value, separators=(\",\", \":\")) + \"\\n\")
+    sys.stdout.flush()
+
+send({{
+    \"type\": \"agent.hello\",
+    \"protocol\": \"code-security-agent-jsonl/v1\",
+    \"agent\": {{\"name\": \"tree-agent\", \"version\": \"1\"}},
+    \"capabilities\": {{\"tools\": True, \"structuredResult\": True}},
+}})
+sys.stdin.readline()
+ready = Path(os.environ[\"HOME\"]).joinpath(\"child.ready\")
+child = subprocess.Popen([
+    sys.executable,
+    \"-c\",
+    (
+        \"import pathlib,signal,sys,time; \"
+        \"signal.signal(signal.SIGTERM, signal.SIG_IGN); \"
+        \"pathlib.Path(sys.argv[1]).write_text('ready', encoding='utf-8'); \"
+        \"time.sleep(60)\"
+    ),
+    str(ready),
+])
+for _ in range(500):
+    if ready.is_file():
+        break
+    time.sleep(0.01)
+else:
+    raise RuntimeError(\"child did not become ready\")
+Path(os.environ[\"HOME\"]).joinpath(\"child.pid\").write_text(str(child.pid), encoding=\"utf-8\")
+if {mode!r} == \"parent_exit\":
+    raise SystemExit(7)
+while True:
+    time.sleep(1)
+""".lstrip(),
+        encoding="utf-8",
+    )
+    return script
+
+
+def _process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+async def _wait_for_child_pid(environment: Environment) -> int:
+    path = environment.scan_root / "tasks" / "task_1" / "agent-work" / "child.pid"
+    for _ in range(200):
+        if path.is_file():
+            return int(path.read_text(encoding="utf-8"))
+        await asyncio.sleep(0.01)
+    raise AssertionError("agent child PID was not recorded")
+
+
+async def _assert_process_gone(pid: int) -> None:
+    for _ in range(200):
+        if not _process_exists(pid):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"agent descendant process {pid} survived host cleanup")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group contract")
+async def test_parent_exit_with_inherited_pipe_kills_descendant_group(
+    environment: Environment,
+) -> None:
+    script = _write_process_tree_agent(environment, "parent_exit_tree", "parent_exit")
+    request = environment.request(
+        "parent_exit_tree",
+        [],
+        command=(sys.executable, str(script)),
+        task_timeout_seconds=10.0,
+    )
+    child_pid: int | None = None
+    run = asyncio.create_task(environment.driver().run(request, CancellationToken()))
+    try:
+        child_pid = await _wait_for_child_pid(environment)
+        with pytest.raises(AgentExited, match="agent process exited with status 7"):
+            await asyncio.wait_for(run, timeout=5.0)
+        await _assert_process_gone(child_pid)
+    finally:
+        if child_pid is not None and _process_exists(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group contract")
+async def test_cancellation_kills_descendant_that_ignores_sigterm(
+    environment: Environment,
+) -> None:
+    script = _write_process_tree_agent(environment, "cancel_tree", "wait")
+    request = environment.request(
+        "cancel_tree",
+        [],
+        command=(sys.executable, str(script)),
+        cancel_grace_seconds=0.05,
+    )
+    cancellation = CancellationToken()
+    child_pid: int | None = None
+    run = asyncio.create_task(environment.driver().run(request, cancellation))
+    try:
+        child_pid = await _wait_for_child_pid(environment)
+        cancellation.cancel("tree_cancelled")
+        with pytest.raises(AgentCancelled, match="tree_cancelled"):
+            await asyncio.wait_for(run, timeout=5.0)
+        await _assert_process_gone(child_pid)
+    finally:
+        if child_pid is not None and _process_exists(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
 
 
 async def test_seatbelt_sandboxed_happy_path(environment: Environment) -> None:

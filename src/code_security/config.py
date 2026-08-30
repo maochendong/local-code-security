@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import tomllib
@@ -8,6 +9,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
+
+from code_security.domain.deep import DeepScanPolicy
 
 
 class ConfigError(ValueError):
@@ -50,13 +53,22 @@ class TokenizerConfig:
     fallback: Literal["conservative"] | None = None
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> TokenizerConfig:
+    def from_mapping(
+        cls,
+        value: Mapping[str, Any],
+        *,
+        base_dir: Path | None = None,
+    ) -> TokenizerConfig:
         kind = str(value.get("type", ""))
         if kind not in {"file", "endpoint", "conservative"}:
             raise ConfigError("tokenizer.type must be file, endpoint, or conservative")
         config = cls(
             kind=kind,  # type: ignore[arg-type]
-            path=Path(str(value["path"])).expanduser() if value.get("path") else None,
+            path=(
+                _resolve_config_path(str(value["path"]), base_dir=base_dir)
+                if value.get("path")
+                else None
+            ),
             sha256=str(value["sha256"]) if value.get("sha256") else None,
             url=str(value["url"]) if value.get("url") else None,
             model=str(value["model"]) if value.get("model") else None,
@@ -102,11 +114,23 @@ class ModelProfile:
     reasoning_request: Mapping[str, Any] = field(default_factory=_default_reasoning_request)
     max_schema_retries: int = 2
     qualification: QualificationStatus = "experimental"
+    provider: str | None = None
+    artifact_revision: str | None = None
     artifact_digest: str | None = None
+    quantization: str | None = None
+    server_version: str | None = None
+    tokenizer_digest: str | None = None
     chat_template_digest: str | None = None
+    qualification_bundle: Path | None = None
 
     @classmethod
-    def from_mapping(cls, name: str, value: Mapping[str, Any]) -> ModelProfile:
+    def from_mapping(
+        cls,
+        name: str,
+        value: Mapping[str, Any],
+        *,
+        base_dir: Path | None = None,
+    ) -> ModelProfile:
         tokenizer_value = value.get("tokenizer")
         if not isinstance(tokenizer_value, Mapping):
             raise ConfigError(f"models.{name}.tokenizer must be an explicit table")
@@ -121,18 +145,40 @@ class ModelProfile:
             context_window=int(value.get("context_window", 131_072)),
             working_context=int(value.get("working_context", 65_536)),
             max_output_tokens=int(value.get("max_output_tokens", 16_384)),
-            tokenizer=TokenizerConfig.from_mapping(tokenizer_value),
+            tokenizer=TokenizerConfig.from_mapping(tokenizer_value, base_dir=base_dir),
             structured_output=str(value.get("structured_output", "json_schema")),  # type: ignore[arg-type]
             reasoning_mode=str(value.get("reasoning_mode", "disabled")),  # type: ignore[arg-type]
             reasoning_request=dict(reasoning_value),
             max_schema_retries=int(value.get("max_schema_retries", 2)),
             qualification=str(value.get("qualification", "experimental")),  # type: ignore[arg-type]
+            provider=(str(value["provider"]) if value.get("provider") else None),
+            artifact_revision=(
+                str(value["artifact_revision"])
+                if value.get("artifact_revision")
+                else None
+            ),
             artifact_digest=(
                 str(value["artifact_digest"]) if value.get("artifact_digest") else None
             ),
+            quantization=(
+                str(value["quantization"]) if value.get("quantization") else None
+            ),
+            server_version=(
+                str(value["server_version"]) if value.get("server_version") else None
+            ),
+            tokenizer_digest=(
+                str(value["tokenizer_digest"])
+                if value.get("tokenizer_digest")
+                else None
+            ),
             chat_template_digest=(
-                str(value["chat_template_digest"])
-                if value.get("chat_template_digest")
+                str(value["chat_template_digest"]) if value.get("chat_template_digest") else None
+            ),
+            qualification_bundle=(
+                _resolve_config_path(
+                    str(value["qualification_bundle"]), base_dir=base_dir
+                )
+                if value.get("qualification_bundle")
                 else None
             ),
         )
@@ -170,11 +216,118 @@ class ModelProfile:
             raise ConfigError(f"models.{self.name}.max_schema_retries must be between 0 and 2")
         if self.qualification not in {"experimental", "compatible", "benchmark_qualified"}:
             raise ConfigError(f"models.{self.name}.qualification is invalid")
+        if self.qualification == "benchmark_qualified":
+            identity = self.evaluation_identity()
+            if self.qualification_bundle is None:
+                raise ConfigError(
+                    f"models.{self.name}.qualification_bundle is required for "
+                    "benchmark_qualified"
+                )
+            if not self.qualification_bundle.exists():
+                raise ConfigError(
+                    f"models.{self.name}.qualification_bundle does not exist: "
+                    f"{self.qualification_bundle}"
+                )
+            try:
+                from code_security.evaluation.bundles import EvalBundleError
+                from code_security.evaluation.qualification_receipt import (
+                    QualificationReceiptError,
+                    verify_aggregate_qualification_receipt,
+                )
+
+                receipt = verify_aggregate_qualification_receipt(
+                    self.qualification_bundle
+                )
+            except (EvalBundleError, QualificationReceiptError, OSError) as exc:
+                raise ConfigError(
+                    f"models.{self.name}.qualification_bundle is not a valid "
+                    f"sealed qualification receipt: {exc}"
+                ) from exc
+            execution_profile = self.evaluation_execution_profile()
+            if not receipt.grants_benchmark_for(identity, execution_profile):
+                raise ConfigError(
+                    f"models.{self.name}.qualification_bundle does not grant "
+                    "benchmark qualification for this exact model identity and "
+                    "execution profile"
+                )
+        elif self.qualification_bundle is not None:
+            raise ConfigError(
+                f"models.{self.name}.qualification_bundle is only valid with "
+                "benchmark_qualified"
+            )
+
+    def evaluation_identity(self) -> dict[str, str]:
+        prefix = f"models.{self.name}"
+        return {
+            "provider": _available_identity_text(self.provider, f"{prefix}.provider"),
+            "modelId": _available_identity_text(self.model, f"{prefix}.model"),
+            "artifactRevision": _available_identity_text(
+                self.artifact_revision, f"{prefix}.artifact_revision"
+            ),
+            "artifactDigest": _lowercase_digest(
+                self.artifact_digest, f"{prefix}.artifact_digest"
+            ),
+            "quantization": _available_identity_text(
+                self.quantization, f"{prefix}.quantization"
+            ),
+            "serverVersion": _available_identity_text(
+                self.server_version, f"{prefix}.server_version"
+            ),
+            "tokenizerDigest": _lowercase_digest(
+                self.tokenizer_digest, f"{prefix}.tokenizer_digest"
+            ),
+            "chatTemplateDigest": _lowercase_digest(
+                self.chat_template_digest, f"{prefix}.chat_template_digest"
+            ),
+        }
+
+    def evaluation_execution_profile(self) -> dict[str, Any]:
+        prefix = f"models.{self.name}"
+        tokenizer = self.tokenizer
+        if tokenizer.kind != "file" or tokenizer.path is None:
+            raise ConfigError(
+                f"{prefix}.tokenizer must be a local file tokenizer for "
+                "benchmark_qualified"
+            )
+        if tokenizer.path.is_symlink() or not tokenizer.path.is_file():
+            raise ConfigError(
+                f"{prefix}.tokenizer.path must be a real local tokenizer file"
+            )
+        configured_digest = _lowercase_digest(
+            tokenizer.sha256, f"{prefix}.tokenizer.sha256"
+        )
+        identity_digest = _lowercase_digest(
+            self.tokenizer_digest, f"{prefix}.tokenizer_digest"
+        )
+        actual_digest = _file_sha256(tokenizer.path)
+        if actual_digest != configured_digest or actual_digest != identity_digest:
+            raise ConfigError(
+                f"{prefix}.tokenizer file digest must match tokenizer.sha256 and "
+                "tokenizer_digest"
+            )
+        return {
+            "schemaVersion": "model-execution-profile-v1",
+            "contextWindow": self.context_window,
+            "workingContext": self.working_context,
+            "maxOutputTokens": self.max_output_tokens,
+            "temperature": 0.0,
+            "topP": 1.0,
+            "structuredOutput": self.structured_output,
+            "reasoningMode": self.reasoning_mode,
+            "reasoningRequest": dict(self.reasoning_request),
+            "maxSchemaRetries": self.max_schema_retries,
+            "tokenizer": {"kind": tokenizer.kind, "digest": actual_digest},
+        }
 
     def public_dict(self) -> dict[str, Any]:
         result = asdict(self)
         result["tokenizer"]["path"] = (
             str(self.tokenizer.path) if self.tokenizer.path is not None else None
+        )
+        result["qualification_bundle"] = (
+            str(self.qualification_bundle)
+            if self.qualification_bundle is not None
+            else None
         )
         return result
 
@@ -196,6 +349,15 @@ class ResourceLimits:
     max_agent_tasks: int = 64
     max_total_input_tokens: int = 4_000_000
 
+    @classmethod
+    def deep_defaults(cls) -> ResourceLimits:
+        return cls(
+            max_wall_clock_seconds=86_400,
+            max_model_calls=512,
+            max_agent_tasks=256,
+            max_total_input_tokens=16_000_000,
+        )
+
 
 @dataclass(frozen=True)
 class SemgrepConfig:
@@ -212,6 +374,29 @@ class SecurityConfig:
     max_file_bytes: int = 2 * 1024 * 1024
     max_response_bytes: int = 16 * 1024 * 1024
     allowed_tokenizer_hosts: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
+
+
+@dataclass(frozen=True)
+class McpConfig:
+    allowed_repository_roots: tuple[Path, ...] = ()
+    max_wait_timeout_ms: int = 30_000
+    event_page_limit: int = 256
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "allowed_repository_roots",
+            tuple(path.expanduser().resolve() for path in self.allowed_repository_roots),
+        )
+
+    def validate(self) -> None:
+        if (
+            isinstance(self.max_wait_timeout_ms, bool)
+            or not 0 <= self.max_wait_timeout_ms <= 30_000
+        ):
+            raise ConfigError("mcp.max_wait_timeout_ms must be between 0 and 30000")
+        if isinstance(self.event_page_limit, bool) or self.event_page_limit < 1:
+            raise ConfigError("mcp.event_page_limit must be positive")
 
 
 @dataclass(frozen=True)
@@ -238,9 +423,7 @@ class AgentConfig:
             startup_timeout_seconds=float(value.get("startup_timeout_seconds", 10)),
             task_timeout_seconds=float(value.get("task_timeout_seconds", 1800)),
             cancel_grace_seconds=float(value.get("cancel_grace_seconds", 5)),
-            completion_exit_grace_seconds=float(
-                value.get("completion_exit_grace_seconds", 2)
-            ),
+            completion_exit_grace_seconds=float(value.get("completion_exit_grace_seconds", 2)),
             session_mode=str(value.get("session_mode", "per_task")),
             allow_unsandboxed_agent=bool(value.get("allow_unsandboxed_agent", False)),
         )
@@ -248,16 +431,10 @@ class AgentConfig:
         return config
 
     def validate(self) -> None:
-        if not self.command or any(
-            not isinstance(part, str) or not part for part in self.command
-        ):
-            raise ConfigError(
-                "agent command must be a non-empty array of non-empty strings"
-            )
+        if not self.command or any(not isinstance(part, str) or not part for part in self.command):
+            raise ConfigError("agent command must be a non-empty array of non-empty strings")
         if self.protocol != "code-security-agent-jsonl/v1":
-            raise ConfigError(
-                "agent protocol must be exactly code-security-agent-jsonl/v1"
-            )
+            raise ConfigError("agent protocol must be exactly code-security-agent-jsonl/v1")
         if not self.model_profile:
             raise ConfigError("agent model_profile is required")
         if self.session_mode != "per_task":
@@ -285,14 +462,10 @@ class ExecutionConfig:
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> ExecutionConfig:
         config = cls(
-            threat_model=(
-                str(value["threat_model"]) if value.get("threat_model") else None
-            ),
+            threat_model=(str(value["threat_model"]) if value.get("threat_model") else None),
             discovery=(str(value["discovery"]) if value.get("discovery") else None),
             validation=(str(value["validation"]) if value.get("validation") else None),
-            attack_path=(
-                str(value["attack_path"]) if value.get("attack_path") else None
-            ),
+            attack_path=(str(value["attack_path"]) if value.get("attack_path") else None),
         )
         config.validate()
         return config
@@ -326,8 +499,11 @@ class AppConfig:
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     limits: ResourceLimits = field(default_factory=ResourceLimits)
+    deep_limits: ResourceLimits = field(default_factory=ResourceLimits.deep_defaults)
+    deep_scan: DeepScanPolicy = field(default_factory=DeepScanPolicy)
     semgrep: SemgrepConfig = field(default_factory=SemgrepConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
+    mcp: McpConfig = field(default_factory=McpConfig)
 
     @property
     def model(self) -> ModelProfile:
@@ -342,29 +518,100 @@ class AppConfig:
         return {
             "selectedModel": self.selected_model,
             "model": self.model.public_dict(),
+            "models": {
+                name: self.models[name].public_dict()
+                for name in sorted(self.models)
+            },
             "agents": {
                 name: {
-                    "protocol": agent.protocol,
-                    "model_profile": agent.model_profile,
-                    "session_mode": agent.session_mode,
-                    "allow_unsandboxed_agent": agent.allow_unsandboxed_agent,
+                    **asdict(agent),
                     "command": list(agent.command),
                 }
-                for name, agent in self.agents.items()
+                for name, agent in sorted(self.agents.items())
             },
-            "execution": {
-                phase: self.execution.backend_for(phase) for phase in _EXECUTION_PHASES
-            },
+            "execution": {phase: self.execution.backend_for(phase) for phase in _EXECUTION_PHASES},
             "scheduler": asdict(self.scheduler),
-            "limits": asdict(self.limits),
+            "limits": {
+                "standard": asdict(self.limits),
+                "deep": asdict(self.deep_limits),
+            },
+            "deepScan": asdict(self.deep_scan),
             "semgrep": {
                 "command": list(self.semgrep.command),
                 "expectedVersion": self.semgrep.expected_version,
                 "required": self.semgrep.required,
                 "rulesPath": str(self.semgrep.rules_path) if self.semgrep.rules_path else None,
                 "timeoutSeconds": self.semgrep.timeout_seconds,
+                "maxOutputBytes": self.semgrep.max_output_bytes,
+            },
+            "security": {
+                "maxFileBytes": self.security.max_file_bytes,
+                "maxResponseBytes": self.security.max_response_bytes,
+                "allowedTokenizerHosts": list(
+                    self.security.allowed_tokenizer_hosts
+                ),
             },
         }
+
+    def executor_capability_recipe(self) -> dict[str, Any]:
+        """Return only configuration that can change scan execution semantics.
+
+        Resource limits and scheduler policy are deliberately absent: limits are
+        persisted per scan and coordinators may use different scheduling policy
+        without changing the analysis recipe they can execute.
+        """
+
+        phase_backends: dict[str, Any] = {}
+        for phase in _EXECUTION_PHASES:
+            configured = self.execution.backend_for(phase)
+            backend = configured or f"model:{self.selected_model}"
+            kind, name = _parse_execution_backend(backend, f"execution.{phase}")
+            if kind == "model":
+                phase_backends[phase] = {
+                    "kind": kind,
+                    "name": name,
+                    "profile": self.models[name].public_dict(),
+                }
+                continue
+            agent = self.agents[name]
+            phase_backends[phase] = {
+                "kind": kind,
+                "name": name,
+                "agent": {
+                    **asdict(agent),
+                    "command": list(agent.command),
+                },
+                "profile": self.models[agent.model_profile].public_dict(),
+            }
+
+        return {
+            "defaultModel": self.model.public_dict(),
+            "phaseBackends": phase_backends,
+            "deepScan": asdict(self.deep_scan),
+            "semgrep": {
+                "command": list(self.semgrep.command),
+                "expectedVersion": self.semgrep.expected_version,
+                "required": self.semgrep.required,
+                "timeoutSeconds": self.semgrep.timeout_seconds,
+                "maxOutputBytes": self.semgrep.max_output_bytes,
+            },
+            "security": {
+                **asdict(self.security),
+                "allowed_tokenizer_hosts": list(
+                    self.security.allowed_tokenizer_hosts
+                ),
+            },
+        }
+
+    def limits_for(self, mode: str) -> ResourceLimits:
+        if mode == "standard":
+            return self.limits
+        if mode == "deep":
+            return self.deep_limits
+        raise ConfigError("scan mode must be standard or deep")
+
+    def validate(self) -> None:
+        _validate_app_config(self)
 
 
 def default_state_dir() -> Path:
@@ -385,25 +632,30 @@ def default_config() -> AppConfig:
         qualification="experimental",
     )
     profile.validate()
-    return AppConfig(
+    config = AppConfig(
         state_dir=default_state_dir(),
         selected_model="local",
         models={"local": profile},
     )
+    config.validate()
+    return config
 
 
 def load_config(path: Path | None) -> AppConfig:
     if path is None:
         return default_config()
+    config_path = path.expanduser().resolve()
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigError(f"cannot load config {path}: {exc}") from exc
+        raise ConfigError(f"cannot load config {config_path}: {exc}") from exc
     models_raw = raw.get("models")
     if not isinstance(models_raw, Mapping) or not models_raw:
         raise ConfigError("config must define at least one [models.NAME] table")
     models = {
-        str(name): ModelProfile.from_mapping(str(name), value)
+        str(name): ModelProfile.from_mapping(
+            str(name), value, base_dir=config_path.parent
+        )
         for name, value in models_raw.items()
         if isinstance(value, Mapping)
     }
@@ -417,9 +669,25 @@ def load_config(path: Path | None) -> AppConfig:
     }
 
     scheduler_raw = _mapping(raw.get("scheduler"))
-    limits_raw = _mapping(_mapping(raw.get("limits")).get("standard", raw.get("limits")))
+    all_limits_raw = _mapping(raw.get("limits"))
+    limits_raw = _mapping(all_limits_raw.get("standard", raw.get("limits")))
+    deep_limits_raw = _mapping(all_limits_raw.get("deep"))
+    deep_scan_raw = _mapping(raw.get("deep_scan"))
     semgrep_raw = _mapping(raw.get("semgrep"))
     security_raw = _mapping(raw.get("security"))
+    mcp_raw = _mapping(raw.get("mcp"))
+    allowed_roots_raw = mcp_raw.get("allowed_repository_roots", ())
+    if not isinstance(allowed_roots_raw, (list, tuple)):
+        raise ConfigError("mcp.allowed_repository_roots must be an array")
+
+    try:
+        deep_scan = DeepScanPolicy(
+            stop_after_no_new=deep_scan_raw.get("stop_after_no_new", 3),
+            max_discovery_passes=deep_scan_raw.get("max_discovery_passes", 12),
+            stop_after_consecutive_errors=deep_scan_raw.get("stop_after_consecutive_errors", 2),
+        )
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"invalid deep_scan policy: {exc}") from exc
 
     config = AppConfig(
         state_dir=state_dir,
@@ -441,6 +709,13 @@ def load_config(path: Path | None) -> AppConfig:
             max_agent_tasks=int(limits_raw.get("max_agent_tasks", 64)),
             max_total_input_tokens=int(limits_raw.get("max_total_input_tokens", 4_000_000)),
         ),
+        deep_limits=ResourceLimits(
+            max_wall_clock_seconds=int(deep_limits_raw.get("max_wall_clock_seconds", 86_400)),
+            max_model_calls=int(deep_limits_raw.get("max_model_calls", 512)),
+            max_agent_tasks=int(deep_limits_raw.get("max_agent_tasks", 256)),
+            max_total_input_tokens=int(deep_limits_raw.get("max_total_input_tokens", 16_000_000)),
+        ),
+        deep_scan=deep_scan,
         semgrep=SemgrepConfig(
             command=tuple(str(part) for part in semgrep_raw.get("command", ["semgrep"])),
             expected_version=str(semgrep_raw.get("expected_version", "1.170.0")),
@@ -455,9 +730,7 @@ def load_config(path: Path | None) -> AppConfig:
         ),
         security=SecurityConfig(
             max_file_bytes=int(security_raw.get("max_file_bytes", 2 * 1024 * 1024)),
-            max_response_bytes=int(
-                security_raw.get("max_response_bytes", 16 * 1024 * 1024)
-            ),
+            max_response_bytes=int(security_raw.get("max_response_bytes", 16 * 1024 * 1024)),
             allowed_tokenizer_hosts=tuple(
                 str(host)
                 for host in security_raw.get(
@@ -465,8 +738,13 @@ def load_config(path: Path | None) -> AppConfig:
                 )
             ),
         ),
+        mcp=McpConfig(
+            allowed_repository_roots=tuple(Path(str(root)) for root in allowed_roots_raw),
+            max_wait_timeout_ms=int(mcp_raw.get("max_wait_timeout_ms", 30_000)),
+            event_page_limit=int(mcp_raw.get("event_page_limit", 256)),
+        ),
     )
-    _validate_app_config(config)
+    config.validate()
     return config
 
 
@@ -479,15 +757,16 @@ def _parse_execution_backend(value: str, label: str) -> tuple[str, str]:
 
 def _validate_app_config(config: AppConfig) -> None:
     _ = config.model
+    config.mcp.validate()
     if config.scheduler.max_active_scans < 1 or config.scheduler.per_target_limit < 1:
         raise ConfigError("scheduler concurrency limits must be positive")
     if config.scheduler.max_model_requests != 1:
-        raise ConfigError("M1 requires scheduler.max_model_requests = 1")
+        raise ConfigError("v0.1 requires scheduler.max_model_requests = 1")
     if config.scheduler.per_target_limit > config.scheduler.max_active_scans:
         raise ConfigError("per_target_limit cannot exceed max_active_scans")
-    for value in asdict(config.limits).values():
-        if value <= 0:
-            raise ConfigError("resource limits must be positive")
+    for mode in ("standard", "deep"):
+        if any(value <= 0 for value in asdict(config.limits_for(mode)).values()):
+            raise ConfigError(f"{mode} resource limits must be positive")
     if len(config.semgrep.command) != 1 or not config.semgrep.command[0]:
         raise ConfigError("semgrep.command must contain exactly one executable")
     if not re.fullmatch(
@@ -503,8 +782,7 @@ def _validate_app_config(config: AppConfig) -> None:
         agent.validate()
         if agent.model_profile not in config.models:
             raise ConfigError(
-                f"agents.{agent_name}.model_profile does not exist: "
-                f"{agent.model_profile}"
+                f"agents.{agent_name}.model_profile does not exist: {agent.model_profile}"
             )
     for phase in _EXECUTION_PHASES:
         backend = config.execution.backend_for(phase)
@@ -512,16 +790,18 @@ def _validate_app_config(config: AppConfig) -> None:
             continue
         kind, name = _parse_execution_backend(backend, f"execution.{phase}")
         if kind == "model" and name not in config.models:
-            raise ConfigError(
-                f"execution.{phase} references unknown model profile: {name}"
-            )
+            raise ConfigError(f"execution.{phase} references unknown model profile: {name}")
         if kind == "agent" and name not in config.agents:
             raise ConfigError(f"execution.{phase} references unknown agent: {name}")
-    if config.model.tokenizer.kind == "endpoint":
-        host = (urlparse(config.model.tokenizer.url or "").hostname or "").lower()
-        allowed = {item.lower() for item in config.security.allowed_tokenizer_hosts}
+    allowed = {item.lower() for item in config.security.allowed_tokenizer_hosts}
+    for model_name, profile in config.models.items():
+        if profile.tokenizer.kind != "endpoint":
+            continue
+        host = (urlparse(profile.tokenizer.url or "").hostname or "").lower()
         if host not in allowed:
-            raise ConfigError(f"tokenizer endpoint host is not allowed: {host}")
+            raise ConfigError(
+                f"models.{model_name}.tokenizer endpoint host is not allowed: {host}"
+            )
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -534,3 +814,33 @@ def _validate_http_url(value: str, label: str) -> None:
         raise ConfigError(f"{label} must be an absolute http(s) URL")
     if parsed.username or parsed.password:
         raise ConfigError(f"{label} must not contain credentials")
+
+
+def _resolve_config_path(value: str, *, base_dir: Path | None) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = (base_dir or Path.cwd()) / path
+    return path.absolute()
+
+
+def _available_identity_text(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or value.lower() == "unavailable":
+        raise ConfigError(f"{label} must be an available non-empty exact identity")
+    return value
+
+
+def _lowercase_digest(value: object, label: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ConfigError(f"{label} must be an available lowercase sha256 digest")
+    return value
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+    except OSError as exc:
+        raise ConfigError(f"cannot read tokenizer file {path}: {exc}") from exc
+    return digest.hexdigest()

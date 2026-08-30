@@ -13,6 +13,7 @@ authors = [{ name = "Local Code Security contributors" }]
 dependencies = [
   "httpx>=0.28,<1",
   "jsonschema>=4.23,<5",
+  "mcp>=2.1.1,<2.2",
   "rfc8785>=0.1.4,<1",
   "tokenizers>=0.21,<1",
 ]
@@ -20,6 +21,7 @@ dependencies = [
 [project.scripts]
 code-security = "code_security.cli:main"
 code-security-agent-jsonl = "code_security.agent_jsonl.cli:main"
+code-security-eval = "code_security.evaluation.cli:main"
 
 [dependency-groups]
 dev = [
