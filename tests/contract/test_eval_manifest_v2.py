@@ -131,6 +131,16 @@ def test_manifest_v2_accepts_only_complete_legal_track_documents(track: str) -> 
     assert list(_validator().iter_errors(manifest(track=track))) == []
 
 
+@pytest.mark.parametrize(
+    "track", ("model-capability-core", "model-capability-agentic")
+)
+def test_manifest_v2_accepts_control_assessment_capability_phase(track: str) -> None:
+    value = manifest(track=track)
+    value["phase"] = "control_assessment"
+
+    assert list(_validator().iter_errors(value)) == []
+
+
 def test_manifest_v2_rejects_illegal_track_mode_backend_combination() -> None:
     value = manifest()
     value["backend"] = "local-agent-jsonl"

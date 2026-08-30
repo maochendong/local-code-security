@@ -11,6 +11,7 @@ from code_security.evaluation import (
     CORE_VULNERABLE_FIXTURE_IDS,
     EvalHarnessError,
     ScannerAbsoluteThresholds,
+    evaluate_control_suite,
     evaluate_suite,
 )
 
@@ -219,6 +220,45 @@ def test_suite_aggregates_metrics_and_is_canonical_and_repeatable(tmp_path: Path
         "a-vulnerable",
         "z-safe",
     ]
+
+
+def test_control_suite_aggregates_perfect_corpus_and_rejects_empty_predictions(
+    tmp_path: Path,
+) -> None:
+    root = Path(__file__).resolve().parents[2]
+    gold = root / "tests/fixtures/control_gold"
+    perfect = root / "tests/fixtures/control_predictions/perfect"
+
+    passed = evaluate_control_suite(gold, perfect)
+
+    assert passed["fixtureCount"] == 24
+    assert passed["controlMetrics"]["violationRecall"] == 1.0
+    assert passed["controlMetrics"]["safeSpecificity"] == 1.0
+    assert passed["controlMetrics"]["automatedDeterminacy"] == 1.0
+    assert passed["controlMetrics"]["absolutePassed"] is True
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    for source in sorted(gold.glob("*.json")):
+        value = json.loads(source.read_text(encoding="utf-8"))
+        _write(
+            empty,
+            source.name,
+            {
+                "schemaVersion": "control-prediction-v1",
+                "fixtureId": value["fixtureId"],
+                "fixtureDigest": value["fixtureDigest"],
+                "status": "empty_output",
+                "assessments": [],
+            },
+        )
+
+    failed = evaluate_control_suite(gold, empty)
+
+    assert failed["controlMetrics"]["violationRecall"] == 0.0
+    assert failed["controlMetrics"]["safeSpecificity"] == 0.0
+    assert failed["controlMetrics"]["automatedDeterminacy"] == 0.0
+    assert failed["controlMetrics"]["absolutePassed"] is False
 
 
 def test_suite_reports_safe_policy_and_execution_gate_failures(tmp_path: Path) -> None:

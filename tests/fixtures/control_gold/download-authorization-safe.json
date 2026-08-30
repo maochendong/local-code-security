@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "control-gold-v1",
+  "fixtureId": "download-authorization-safe",
+  "fixtureDigest": "e764ae82ec90549ac095bb48fd193735ca3106f9730586d46cd7dafd8a69d029",
+  "safe": true,
+  "group": "file-transfer",
+  "expectedViolatedControls": [],
+  "expectedAssessments": [
+    {"controlId": "FS-009", "assessmentMode": "model", "disposition": "met"}
+  ]
+}

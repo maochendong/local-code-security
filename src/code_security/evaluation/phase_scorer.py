@@ -6,6 +6,7 @@ from statistics import fmean
 from types import MappingProxyType
 from typing import Final, TypeVar
 
+from .control_scorer import ControlFixtureScore, aggregate_control_scores
 from .scorer import VALIDATION_LABELS, BinaryMetrics
 
 EXECUTION_STATUSES: Final = frozenset(
@@ -207,6 +208,16 @@ class AttackPathTaskResult:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class ControlAssessmentTaskResult:
+    cluster_id: str
+    score: ControlFixtureScore
+    execution: ExecutionTelemetry
+
+    def __post_init__(self) -> None:
+        _text("cluster_id", self.cluster_id)
+
+
 def score_discovery(results: Sequence[DiscoveryTaskResult]) -> PhaseScore:
     values = _non_empty(results)
     gold = sum(item.gold_count for item in values)
@@ -269,6 +280,22 @@ def score_attack_path(results: Sequence[AttackPathTaskResult]) -> PhaseScore:
     )
 
 
+def score_control_assessment(
+    results: Sequence[ControlAssessmentTaskResult],
+) -> PhaseScore:
+    values = _non_empty(results)
+    aggregate = aggregate_control_scores(tuple(item.score for item in values))
+    return PhaseScore(
+        "control_assessment",
+        (
+            ("control_violation_recall", aggregate.violation_recall),
+            ("control_safe_specificity", aggregate.safe_specificity),
+            ("control_automated_determinacy", aggregate.automated_determinacy),
+        ),
+        _telemetry(tuple(item.execution for item in values)),
+    )
+
+
 def _telemetry(values: Sequence[ExecutionTelemetry]) -> PhaseTelemetrySummary:
     count = len(values)
     return PhaseTelemetrySummary(
@@ -281,7 +308,11 @@ def _telemetry(values: Sequence[ExecutionTelemetry]) -> PhaseTelemetrySummary:
 
 
 TaskResult = TypeVar(
-    "TaskResult", DiscoveryTaskResult, ValidationTaskResult, AttackPathTaskResult
+    "TaskResult",
+    DiscoveryTaskResult,
+    ControlAssessmentTaskResult,
+    ValidationTaskResult,
+    AttackPathTaskResult,
 )
 
 

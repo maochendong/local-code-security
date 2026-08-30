@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "control-gold-v1",
+  "fixtureId": "sensitive-data-logging-vulnerable",
+  "fixtureDigest": "5ee3d79517b3363040398e9647ad4edf9eb4921a194c4b491a981195bf66655a",
+  "safe": false,
+  "group": "sensitive-data",
+  "expectedViolatedControls": ["DP-007"],
+  "expectedAssessments": [
+    {"controlId": "DP-007", "assessmentMode": "hybrid", "disposition": "violated"}
+  ]
+}

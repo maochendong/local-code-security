@@ -401,6 +401,16 @@ class ExternalScannerExecutor:
 
 def _run_mapping(spec: EvalRunSpec) -> dict[str, object]:
     manifest = spec.manifest_material
+    protocol_inputs = manifest["protocolInputs"]
+    if not isinstance(protocol_inputs, Mapping):
+        raise ExternalAdapterProtocolError(
+            "evaluation run protocolInputs must be an object"
+        )
+    adapter_inputs = {
+        str(key): value
+        for key, value in protocol_inputs.items()
+        if key not in {"gold", "scorer"}
+    }
     return {
         "bundleKind": manifest["bundleKind"],
         "benchmarkProtocolId": manifest["benchmarkProtocolId"],
@@ -410,7 +420,7 @@ def _run_mapping(spec: EvalRunSpec) -> dict[str, object]:
         "backend": manifest["backend"],
         "budgetTier": manifest["budgetTier"],
         "modelProfile": manifest["modelProfile"],
-        "protocolInputs": manifest["protocolInputs"],
+        "protocolInputs": adapter_inputs,
         "decoding": manifest["decoding"],
         "budgets": manifest["budgets"],
         "runtime": manifest["runtime"],

@@ -124,6 +124,24 @@ def test_profile_parser_requires_all_frozen_protocol_inputs() -> None:
         EvalProfile.from_mapping(raw)
 
 
+def test_profile_parser_accepts_control_assessment_for_core_and_agentic_tracks() -> None:
+    core = _profile(model="candidate")
+    core["phase"] = "control_assessment"
+    agentic = _profile(model="candidate", backend="local-agent-jsonl")
+    agentic.update(
+        {
+            "track": "model-capability-agentic",
+            "mode": "agentic",
+            "phase": "control_assessment",
+        }
+    )
+    agentic["protocolInputs"]["agent"] = "agent-v1"
+    agentic["protocolInputs"]["toolset"] = "toolset-v1"
+
+    assert EvalProfile.from_mapping(core).phase == "control_assessment"
+    assert EvalProfile.from_mapping(agentic).phase == "control_assessment"
+
+
 def test_trial_bundle_requires_stable_clusters_and_unique_trials() -> None:
     profile = EvalProfile.from_mapping(_profile(model="candidate"))
     raw = {

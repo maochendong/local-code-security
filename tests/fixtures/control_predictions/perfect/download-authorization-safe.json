@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "control-prediction-v1",
+  "fixtureId": "download-authorization-safe",
+  "fixtureDigest": "e764ae82ec90549ac095bb48fd193735ca3106f9730586d46cd7dafd8a69d029",
+  "status": "completed",
+  "assessments": [{"controlId": "FS-009", "disposition": "met"}]
+}

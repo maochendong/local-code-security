@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "control-prediction-v1",
+  "fixtureId": "horizontal-authorization-vulnerable",
+  "fixtureDigest": "e409c9bef0d5d33d55e47c67c80fa207c2f222cf82eade393465067d7060073e",
+  "status": "completed",
+  "assessments": [{"controlId": "AC-006", "disposition": "violated"}]
+}

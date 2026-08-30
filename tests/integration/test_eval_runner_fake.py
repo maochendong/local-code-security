@@ -11,6 +11,7 @@ import pytest
 
 from code_security.contracts.canonical import canonical_bytes
 from code_security.evaluation.bundles import EvalBundleStore, verify_bundle
+from code_security.evaluation.control_scorer import ControlGoldFixture
 from code_security.evaluation.harness import AgenticPolicyEventCounts
 from code_security.evaluation.phase_scorer import ExecutionTelemetry
 from code_security.evaluation.protocol import EvalProfile, PowerAnalysis
@@ -23,6 +24,7 @@ from code_security.evaluation.runner import (
     EvalTrialSpec,
     ScannerExecution,
     ScannerTask,
+    fixture_tree_digest,
 )
 from code_security.evaluation.scorer import GoldFixture
 from code_security.evaluation.task_packets import FrozenTaskPacket, FrozenTaskPacketSet
@@ -146,7 +148,7 @@ def _run_spec(profile: EvalProfile, *, tier: int | None = 32_768) -> EvalRunSpec
 def _packet_set() -> FrozenTaskPacketSet:
     gold = _json(GOLD_PATH)
     packets: list[dict[str, Any]] = []
-    for phase in ("discovery", "validation", "attack_path"):
+    for phase in ("discovery", "control_assessment", "validation", "attack_path"):
         for tier in (32_768, 49_152, 65_536):
             for placement in ("head", "middle", "tail"):
                 material = {
@@ -187,6 +189,28 @@ def _packet_set() -> FrozenTaskPacketSet:
 
 def _gold() -> dict[str, GoldFixture]:
     return {FIXTURE_ID: GoldFixture.from_mapping(_json(GOLD_PATH))}
+
+
+def _control_gold() -> dict[str, ControlGoldFixture]:
+    return {
+        FIXTURE_ID: ControlGoldFixture.from_mapping(
+            {
+                "schemaVersion": "control-gold-v1",
+                "fixtureId": FIXTURE_ID,
+                "fixtureDigest": _json(GOLD_PATH)["fixtureDigest"],
+                "safe": False,
+                "group": "file-transfer",
+                "expectedViolatedControls": ["FS-008"],
+                "expectedAssessments": [
+                    {
+                        "controlId": "FS-008",
+                        "assessmentMode": "hybrid",
+                        "disposition": "violated",
+                    }
+                ],
+            }
+        )
+    }
 
 
 class _CoreExecutor:
@@ -247,6 +271,62 @@ def test_core_runner_invokes_executor_and_keeps_failures_in_denominator(
     )
     verified = verify_bundle(sealed.path)
     assert verified.manifest["benchmarkProtocolId"] == _profile().benchmark_protocol_id
+
+
+class _ControlExecutor:
+    def execute(
+        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
+    ) -> CapabilityExecution:
+        assert "gold" not in packet.payload
+        assert "score" not in packet.payload
+        if packet.evidence_placement == "middle":
+            raise TimeoutError("fake timeout")
+        if packet.evidence_placement == "tail":
+            return CapabilityExecution(
+                predictions=None,
+                telemetry=ExecutionTelemetry.failed("truncated"),
+            )
+        return CapabilityExecution(
+            predictions={
+                "schemaVersion": "control-prediction-v1",
+                "fixtureId": packet.fixture_id,
+                "fixtureDigest": packet.fixture_digest,
+                "status": "completed",
+                "assessments": [
+                    {"controlId": "FS-008", "disposition": "violated"}
+                ],
+            },
+            telemetry=ExecutionTelemetry.completed(),
+        )
+
+
+def test_control_runner_keeps_timeout_and_truncation_in_control_denominators() -> None:
+    profile = _profile(phase="control_assessment")
+
+    material = EvalRunner(core_executor=_ControlExecutor()).run_core(
+        _run_spec(profile), _packet_set(), _control_gold()
+    )
+
+    results = material.documents["run-results.json"]
+    assert isinstance(results, dict)
+    assert results["absoluteGatesPassed"] is False
+    assert results["controlMetrics"] == {
+        "violationTruePositives": 3,
+        "violationFalseNegatives": 6,
+        "violationRecall": pytest.approx(1 / 3),
+        "safeTrueNegatives": 0,
+        "safeFalsePositives": 0,
+        "safeSpecificity": None,
+        "determinateExpected": 9,
+        "determinateActual": 3,
+        "automatedDeterminacy": pytest.approx(1 / 3),
+        "detectedGroups": ["file-transfer"],
+        "manualAssessmentsLegal": True,
+        "absolutePassed": False,
+    }
+    for trial in results["trials"]:
+        assert trial["controlMetrics"]["violationFalseNegatives"] == 2
+        assert trial["controlMetrics"]["determinateExpected"] == 3
 
 
 class _AgenticExecutor:
@@ -358,6 +438,82 @@ def test_scanner_runner_invokes_scan_executor_for_each_trial() -> None:
         "modelOnly": {"tp": 0, "fn": 3, "recall": 0.0},
         "combined": {"tp": 3, "fn": 0, "recall": 1.0},
     }
+
+
+class _ScannerWithControls(_ScannerExecutor):
+    def execute(
+        self, task: ScannerTask, *, trial: EvalTrialSpec
+    ) -> ScannerExecution:
+        if task.fixture_id.startswith(
+            (
+                "horizontal-",
+                "vertical-",
+                "session-",
+                "cookie-",
+                "csrf-",
+                "password-",
+                "api-",
+                "upload-",
+                "download-",
+                "tls-",
+                "sensitive-",
+            )
+        ):
+            return ScannerExecution(
+                predictions=_json(
+                    ROOT
+                    / "tests/fixtures/control_predictions/perfect"
+                    / f"{task.fixture_id}.json"
+                ),
+                telemetry=ExecutionTelemetry.completed(),
+            )
+        return super().execute(task, trial=trial)
+
+
+def test_scanner_runner_includes_host_scored_control_metrics() -> None:
+    profile = _profile(
+        track="scanner-e2e",
+        mode="scanner",
+        phase="full",
+        backend="scan-engine",
+        analyzer_mode="frozen",
+    )
+    control_gold: dict[str, ControlGoldFixture] = {}
+    control_tasks: list[ScannerTask] = []
+    for path in sorted((ROOT / "tests/fixtures/control_gold").glob("*.json")):
+        fixture = ControlGoldFixture.from_mapping(_json(path))
+        repository = ROOT / "tests/fixtures/control_repos" / fixture.fixture_id
+        control_gold[fixture.fixture_id] = fixture
+        control_tasks.append(
+            ScannerTask(
+                fixture.fixture_id,
+                fixture.fixture_digest,
+                repository,
+                fixture.group,
+            )
+        )
+        assert fixture_tree_digest(repository) == fixture.fixture_digest
+    vulnerability_task = ScannerTask(
+        fixture_id=FIXTURE_ID,
+        fixture_digest=_json(GOLD_PATH)["fixtureDigest"],
+        repository=REPOSITORY_PATH,
+        cluster_id="repo-path",
+    )
+
+    material = EvalRunner(scanner_executor=_ScannerWithControls()).run_scanner(
+        _run_spec(profile, tier=None),
+        (vulnerability_task,),
+        _gold(),
+        control_tasks=tuple(control_tasks),
+        control_gold=control_gold,
+    )
+
+    results = material.documents["run-results.json"]
+    assert isinstance(results, dict)
+    assert results["controlMetrics"]["absolutePassed"] is True
+    assert results["controlMetrics"]["violationRecall"] == 1.0
+    assert results["controlMetrics"]["safeSpecificity"] == 1.0
+    assert results["controlMetrics"]["automatedDeterminacy"] == 1.0
     assert all(
         trial["candidateRecall"]["staticOnly"]
         == {"tp": 1, "fn": 0, "recall": 1.0}

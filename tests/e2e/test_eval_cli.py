@@ -20,6 +20,7 @@ from code_security.evaluation.qualification_receipt import (
 from code_security.evaluation.runner import EvalRunSpec
 from tests.contract.test_eval_manifest_v2 import manifest
 from tests.integration.test_eval_runner_fake import (
+    FIXTURE_ID,
     GOLD_PATH,
     PREDICTION_PATH,
     REPOSITORY_PATH,
@@ -181,6 +182,7 @@ def _write_external_adapter_inputs(
     spec: EvalRunSpec,
     *,
     scanner: bool = False,
+    prediction_path: Path = PREDICTION_PATH,
 ) -> dict[str, Path]:
     spec_path = tmp_path / "spec.json"
     spec_path.write_text(json.dumps(_run_spec_document(spec)), encoding="utf-8")
@@ -212,12 +214,16 @@ def _write_external_adapter_inputs(
                 "import json, sys",
                 "request = json.loads(sys.stdin.readline())",
                 "assert sys.stdin.read() == ''",
-                "assert 'gold' not in json.dumps(request['task']).lower()",
+                "serialized = json.dumps(request).lower()",
+                "assert '\"gold\"' not in serialized",
+                "assert '\"scorer\"' not in serialized",
+                "assert 'metric' not in json.dumps(request['task']).lower()",
+                "assert 'threshold' not in json.dumps(request['task']).lower()",
                 "assert request['run']['bundleKind'] in ('candidate', 'reference')",
                 "assert len(request['run']['benchmarkProtocolId']) == 64",
                 "assert isinstance(request['run']['protocolInputs'], dict)",
                 "assert isinstance(request['run']['runtime'], dict)",
-                f"prediction = json.load(open({str(PREDICTION_PATH)!r}, encoding='utf-8'))",
+                f"prediction = json.load(open({str(prediction_path)!r}, encoding='utf-8'))",
                 "candidate_set = None",
                 "if request['kind'] == 'scanner':",
                 "  candidate_set = {",
@@ -346,6 +352,96 @@ def test_installed_eval_run_executes_explicit_external_adapter_without_gold_leak
             )
         )
         assert policy["absolutePassed"] is True
+
+
+@pytest.mark.parametrize(
+    ("track_alias", "profile_changes"),
+    (
+        ("core", {}),
+        (
+            "agentic",
+            {
+                "track": "model-capability-agentic",
+                "mode": "agentic",
+                "backend": "local-agent-jsonl",
+            },
+        ),
+    ),
+)
+def test_control_capability_adapter_receives_packets_but_never_gold_or_scores(
+    tmp_path: Path,
+    track_alias: str,
+    profile_changes: dict[str, str],
+) -> None:
+    profile = _profile(phase="control_assessment", **profile_changes)
+    spec = _run_spec(profile)
+    control_gold = tmp_path / "control-gold"
+    control_gold.mkdir()
+    digest = json.loads(GOLD_PATH.read_text(encoding="utf-8"))["fixtureDigest"]
+    (control_gold / f"{FIXTURE_ID}.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": "control-gold-v1",
+                "fixtureId": FIXTURE_ID,
+                "fixtureDigest": digest,
+                "safe": False,
+                "group": "file-transfer",
+                "expectedViolatedControls": ["FS-008"],
+                "expectedAssessments": [
+                    {
+                        "controlId": "FS-008",
+                        "assessmentMode": "hybrid",
+                        "disposition": "violated",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    prediction = tmp_path / "control-prediction.json"
+    prediction.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "control-prediction-v1",
+                "fixtureId": FIXTURE_ID,
+                "fixtureDigest": digest,
+                "status": "completed",
+                "assessments": [
+                    {"controlId": "FS-008", "disposition": "violated"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    inputs = _write_external_adapter_inputs(
+        tmp_path,
+        spec,
+        prediction_path=prediction,
+    )
+
+    result = _run(
+        "run",
+        track_alias,
+        "--spec",
+        str(inputs["spec"]),
+        "--adapter-config",
+        str(inputs["adapter"]),
+        "--gold-dir",
+        str(control_gold),
+        "--packets",
+        str(inputs["packets"]),
+        "--store",
+        str(tmp_path / "control-bundles"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    run_results = json.loads(
+        (Path(payload["path"]) / "run-results.json").read_text(encoding="utf-8")
+    )
+    assert run_results["controlMetrics"]["violationRecall"] == 1.0
+    assert run_results["controlMetrics"]["safeSpecificity"] is None
+    assert run_results["controlMetrics"]["absolutePassed"] is False
 
 
 def test_installed_scanner_eval_reports_host_scored_candidate_origins(
@@ -672,6 +768,8 @@ def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
         Path(payload["qualificationBundlePath"])
     )
     assert receipt.grants_benchmark_for(identity, receipt.execution_profile)
+    assert len(receipt.capability_cells) == 24
+    assert len(receipt.evidence_bundle_ids) == 49
 
     source_result = suite.capability_pairs[0][0].path / "run-results.json"
     os.chmod(source_result, 0o644)
@@ -689,6 +787,17 @@ def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
         ({"scanner_passed": False}, "not_qualified", 1),
         (
             {"metric_failure_cell": ("model-capability-core", "validation", 49_152)},
+            "not_qualified",
+            1,
+        ),
+        (
+            {
+                "control_gate_failure_cell": (
+                    "model-capability-core",
+                    "control_assessment",
+                    49_152,
+                )
+            },
             "not_qualified",
             1,
         ),

@@ -41,7 +41,9 @@ MODES: Final = frozenset({"scanner", "core", "agentic"})
 # Protocol inputs that must carry a concrete (non-null) value in agentic mode:
 # the agentic track scores a model driving the reference agent and toolset.
 AGENTIC_REQUIRED_PROTOCOL_INPUTS: Final = frozenset({"agent", "toolset", "adapter"})
-PHASES: Final = frozenset({"full", "discovery", "validation", "attack_path"})
+PHASES: Final = frozenset(
+    {"full", "discovery", "control_assessment", "validation", "attack_path"}
+)
 
 
 class EvalProtocolError(ValueError):

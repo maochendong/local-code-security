@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "control-gold-v1",
+  "fixtureId": "session-rotation-vulnerable",
+  "fixtureDigest": "332acc42fc09fe7096ccc5f1dc2730cad0edd6bbd6caa00f08bcac6b07cf802c",
+  "safe": false,
+  "group": "session-jwt",
+  "expectedViolatedControls": ["SE-010"],
+  "expectedAssessments": [
+    {"controlId": "SE-010", "assessmentMode": "model", "disposition": "violated"}
+  ]
+}

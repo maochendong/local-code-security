@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "control-gold-v1",
+  "fixtureId": "api-error-disclosure-safe",
+  "fixtureDigest": "0cd017b9a1462190ac29c327dd1d3a29a9db59198714d4e41374d94ac3ab623e",
+  "safe": true,
+  "group": "sensitive-data",
+  "expectedViolatedControls": [],
+  "expectedAssessments": [
+    {"controlId": "SE-002", "assessmentMode": "hybrid", "disposition": "met"}
+  ]
+}

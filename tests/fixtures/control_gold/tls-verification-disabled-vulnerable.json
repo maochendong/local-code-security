@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "control-gold-v1",
+  "fixtureId": "tls-verification-disabled-vulnerable",
+  "fixtureDigest": "e0e7af59177b0ef555df8755cf9f2701997238916147a041ddb69b25d9c9bf7c",
+  "safe": false,
+  "group": "tls",
+  "expectedViolatedControls": ["TR-006"],
+  "expectedAssessments": [
+    {"controlId": "TR-006", "assessmentMode": "hybrid", "disposition": "violated"}
+  ]
+}

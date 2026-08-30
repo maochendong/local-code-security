@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from .bundles import EvalBundleError, EvalBundleStore, VerifiedEvalBundle, verify_bundle
+from .control_scorer import ControlGoldFixture
 from .external_adapter import (
     ExternalAgenticExecutor,
     ExternalCoreExecutor,
@@ -38,6 +39,7 @@ from .run_inputs import (
     load_scanner_tasks,
 )
 from .runner import EvalRunMaterial, EvalRunner
+from .scorer import GoldFixture
 
 APPROVAL_SCHEMA_VERSION: Final = "eval-baseline-approval-v1"
 _RUN_IDENTITIES: Final = {
@@ -283,6 +285,8 @@ def _add_external_execution_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--gold-dir", type=Path)
     parser.add_argument("--packets", type=Path)
     parser.add_argument("--scanner-tasks", type=Path)
+    parser.add_argument("--control-gold-dir", type=Path)
+    parser.add_argument("--control-scanner-tasks", type=Path)
 
 
 def _execute_external(
@@ -314,7 +318,7 @@ def _execute_external(
         raise EvalCliError(
             "NOT_EVALUABLE", "evaluation run spec track does not match the command"
         )
-    gold = load_gold_directory(arguments.gold_dir)
+    gold = load_gold_directory(arguments.gold_dir, phase=spec.profile.phase)
     adapter = ExternalJsonAdapter(
         load_external_adapter_config(arguments.adapter_config)
     )
@@ -324,10 +328,42 @@ def _execute_external(
                 "NOT_EVALUABLE",
                 "scanner-e2e requires --scanner-tasks and forbids --packets",
             )
+        has_control_gold = arguments.control_gold_dir is not None
+        has_control_tasks = arguments.control_scanner_tasks is not None
+        if has_control_gold != has_control_tasks:
+            raise EvalCliError(
+                "NOT_EVALUABLE",
+                "scanner-e2e control corpus requires both --control-gold-dir "
+                "and --control-scanner-tasks",
+            )
+        control_gold = (
+            None
+            if arguments.control_gold_dir is None
+            else load_gold_directory(
+                arguments.control_gold_dir,
+                phase="control_assessment",
+            )
+        )
+        control_tasks = (
+            ()
+            if arguments.control_scanner_tasks is None
+            else load_scanner_tasks(arguments.control_scanner_tasks)
+        )
         return EvalRunner(
             scanner_executor=ExternalScannerExecutor(adapter, spec)
-        ).run_scanner(spec, load_scanner_tasks(arguments.scanner_tasks), gold)
-    if arguments.packets is None or arguments.scanner_tasks is not None:
+        ).run_scanner(
+            spec,
+            load_scanner_tasks(arguments.scanner_tasks),
+            cast(Mapping[str, GoldFixture], gold),
+            control_tasks=control_tasks,
+            control_gold=cast(Mapping[str, ControlGoldFixture] | None, control_gold),
+        )
+    if (
+        arguments.packets is None
+        or arguments.scanner_tasks is not None
+        or arguments.control_gold_dir is not None
+        or arguments.control_scanner_tasks is not None
+    ):
         raise EvalCliError(
             "NOT_EVALUABLE",
             f"{track_alias} requires --packets and forbids --scanner-tasks",

@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "control-gold-v1",
+  "fixtureId": "upload-client-filename-vulnerable",
+  "fixtureDigest": "11596a57f17ed89699dc01b5814345f488f5367ae249a088f4d57f2f68e05a5a",
+  "safe": false,
+  "group": "file-transfer",
+  "expectedViolatedControls": ["FS-005"],
+  "expectedAssessments": [
+    {"controlId": "FS-005", "assessmentMode": "hybrid", "disposition": "violated"}
+  ]
+}

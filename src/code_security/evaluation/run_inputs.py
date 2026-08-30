@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final, cast
 
+from .control_scorer import ControlEvalDataError, ControlGoldFixture
 from .external_adapter import ExternalAdapterConfig
 from .protocol import EvalProfile, EvalProtocolError, PowerAnalysis
 from .runner import EvalRunnerError, EvalRunSpec, EvalTrialSpec, ScannerTask
@@ -87,19 +88,28 @@ def load_packet_set(path: Path) -> FrozenTaskPacketSet:
         raise EvalRunInputError(f"frozen task packet set is invalid: {exc}") from exc
 
 
-def load_gold_directory(path: Path) -> dict[str, GoldFixture]:
+def load_gold_directory(
+    path: Path,
+    *,
+    phase: str = "full",
+) -> dict[str, GoldFixture | ControlGoldFixture]:
     root = path.expanduser().resolve()
     if path.is_symlink() or not root.is_dir():
         raise EvalRunInputError("gold directory must be a real directory")
-    gold: dict[str, GoldFixture] = {}
-    for candidate in sorted(root.rglob("gold.json")):
+    control_phase = phase == "control_assessment"
+    gold: dict[str, GoldFixture | ControlGoldFixture] = {}
+    pattern = "*.json" if control_phase else "gold.json"
+    for candidate in sorted(root.rglob(pattern)):
         if candidate.is_symlink() or not candidate.is_file():
             raise EvalRunInputError("gold directory contains an unsafe gold.json")
         try:
-            fixture = GoldFixture.from_mapping(
-                _json_object(candidate, "gold fixture")
+            mapping = _json_object(candidate, "gold fixture")
+            fixture = (
+                ControlGoldFixture.from_mapping(mapping)
+                if control_phase
+                else GoldFixture.from_mapping(mapping)
             )
-        except EvalDataError as exc:
+        except (ControlEvalDataError, EvalDataError) as exc:
             raise EvalRunInputError(f"gold fixture is invalid: {exc}") from exc
         if fixture.fixture_id in gold:
             raise EvalRunInputError(
@@ -107,7 +117,8 @@ def load_gold_directory(path: Path) -> dict[str, GoldFixture]:
             )
         gold[fixture.fixture_id] = fixture
     if not gold:
-        raise EvalRunInputError("gold directory does not contain any gold.json files")
+        expected = "control gold JSON files" if control_phase else "gold.json files"
+        raise EvalRunInputError(f"gold directory does not contain any {expected}")
     return gold
 
 

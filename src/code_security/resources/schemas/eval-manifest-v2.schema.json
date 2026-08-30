@@ -35,7 +35,7 @@
       ]
     },
     "mode": {"enum": ["scanner", "core", "agentic"]},
-    "phase": {"enum": ["full", "discovery", "validation", "attack_path"]},
+    "phase": {"enum": ["full", "discovery", "control_assessment", "validation", "attack_path"]},
     "backend": {"enum": ["scan-engine", "structured-model", "local-agent-jsonl"]},
     "budgetTier": {"type": ["integer", "null"]},
     "modelProfile": {"$ref": "#/$defs/modelProfile"},
@@ -90,7 +90,7 @@
       "properties": {
         "track": {"const": "model-capability-core"},
         "mode": {"const": "core"},
-        "phase": {"enum": ["discovery", "validation", "attack_path"]},
+        "phase": {"enum": ["discovery", "control_assessment", "validation", "attack_path"]},
         "backend": {"const": "structured-model"},
         "budgetTier": {"enum": [32768, 49152, 65536]},
         "protocolInputs": {
@@ -106,7 +106,7 @@
       "properties": {
         "track": {"const": "model-capability-agentic"},
         "mode": {"const": "agentic"},
-        "phase": {"enum": ["discovery", "validation", "attack_path"]},
+        "phase": {"enum": ["discovery", "control_assessment", "validation", "attack_path"]},
         "backend": {"const": "local-agent-jsonl"},
         "budgetTier": {"enum": [32768, 49152, 65536]},
         "protocolInputs": {

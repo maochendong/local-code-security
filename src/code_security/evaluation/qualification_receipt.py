@@ -8,12 +8,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from statistics import median
+from statistics import fmean, median
 from typing import Any, Final, cast
 
 from code_security.contracts.canonical import CanonicalizationError, canonical_bytes
 
 from .bundles import EvalBundleStore, VerifiedEvalBundle, verify_bundle
+from .control_scorer import (
+    CONTROL_REQUIRED_GROUPS,
+    ControlAggregateScore,
+)
 from .protocol import (
     EvalProfile,
     EvalProtocolError,
@@ -30,7 +34,12 @@ AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = (
 AGGREGATE_QUALIFICATION_TRUST_BOUNDARY: Final = (
     "local-content-addressed-bundle-store-v1"
 )
-_CAPABILITY_PHASES: Final = ("discovery", "validation", "attack_path")
+_CAPABILITY_PHASES: Final = (
+    "discovery",
+    "control_assessment",
+    "validation",
+    "attack_path",
+)
 _CAPABILITY_TIERS: Final = (32_768, 49_152, 65_536)
 _CAPABILITY_IDENTITIES: Final = (
     ("model-capability-core", "core", "structured-model"),
@@ -696,6 +705,10 @@ def _validate_required_tracks(value: object) -> tuple[str, ...]:
 
 def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
     results = _bundle_document(bundle, "run-results.json")
+    control_score, _trial_control_scores = _control_metrics_evidence(
+        results,
+        context="Scanner E2E",
+    )
     aggregate_passed = results.get("absoluteGatesPassed")
     if not isinstance(aggregate_passed, bool):
         raise QualificationReceiptError(
@@ -759,19 +772,23 @@ def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
             raise QualificationReceiptError(
             "Scanner E2E aggregate candidate recall does not match its trials"
             )
-    derived_passed = not failed_trial_ids
-    if aggregate_passed is not derived_passed:
+    declared_trials_passed = not failed_trial_ids
+    if aggregate_passed is not declared_trials_passed:
         raise QualificationReceiptError(
             "Scanner E2E aggregate absolute gate does not match its trials"
         )
-    reasons = (
-        ()
-        if derived_passed
-        else (
+    derived_passed = aggregate_passed and control_score.absolute_gates_pass()
+    reasons: tuple[str, ...] = ()
+    if failed_trial_ids:
+        reasons = (
             "Scanner E2E absolute gates failed for trials: "
             + ", ".join(sorted(failed_trial_ids)),
         )
-    )
+    if not control_score.absolute_gates_pass():
+        reasons = (
+            *reasons,
+            "Scanner E2E control effectiveness absolute gates failed",
+        )
     return {
         "status": (
             QualificationStatus.BENCHMARK_QUALIFIED.value
@@ -787,6 +804,7 @@ def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
             for trial in raw_trials
             if isinstance(trial, Mapping)
         ],
+        "controlMetrics": control_score.to_mapping(),
     }
 
 
@@ -837,6 +855,180 @@ def _candidate_recall_document(
                 )
         result[origin] = (tp, fn, normalized_recall)
     return result
+
+
+def _control_metrics_evidence(
+    results: Mapping[str, Any],
+    *,
+    context: str,
+) -> tuple[ControlAggregateScore, Mapping[str, ControlAggregateScore]]:
+    raw_trials = _array(results.get("trials"), f"{context} control trials")
+    if len(raw_trials) != 3:
+        raise QualificationReceiptError(
+            f"{context} control evidence requires exactly three trials"
+        )
+    trial_scores: dict[str, ControlAggregateScore] = {}
+    for raw_trial in raw_trials:
+        trial = _mapping(raw_trial, f"{context} control trial")
+        trial_id = _text(trial.get("trialId"), f"{context} control trial ID")
+        if trial_id in trial_scores:
+            raise QualificationReceiptError(
+                f"duplicate {context} control trial ID"
+            )
+        trial_scores[trial_id] = _control_metrics_document(
+            trial.get("controlMetrics"),
+            f"{context} control trial {trial_id}",
+        )
+    aggregate = _control_metrics_document(
+        results.get("controlMetrics"),
+        f"{context} aggregate control metrics",
+    )
+    expected = ControlAggregateScore(
+        violation_true_positives=sum(
+            score.violation_true_positives for score in trial_scores.values()
+        ),
+        violation_false_negatives=sum(
+            score.violation_false_negatives for score in trial_scores.values()
+        ),
+        safe_true_negatives=sum(
+            score.safe_true_negatives for score in trial_scores.values()
+        ),
+        safe_false_positives=sum(
+            score.safe_false_positives for score in trial_scores.values()
+        ),
+        determinate_expected=sum(
+            score.determinate_expected for score in trial_scores.values()
+        ),
+        determinate_actual=sum(
+            score.determinate_actual for score in trial_scores.values()
+        ),
+        detected_groups=tuple(
+            group
+            for group in CONTROL_REQUIRED_GROUPS
+            if any(group in score.detected_groups for score in trial_scores.values())
+        ),
+        manual_assessments_legal=all(
+            score.manual_assessments_legal for score in trial_scores.values()
+        ),
+    )
+    if _canonical(
+        aggregate.to_mapping(), f"{context} aggregate control metrics"
+    ) != _canonical(expected.to_mapping(), f"{context} expected control metrics"):
+        raise QualificationReceiptError(
+            f"{context} aggregate control metrics do not match its trials"
+        )
+    return aggregate, trial_scores
+
+
+def _control_metrics_document(value: object, context: str) -> ControlAggregateScore:
+    mapping = _mapping(value, context)
+    _exact_keys(
+        mapping,
+        {
+            "violationTruePositives",
+            "violationFalseNegatives",
+            "violationRecall",
+            "safeTrueNegatives",
+            "safeFalsePositives",
+            "safeSpecificity",
+            "determinateExpected",
+            "determinateActual",
+            "automatedDeterminacy",
+            "detectedGroups",
+            "manualAssessmentsLegal",
+            "absolutePassed",
+        },
+        context,
+    )
+    raw_groups = _array(mapping.get("detectedGroups"), f"{context} detectedGroups")
+    groups = tuple(
+        _text(group, f"{context} detectedGroups") for group in raw_groups
+    )
+    expected_group_order = tuple(
+        group for group in CONTROL_REQUIRED_GROUPS if group in set(groups)
+    )
+    if groups != expected_group_order:
+        raise QualificationReceiptError(
+            f"{context} detectedGroups must be a sorted unique frozen subset"
+        )
+    manual_legal = mapping.get("manualAssessmentsLegal")
+    declared_passed = mapping.get("absolutePassed")
+    if not isinstance(manual_legal, bool) or not isinstance(declared_passed, bool):
+        raise QualificationReceiptError(
+            f"{context} control gate flags must be boolean"
+        )
+    score = ControlAggregateScore(
+        violation_true_positives=_non_negative_integer(
+            mapping.get("violationTruePositives"),
+            f"{context} violationTruePositives",
+        ),
+        violation_false_negatives=_non_negative_integer(
+            mapping.get("violationFalseNegatives"),
+            f"{context} violationFalseNegatives",
+        ),
+        safe_true_negatives=_non_negative_integer(
+            mapping.get("safeTrueNegatives"), f"{context} safeTrueNegatives"
+        ),
+        safe_false_positives=_non_negative_integer(
+            mapping.get("safeFalsePositives"), f"{context} safeFalsePositives"
+        ),
+        determinate_expected=_non_negative_integer(
+            mapping.get("determinateExpected"), f"{context} determinateExpected"
+        ),
+        determinate_actual=_non_negative_integer(
+            mapping.get("determinateActual"), f"{context} determinateActual"
+        ),
+        detected_groups=groups,
+        manual_assessments_legal=manual_legal,
+    )
+    if score.determinate_actual > score.determinate_expected:
+        raise QualificationReceiptError(
+            f"{context} determinateActual exceeds determinateExpected"
+        )
+    if _canonical(mapping, context) != _canonical(
+        score.to_mapping(), f"{context} recomputed"
+    ):
+        raise QualificationReceiptError(
+            f"{context} ratios or absolute gate do not match their counts"
+        )
+    return score
+
+
+def _require_control_trial_metric_parity(
+    trial_bundle: TrialBundle,
+    scores: Mapping[str, ControlAggregateScore],
+    *,
+    context: str,
+) -> None:
+    if set(scores) != set(trial_bundle.trial_ids):
+        raise QualificationReceiptError(
+            f"{context} metric trial IDs do not match the sealed trial bundle"
+        )
+    metric_accessors = (
+        ("control_violation_recall", "violation_recall"),
+        ("control_safe_specificity", "safe_specificity"),
+        ("control_automated_determinacy", "automated_determinacy"),
+    )
+    for trial in trial_bundle.trials:
+        score = scores[trial.trial_id]
+        for metric_name, attribute in metric_accessors:
+            expected = cast(float | None, getattr(score, attribute))
+            if expected is None:
+                raise QualificationReceiptError(
+                    f"{context} {metric_name} cannot be null"
+                )
+            try:
+                actual = fmean(
+                    cluster.metric(metric_name) for cluster in trial.clusters
+                )
+            except EvalProtocolError as exc:
+                raise QualificationReceiptError(
+                    f"{context} is missing {metric_name}"
+                ) from exc
+            if not math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-12):
+                raise QualificationReceiptError(
+                    f"{context} {metric_name} does not match control counts"
+                )
 
 
 def _qualify_capability_pair(
@@ -908,6 +1100,25 @@ def _qualify_capability_pair(
         raise QualificationReceiptError(
             "capability absolute gate result must be boolean"
         )
+    control_score: ControlAggregateScore | None = None
+    control_trial_scores: Mapping[str, ControlAggregateScore] = {}
+    reference_control_score: ControlAggregateScore | None = None
+    reference_control_trial_scores: Mapping[str, ControlAggregateScore] = {}
+    if candidate_profile.phase == "control_assessment":
+        control_context = (
+            "candidate capability cell "
+            f"{(candidate_profile.track, candidate_profile.phase, tier)}"
+        )
+        control_score, control_trial_scores = _control_metrics_evidence(
+            run_results,
+            context=control_context,
+        )
+        reference_control_score, reference_control_trial_scores = (
+            _control_metrics_evidence(
+                _bundle_document(reference, "run-results.json"),
+                context=f"reference {control_context}",
+            )
+        )
     if candidate_profile.mode == "agentic":
         _require_zero_agentic_policy(candidate)
 
@@ -950,6 +1161,22 @@ def _qualify_capability_pair(
     ).hexdigest()
     candidate_trials = _trial_bundle(candidate)
     reference_trials = _trial_bundle(reference)
+    if control_score is not None:
+        _require_control_trial_metric_parity(
+            candidate_trials,
+            control_trial_scores,
+            context="candidate control capability",
+        )
+        assert reference_control_score is not None
+        _require_control_trial_metric_parity(
+            reference_trials,
+            reference_control_trial_scores,
+            context="reference control capability",
+        )
+        if not reference_control_score.absolute_gates_pass():
+            raise QualificationReceiptError(
+                "reference control capability absolute gates failed"
+            )
     power = _power_analysis(candidate)
     assessment = qualify_profile(
         candidate_profile,
@@ -957,7 +1184,10 @@ def _qualify_capability_pair(
         candidate_trials,
         reference_trials,
         power_analysis=power,
-        absolute_gates_passed=absolute_gates,
+        absolute_gates_passed=(
+            absolute_gates
+            and (control_score is None or control_score.absolute_gates_pass())
+        ),
         baseline=BaselineState(
             bundle_id=reference.bundle_id,
             benchmark_protocol_id=reference_profile.benchmark_protocol_id,
@@ -971,6 +1201,17 @@ def _qualify_capability_pair(
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
     )
+    if (
+        control_score is not None
+        and not control_score.absolute_gates_pass()
+        and assessment.status is QualificationStatus.NOT_QUALIFIED
+    ):
+        assessment = QualificationAssessment(
+            assessment.status,
+            (*assessment.reasons, "control assessment absolute gates failed"),
+            assessment.summaries,
+            assessment.comparisons,
+        )
     cell_key = (candidate_profile.track, candidate_profile.phase, tier)
     if assessment.status is QualificationStatus.NOT_EVALUABLE:
         raise QualificationReceiptError(
@@ -1714,6 +1955,12 @@ def _bounded_number(value: object, context: str, minimum: float, maximum: float)
 def _positive_integer(value: object, context: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise QualificationReceiptError(f"{context} must be a positive integer")
+    return value
+
+
+def _non_negative_integer(value: object, context: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise QualificationReceiptError(f"{context} must be a non-negative integer")
     return value
 
 

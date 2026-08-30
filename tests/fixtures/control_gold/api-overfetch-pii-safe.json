@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "control-gold-v1",
+  "fixtureId": "api-overfetch-pii-safe",
+  "fixtureDigest": "cc26bdb84fa0226f4b0fad3d503b8f37c619f7866ab4b70d45af38da06cc48b1",
+  "safe": true,
+  "group": "sensitive-data",
+  "expectedViolatedControls": [],
+  "expectedAssessments": [
+    {"controlId": "API-012", "assessmentMode": "model", "disposition": "met"}
+  ]
+}

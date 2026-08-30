@@ -58,6 +58,7 @@ def _trials(
     trial_values: tuple[float, float, float],
     *,
     clusters: int = 4,
+    metrics: tuple[str, ...] = METRICS,
 ) -> TrialBundle:
     trials: list[dict[str, Any]] = []
     for trial_index, value in enumerate(trial_values, 1):
@@ -68,7 +69,7 @@ def _trials(
                 "clusters": [
                     {
                         "clusterId": f"repo-{cluster_index}",
-                        "metrics": {metric: value for metric in METRICS},
+                        "metrics": {metric: value for metric in metrics},
                     }
                     for cluster_index in range(clusters)
                 ],
@@ -144,6 +145,42 @@ def test_qualification_reports_each_trial_median_worst_and_bootstrap() -> None:
     assert f1.reference_median == 0.90
     assert len(result.comparisons) == 3
     assert all(comparison.bootstrap.cluster_count == 4 for comparison in result.comparisons)
+
+
+def test_control_assessment_keeps_three_trials_bootstrap_and_power_gates() -> None:
+    now = datetime(2026, 8, 29, tzinfo=UTC)
+    metrics = (
+        "control_violation_recall",
+        "control_safe_specificity",
+        "control_automated_determinacy",
+    )
+    candidate_profile = _profile("candidate", phase="control_assessment")
+    reference_profile = _profile("reference", phase="control_assessment")
+
+    result = qualify_profile(
+        candidate_profile,
+        reference_profile,
+        _trials(
+            candidate_profile.benchmark_protocol_id,
+            (0.89, 0.90, 0.91),
+            metrics=metrics,
+        ),
+        _trials(
+            reference_profile.benchmark_protocol_id,
+            (0.90, 0.90, 0.90),
+            metrics=metrics,
+        ),
+        power_analysis=_power(),
+        absolute_gates_passed=True,
+        baseline=_baseline(reference_profile, captured_at=now),
+        evaluated_at=now,
+        bootstrap_iterations=50,
+    )
+
+    assert result.status is QualificationStatus.BENCHMARK_QUALIFIED
+    assert {summary.metric for summary in result.summaries} == set(metrics)
+    assert len(result.comparisons) == 3
+    assert all(comparison.bootstrap.trial_count == 3 for comparison in result.comparisons)
 
 
 def test_missing_unapproved_expired_or_drifted_baseline_is_not_evaluable() -> None:

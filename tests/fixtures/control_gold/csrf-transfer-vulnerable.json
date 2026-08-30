@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "control-gold-v1",
+  "fixtureId": "csrf-transfer-vulnerable",
+  "fixtureDigest": "6ee575614a59d1a0b15290149e675d7134693c36392e87192b863335d50551c4",
+  "safe": false,
+  "group": "csrf",
+  "expectedViolatedControls": ["TX-001"],
+  "expectedAssessments": [
+    {"controlId": "TX-001", "assessmentMode": "hybrid", "disposition": "violated"}
+  ]
+}

@@ -12,7 +12,7 @@ from code_security.evaluation.task_packets import (
     FrozenTaskPacketSet,
 )
 
-PHASES = ("discovery", "validation", "attack_path")
+PHASES = ("discovery", "control_assessment", "validation", "attack_path")
 TIERS = (32_768, 49_152, 65_536)
 PLACEMENTS = ("head", "middle", "tail")
 
@@ -82,7 +82,7 @@ def test_frozen_packet_set_verifies_declared_digests_and_complete_matrix() -> No
 
     assert packet_set.packet_set_id == "capability-v1"
     assert packet_set.digest == raw["packetSetDigest"]
-    assert len(packet_set.packets) == 27
+    assert len(packet_set.packets) == 36
     selected = packet_set.packet(
         fixture_id="fixture-a",
         phase="validation",
@@ -124,6 +124,9 @@ def test_packet_tamper_is_rejected_even_when_set_digest_is_resealed() -> None:
         "expectedDisposition",
         "expectedLabels",
         "groundTruth",
+        "score",
+        "metrics",
+        "thresholds",
     ),
 )
 def test_packet_payload_recursively_rejects_gold_or_answer_material(
@@ -136,7 +139,7 @@ def test_packet_payload_recursively_rejects_gold_or_answer_material(
     packet["packetDigest"] = hashlib.sha256(canonical_bytes(material)).hexdigest()
     _reseal(raw)
 
-    with pytest.raises(FrozenTaskPacketError, match=r"gold|answer"):
+    with pytest.raises(FrozenTaskPacketError, match=r"gold|answer|score|metric|threshold"):
         FrozenTaskPacketSet.from_mapping(raw)
 
 
@@ -145,8 +148,21 @@ def test_packet_set_rejects_missing_phase_tier_placement_combination() -> None:
     raw["packets"].pop()
     _reseal(raw)
 
-    with pytest.raises(FrozenTaskPacketError, match="complete 27-packet matrix"):
+    with pytest.raises(FrozenTaskPacketError, match="complete 36-packet matrix"):
         FrozenTaskPacketSet.from_mapping(raw)
+
+
+def test_control_assessment_packets_cover_head_middle_and_tail_at_every_tier() -> None:
+    packet_set = FrozenTaskPacketSet.from_mapping(_packet_set())
+
+    controls = tuple(
+        packet for packet in packet_set.packets if packet.phase == "control_assessment"
+    )
+
+    assert len(controls) == 9
+    assert {
+        (packet.budget_tier, packet.evidence_placement) for packet in controls
+    } == {(tier, placement) for tier in TIERS for placement in PLACEMENTS}
 
 
 def test_packet_set_rejects_input_plus_completion_beyond_tier() -> None:

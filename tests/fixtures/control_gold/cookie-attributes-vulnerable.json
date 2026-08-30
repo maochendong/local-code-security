@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "control-gold-v1",
+  "fixtureId": "cookie-attributes-vulnerable",
+  "fixtureDigest": "f1f574fda91b20920ccc39ab8dc2f3b5a964a1910280c0898d52d333f768612c",
+  "safe": false,
+  "group": "session-jwt",
+  "expectedViolatedControls": ["SE-004"],
+  "expectedAssessments": [
+    {"controlId": "SE-004", "assessmentMode": "hybrid", "disposition": "violated"}
+  ]
+}

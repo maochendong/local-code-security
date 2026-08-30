@@ -8,7 +8,12 @@ from code_security.evaluation.bundles import EvalBundleStore, VerifiedEvalBundle
 from code_security.evaluation.protocol import EvalProfile
 from tests.contract.test_eval_manifest_v2 import manifest
 
-CAPABILITY_PHASES = ("discovery", "validation", "attack_path")
+CAPABILITY_PHASES = (
+    "discovery",
+    "control_assessment",
+    "validation",
+    "attack_path",
+)
 CAPABILITY_TIERS = (32_768, 49_152, 65_536)
 CAPABILITY_TRACKS = (
     ("model-capability-core", "core", "structured-model"),
@@ -35,7 +40,10 @@ def build_fake_qualification_suite(
     unapproved_cell: tuple[str, str, int] | None = None,
     metric_failure_cell: tuple[str, str, int] | None = None,
     insufficient_power_cell: tuple[str, str, int] | None = None,
+    control_gate_failure_cell: tuple[str, str, int] | None = None,
     scanner_passed: bool = True,
+    scanner_control_passed: bool = True,
+    scanner_claimed_passed: bool | None = None,
     scanner_candidate_evidence: bool = True,
     reference_mutable_alias: bool = False,
     reference_max_age_days: int | None = None,
@@ -45,6 +53,8 @@ def build_fake_qualification_suite(
         identity=candidate_identity,
         passed=scanner_passed,
         candidate_evidence=scanner_candidate_evidence,
+        control_passed=scanner_control_passed,
+        claimed_passed=scanner_claimed_passed,
     )
     pairs: list[tuple[VerifiedEvalBundle, VerifiedEvalBundle]] = []
     for track, mode, backend in CAPABILITY_TRACKS:
@@ -68,6 +78,7 @@ def build_fake_qualification_suite(
                     approved=False,
                     execution_mismatch=key == wrong_execution_cell,
                     metric=0.70 if key == metric_failure_cell else 0.90,
+                    control_metric=(0.89 if key == control_gate_failure_cell else None),
                     required_clusters=3 if key == insufficient_power_cell else 2,
                 )
                 reference = _capability_bundle(
@@ -121,6 +132,8 @@ def _scanner_bundle(
     identity: dict[str, str],
     passed: bool,
     candidate_evidence: bool,
+    control_passed: bool,
+    claimed_passed: bool | None,
 ) -> VerifiedEvalBundle:
     value = manifest(track="scanner-e2e")
     value.pop("bundleId")
@@ -128,13 +141,20 @@ def _scanner_bundle(
     value["modelProfile"] = dict(identity)
     profile = EvalProfile.from_mapping(_profile_document(value))
     value["benchmarkProtocolId"] = profile.benchmark_protocol_id
+    control_metric = 1.0 if control_passed else 0.0
+    trial_control_metrics = _control_metrics(control_metric)
+    aggregate_control_metrics = _control_metrics(control_metric, multiplier=3)
+    declared_passed = (
+        passed and control_passed if claimed_passed is None else claimed_passed
+    )
     trials = [
         {
             "trialId": f"trial-{index}",
             "seed": seed,
-            "absolutePassed": passed,
+            "absolutePassed": declared_passed,
             "candidateEvidenceComplete": candidate_evidence,
             "candidateRecall": _candidate_recall(3) if candidate_evidence else None,
+            "controlMetrics": trial_control_metrics,
             "fixtures": [],
         }
         for index, seed in ((1, 101), (2, 202), (3, 303))
@@ -149,9 +169,10 @@ def _scanner_bundle(
                 "mode": "scanner",
                 "phase": "full",
                 "backend": "scan-engine",
-                "absoluteGatesPassed": passed,
+                "absoluteGatesPassed": declared_passed,
                 "candidateEvidenceComplete": candidate_evidence,
                 "candidateRecall": _candidate_recall(9) if candidate_evidence else None,
+                "controlMetrics": aggregate_control_metrics,
                 "telemetry": {},
                 "trials": trials,
             },
@@ -181,6 +202,7 @@ def _capability_bundle(
     protocol_mismatch: bool = False,
     execution_mismatch: bool = False,
     metric: float = 0.9,
+    control_metric: float | None = None,
     required_clusters: int = 2,
     mutable_alias: bool = False,
     max_baseline_age_days: int | None = None,
@@ -215,7 +237,11 @@ def _capability_bundle(
         }
     profile = EvalProfile.from_mapping(_profile_document(value))
     value["benchmarkProtocolId"] = profile.benchmark_protocol_id
-    metrics = _metrics(phase, metric)
+    control_metric_value = metric if control_metric is None else control_metric
+    metrics = _metrics(
+        phase,
+        control_metric_value if phase == "control_assessment" else metric,
+    )
     trial_bundle = {
         "schemaVersion": "eval-trials-v1",
         "benchmarkProtocolId": profile.benchmark_protocol_id,
@@ -237,6 +263,22 @@ def _capability_bundle(
         "run-results.json": {
             "schemaVersion": "eval-run-results-v1",
             "absoluteGatesPassed": True,
+            **(
+                {
+                    "controlMetrics": _control_metrics(
+                        control_metric_value, multiplier=3
+                    ),
+                    "trials": [
+                        {
+                            "trialId": f"trial-{index}",
+                            "controlMetrics": _control_metrics(control_metric_value),
+                        }
+                        for index in (1, 2, 3)
+                    ],
+                }
+                if phase == "control_assessment"
+                else {}
+            ),
         },
     }
     if kind == "candidate":
@@ -279,7 +321,41 @@ def _metrics(phase: str, value: float = 0.9) -> dict[str, float]:
         }
     if phase == "validation":
         return {"validation_macro_f1": value}
+    if phase == "control_assessment":
+        return {
+            "control_violation_recall": value,
+            "control_safe_specificity": value,
+            "control_automated_determinacy": value,
+        }
     return {"attack_path_recall": value, "severity_accuracy": value}
+
+
+def _control_metrics(value: float, *, multiplier: int = 1) -> dict[str, object]:
+    denominator = 100 * multiplier
+    successes = round(value * denominator)
+    failures = denominator - successes
+    passed = value >= 0.9
+    return {
+        "violationTruePositives": successes,
+        "violationFalseNegatives": failures,
+        "violationRecall": value,
+        "safeTrueNegatives": successes,
+        "safeFalsePositives": failures,
+        "safeSpecificity": value,
+        "determinateExpected": denominator,
+        "determinateActual": successes,
+        "automatedDeterminacy": value,
+        "detectedGroups": [
+            "authorization",
+            "session-jwt",
+            "csrf",
+            "file-transfer",
+            "sensitive-data",
+            "tls",
+        ],
+        "manualAssessmentsLegal": True,
+        "absolutePassed": passed,
+    }
 
 
 def _tier_digest(tier: int) -> str:

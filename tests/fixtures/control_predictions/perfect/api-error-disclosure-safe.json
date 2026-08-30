@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "control-prediction-v1",
+  "fixtureId": "api-error-disclosure-safe",
+  "fixtureDigest": "0cd017b9a1462190ac29c327dd1d3a29a9db59198714d4e41374d94ac3ab623e",
+  "status": "completed",
+  "assessments": [{"controlId": "SE-002", "disposition": "met"}]
+}

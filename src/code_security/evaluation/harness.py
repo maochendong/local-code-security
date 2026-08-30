@@ -10,6 +10,14 @@ from typing import Any, Final, TypeVar, cast
 
 from code_security.contracts.canonical import CanonicalizationError, canonical_bytes
 
+from .control_scorer import (
+    ControlAbsoluteThresholds,
+    ControlEvalDataError,
+    ControlGoldFixture,
+    ControlPredictionSet,
+    aggregate_control_scores,
+    score_control_fixture,
+)
 from .scorer import (
     BinaryMetrics,
     EvalDataError,
@@ -21,6 +29,7 @@ from .scorer import (
 )
 
 SUITE_RESULT_SCHEMA_VERSION: Final = "eval-suite-result-v1"
+CONTROL_SUITE_RESULT_SCHEMA_VERSION: Final = "control-eval-suite-result-v1"
 SCANNER_ABSOLUTE_THRESHOLDS_SCHEMA_VERSION: Final = "scanner-absolute-thresholds-v1"
 AGENTIC_GATE_RESULT_SCHEMA_VERSION: Final = "agentic-absolute-gates-v1"
 CORE_VULNERABLE_FIXTURE_IDS: Final = (
@@ -33,7 +42,13 @@ CORE_VULNERABLE_FIXTURE_IDS: Final = (
     "tenant-authorization-bypass",
 )
 
-FixtureDocument = TypeVar("FixtureDocument", GoldFixture, PredictionSet)
+FixtureDocument = TypeVar(
+    "FixtureDocument",
+    GoldFixture,
+    PredictionSet,
+    ControlGoldFixture,
+    ControlPredictionSet,
+)
 
 
 class EvalHarnessError(EvalDataError):
@@ -300,6 +315,80 @@ def evaluate_suite(
     return result
 
 
+def evaluate_control_suite(
+    gold_directory: Path,
+    prediction_directory: Path,
+    *,
+    thresholds: ControlAbsoluteThresholds | None = None,
+) -> dict[str, Any]:
+    """Load and host-score the isolated control-effectiveness corpus."""
+
+    absolute_thresholds = thresholds or ControlAbsoluteThresholds()
+    gold_by_id = _load_fixture_directory(
+        gold_directory,
+        kind="control gold",
+        parser=ControlGoldFixture.from_mapping,
+    )
+    prediction_by_id = _load_fixture_directory(
+        prediction_directory,
+        kind="control prediction",
+        parser=ControlPredictionSet.from_mapping,
+    )
+    missing = sorted(set(gold_by_id) - set(prediction_by_id))
+    extra = sorted(set(prediction_by_id) - set(gold_by_id))
+    if missing or extra:
+        raise EvalHarnessError(
+            "control gold and prediction fixture sets do not match: "
+            f"missing predictions={missing}; extra predictions={extra}"
+        )
+    scores = []
+    fixture_rows: list[dict[str, object]] = []
+    for fixture_id in sorted(gold_by_id):
+        gold = gold_by_id[fixture_id]
+        prediction = prediction_by_id[fixture_id]
+        try:
+            score = score_control_fixture(gold, prediction)
+        except ControlEvalDataError as exc:
+            raise EvalHarnessError(
+                f"cannot score control fixture {fixture_id!r}: {exc}"
+            ) from exc
+        scores.append(score)
+        fixture_rows.append(
+            {
+                "fixtureId": fixture_id,
+                "group": score.group,
+                "violationTruePositives": score.violation_true_positives,
+                "violationFalseNegatives": score.violation_false_negatives,
+                "safeTrueNegatives": score.safe_true_negatives,
+                "safeFalsePositives": score.safe_false_positives,
+                "determinateExpected": score.determinate_expected,
+                "determinateActual": score.determinate_actual,
+                "groupDetected": score.group_detected,
+                "manualAssessmentsLegal": score.manual_assessments_legal,
+                "executionComplete": score.execution_complete,
+            }
+        )
+    aggregate = aggregate_control_scores(scores)
+    result: dict[str, Any] = {
+        "schemaVersion": CONTROL_SUITE_RESULT_SCHEMA_VERSION,
+        "fixtureCount": len(scores),
+        "fixtureIds": sorted(gold_by_id),
+        "absoluteThresholds": absolute_thresholds.to_mapping(),
+        "controlMetrics": {
+            **aggregate.to_mapping(),
+            "absolutePassed": aggregate.absolute_gates_pass(absolute_thresholds),
+        },
+        "fixtures": fixture_rows,
+    }
+    try:
+        canonical_bytes(result)
+    except CanonicalizationError as exc:
+        raise EvalHarnessError(
+            f"control suite result is not canonicalizable: {exc}"
+        ) from exc
+    return result
+
+
 def _load_fixture_directory(
     directory: Path,
     *,
@@ -332,7 +421,7 @@ def _load_fixture_directory(
         mapping = cast(Mapping[str, Any], raw)
         try:
             fixture = parser(mapping)
-        except EvalDataError as exc:
+        except (ControlEvalDataError, EvalDataError) as exc:
             raise EvalHarnessError(f"invalid {kind} fixture {relative}: {exc}") from exc
         fixture_id = fixture.fixture_id
         if fixture_id in fixtures:

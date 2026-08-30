@@ -24,18 +24,27 @@ _IDENTITIES: Final = {
         "model-capability-core",
         "core",
         "structured-model",
-    ): frozenset({"discovery", "validation", "attack_path"}),
+    ): frozenset(
+        {"discovery", "control_assessment", "validation", "attack_path"}
+    ),
     (
         "model-capability-agentic",
         "agentic",
         "local-agent-jsonl",
-    ): frozenset({"discovery", "validation", "attack_path"}),
+    ): frozenset(
+        {"discovery", "control_assessment", "validation", "attack_path"}
+    ),
 }
 _REQUIRED_METRICS: Final = {
     "discovery": (
         "discovery_recall",
         "discovery_precision",
         "discovery_f1",
+    ),
+    "control_assessment": (
+        "control_violation_recall",
+        "control_safe_specificity",
+        "control_automated_determinacy",
     ),
     "validation": ("validation_macro_f1",),
     "attack_path": ("attack_path_recall", "severity_accuracy"),

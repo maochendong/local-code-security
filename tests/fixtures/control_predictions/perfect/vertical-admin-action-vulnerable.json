@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "control-prediction-v1",
+  "fixtureId": "vertical-admin-action-vulnerable",
+  "fixtureDigest": "690e8bd243674171e1e908d56cbcd7f6b9d62ec5de238e8dfc77748c17b9292e",
+  "status": "completed",
+  "assessments": [{"controlId": "AC-005", "disposition": "violated"}]
+}

@@ -12,7 +12,12 @@ from code_security.domain.models import require_sha256
 
 PACKET_SCHEMA_VERSION: Final = "frozen-task-packet-v1"
 PACKET_SET_SCHEMA_VERSION: Final = "frozen-task-packet-set-v1"
-CAPABILITY_PHASES: Final = ("discovery", "validation", "attack_path")
+CAPABILITY_PHASES: Final = (
+    "discovery",
+    "control_assessment",
+    "validation",
+    "attack_path",
+)
 CONTEXT_BUDGET_TIERS: Final = (32_768, 49_152, 65_536)
 EVIDENCE_PLACEMENTS: Final = ("head", "middle", "tail")
 MIN_RESERVED_COMPLETION_TOKENS: Final = 16_384
@@ -29,6 +34,12 @@ _FORBIDDEN_PAYLOAD_KEYS: Final = frozenset(
         "goldid",
         "goldpath",
         "groundtruth",
+        "metric",
+        "metrics",
+        "score",
+        "scores",
+        "threshold",
+        "thresholds",
     }
 )
 
@@ -233,7 +244,7 @@ def _require_complete_matrices(packets: Sequence[FrozenTaskPacket]) -> None:
         clusters = {packet.cluster_id for packet in fixture_packets}
         if len(fixture_packets) != len(expected) or dimensions != expected:
             raise FrozenTaskPacketError(
-                f"fixture {fixture_id!r} must contain a complete 27-packet matrix"
+                f"fixture {fixture_id!r} must contain a complete 36-packet matrix"
             )
         if len(fixture_digests) != 1 or len(clusters) != 1:
             raise FrozenTaskPacketError(
@@ -250,9 +261,13 @@ def _reject_gold_material(value: object, context: str) -> None:
                 or key.startswith("gold")
                 or key.startswith("expected")
                 or key.startswith("groundtruth")
+                or key.startswith("score")
+                or key.startswith("metric")
+                or key.startswith("threshold")
             ):
                 raise FrozenTaskPacketError(
-                    f"{context} contains forbidden gold or answer material at {raw_key!r}"
+                    f"{context} contains forbidden gold, answer, score, metric, or "
+                    f"threshold material at {raw_key!r}"
                 )
             _reject_gold_material(item, f"{context}.{raw_key}")
     elif isinstance(value, list):

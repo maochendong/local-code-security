@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "control-gold-v1",
+  "fixtureId": "vertical-admin-action-vulnerable",
+  "fixtureDigest": "690e8bd243674171e1e908d56cbcd7f6b9d62ec5de238e8dfc77748c17b9292e",
+  "safe": false,
+  "group": "authorization",
+  "expectedViolatedControls": ["AC-005"],
+  "expectedAssessments": [
+    {"controlId": "AC-005", "assessmentMode": "hybrid", "disposition": "violated"}
+  ]
+}

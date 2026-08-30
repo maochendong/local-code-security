@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -297,8 +298,8 @@ def test_complete_aggregate_receipt_is_the_only_model_authorization(
         "model-capability-core",
         "model-capability-agentic",
     )
-    assert len(verified.capability_cells) == 18
-    assert len(verified.evidence_bundle_ids) == 37
+    assert len(verified.capability_cells) == 24
+    assert len(verified.evidence_bundle_ids) == 49
     assert len(verified.matrix_digest) == 64
 
 
@@ -415,6 +416,128 @@ def test_aggregate_seals_scanner_gate_failure_as_not_qualified(
     assert any("Scanner E2E" in reason for reason in verified.reasons)
 
 
+def test_aggregate_recomputes_scanner_control_gate_instead_of_trusting_pass_bool(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "provider": "local",
+        "modelId": "local-model",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4",
+        "serverVersion": "server-1",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    suite = build_fake_qualification_suite(
+        tmp_path / "evidence",
+        candidate_identity=identity,
+        scanner_control_passed=False,
+        scanner_claimed_passed=True,
+    )
+
+    receipt = seal_aggregate_qualification_receipt(
+        EvalBundleStore(tmp_path / "qualification-bundles"),
+        evidence=AggregateQualificationEvidence(
+            suite.scanner_candidate, suite.capability_pairs
+        ),
+        evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        bootstrap_iterations=100,
+    )
+
+    verified = verify_aggregate_qualification_receipt(receipt.path)
+    assert verified.status is QualificationStatus.NOT_QUALIFIED
+    assert not verified.grants_benchmark_qualification
+    assert any("control" in reason.lower() for reason in verified.reasons)
+
+
+def test_aggregate_recomputes_control_capability_absolute_gate(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "provider": "local",
+        "modelId": "local-model",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4",
+        "serverVersion": "server-1",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    suite = build_fake_qualification_suite(
+        tmp_path / "evidence",
+        candidate_identity=identity,
+        control_gate_failure_cell=(
+            "model-capability-core",
+            "control_assessment",
+            49_152,
+        ),
+    )
+
+    receipt = seal_aggregate_qualification_receipt(
+        EvalBundleStore(tmp_path / "qualification-bundles"),
+        evidence=AggregateQualificationEvidence(
+            suite.scanner_candidate, suite.capability_pairs
+        ),
+        evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        bootstrap_iterations=100,
+    )
+
+    verified = verify_aggregate_qualification_receipt(receipt.path)
+    assert verified.status is QualificationStatus.NOT_QUALIFIED
+    assert any("control" in reason.lower() for reason in verified.reasons)
+
+
+def test_aggregate_rejects_control_counts_that_do_not_recompute_from_trials(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "provider": "local",
+        "modelId": "local-model",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4",
+        "serverVersion": "server-1",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    suite = build_fake_qualification_suite(
+        tmp_path / "evidence", candidate_identity=identity
+    )
+    pairs = list(suite.capability_pairs)
+    pair_index = next(
+        index
+        for index, (candidate, _reference) in enumerate(pairs)
+        if candidate.manifest["phase"] == "control_assessment"
+    )
+    candidate, reference = pairs[pair_index]
+    forged_manifest = {
+        key: value
+        for key, value in candidate.manifest.items()
+        if key not in {"bundleId", "artifacts"}
+    }
+    forged_documents = deepcopy(dict(candidate.documents))
+    run_results = forged_documents["run-results.json"]
+    assert isinstance(run_results, dict)
+    trials = run_results["trials"]
+    assert isinstance(trials, list)
+    run_results["controlMetrics"] = deepcopy(trials[0]["controlMetrics"])
+    forged_ref = EvalBundleStore(tmp_path / "forged-control").seal(
+        forged_manifest, forged_documents
+    )
+    pairs[pair_index] = (verify_bundle(forged_ref.path), reference)
+
+    with pytest.raises(QualificationReceiptError, match="do not match its trials"):
+        seal_aggregate_qualification_receipt(
+            EvalBundleStore(tmp_path / "qualification-bundles"),
+            evidence=AggregateQualificationEvidence(
+                suite.scanner_candidate, tuple(pairs)
+            ),
+            evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+            bootstrap_iterations=100,
+        )
+
+
 @pytest.mark.parametrize(
     ("suite_change", "expected_status", "reason_fragment"),
     (
@@ -477,8 +600,10 @@ def test_aggregate_seals_capability_quality_and_power_results(
     )
 
 
+@pytest.mark.parametrize("pair_index", (0, 3, -1))
 def test_aggregate_verifier_rechecks_all_local_source_bundles(
     tmp_path: Path,
+    pair_index: int,
 ) -> None:
     identity = {
         "provider": "local",
@@ -503,7 +628,7 @@ def test_aggregate_verifier_rechecks_all_local_source_bundles(
         bootstrap_iterations=100,
     )
 
-    source = suite.capability_pairs[0][0].path / "run-results.json"
+    source = suite.capability_pairs[pair_index][0].path / "run-results.json"
     os.chmod(source, 0o644)
     value = json.loads(source.read_text(encoding="utf-8"))
     value["absoluteGatesPassed"] = False
