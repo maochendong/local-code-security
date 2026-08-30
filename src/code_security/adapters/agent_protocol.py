@@ -88,6 +88,7 @@ class AgentCancelled(AgentBackendError):
 _REGISTRY_TO_WIRE = {
     "threat-model-v1": "threat-model/v1",
     "candidate-set-v1": "candidate-set/v1",
+    "control-observation-set-v1": "control-observation-set/v1",
     "validation-set-v1": "validation-set/v1",
     "attack-path-set-v1": "attack-path-set/v1",
 }

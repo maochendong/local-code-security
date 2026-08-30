@@ -165,6 +165,8 @@ class StructuredTask:
     system_prompt: str
     user_prompt: str
     packet: Mapping[str, Any] | None = None
+    prompt_name: str | None = None
+    budget_scope: str = "default"
 
 
 @dataclass(frozen=True)

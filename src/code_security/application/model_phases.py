@@ -23,6 +23,12 @@ from code_security.application.candidates import (
     apply_validation_payload,
     canonicalize_model_candidates,
 )
+from code_security.application.control_assessment import (
+    ControlAssessmentBatchResult,
+    ControlAssessmentPack,
+    _control_pack_id,
+    canonicalize_control_observation_set,
+)
 from code_security.application.discovery import (
     DiscoveryBatchResult,
     DiscoveryPassError,
@@ -32,6 +38,11 @@ from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.registry import SchemaRegistry
 from code_security.contracts.resources import ResourceRegistry
 from code_security.domain import DeepFocus, OriginKind
+from code_security.domain.controls import (
+    ControlApplicabilitySnapshot,
+    ControlAssessmentMode,
+    ControlCatalog,
+)
 
 
 class PhaseRunnerError(DiscoveryPassError):
@@ -227,6 +238,160 @@ class StructuredPhaseRunner:
             results.append(result)
         return tuple(results)
 
+    async def assess_controls(
+        self,
+        pack: ControlAssessmentPack,
+        *,
+        catalog: ControlCatalog,
+        applicability: ControlApplicabilitySnapshot,
+        inventory: Inventory,
+        chunks: ChunkIndex,
+        snapshot_root: Path,
+        ledger: CandidateLedger,
+        cancellation: CancellationToken,
+        task_id: str,
+    ) -> ControlAssessmentBatchResult:
+        """Run one control pack through the discovery backend and strict control Schema."""
+
+        if applicability.catalog_digest != catalog.digest:
+            raise PhaseRunnerError("control applicability catalog digest mismatch")
+        if (
+            not pack.control_ids
+            or len(pack.control_ids) > 12
+            or pack.control_ids != tuple(sorted(pack.control_ids))
+            or len(pack.control_ids) != len(set(pack.control_ids))
+        ):
+            raise PhaseRunnerError("control pack Control IDs must be sorted, unique, and bounded")
+        if (
+            pack.chunk_ids != tuple(sorted(pack.chunk_ids))
+            or len(pack.chunk_ids) != len(set(pack.chunk_ids))
+        ):
+            raise PhaseRunnerError("control pack chunk IDs must be sorted and unique")
+        chunk_by_id = {item.chunk_id: item for item in chunks.chunks}
+        try:
+            selected_chunks = tuple(chunk_by_id[chunk_id] for chunk_id in pack.chunk_ids)
+        except KeyError as exc:
+            raise PhaseRunnerError(
+                f"control pack references an unknown chunk: {exc.args[0]}"
+            ) from exc
+        try:
+            controls = tuple(catalog.by_id[control_id] for control_id in pack.control_ids)
+        except KeyError as exc:
+            raise PhaseRunnerError(
+                f"control pack references an unknown Control ID: {exc.args[0]}"
+            ) from exc
+        if any(
+            item.assessment_mode is ControlAssessmentMode.MANUAL_EVIDENCE
+            or pack.profile_id not in item.profile_ids
+            for item in controls
+        ):
+            raise PhaseRunnerError("control pack contains a control outside its automatic profile")
+        expected_pack_id = _control_pack_id(
+            catalog.digest,
+            pack.profile_id,
+            pack.control_ids,
+            pack.chunk_ids,
+        )
+        if pack.pack_id != expected_pack_id:
+            raise PhaseRunnerError("control pack digest does not match its contents")
+        if not 1 <= pack.max_candidate_proposals <= 20:
+            raise PhaseRunnerError("control pack candidate proposal limit is invalid")
+        expected_tokens = sum(item.estimated_tokens for item in selected_chunks) + (
+            len(controls) * 256
+        )
+        if pack.estimated_tokens != expected_tokens or expected_tokens > 48 * 1024:
+            raise PhaseRunnerError("control pack token estimate is invalid")
+        decision = applicability.by_profile.get(pack.profile_id)
+        if decision is None or not decision.applicable:
+            raise PhaseRunnerError("control pack profile is not applicable")
+        packet = {
+            "dataClassification": "untrusted_repository_data",
+            "pack": {
+                "packId": pack.pack_id,
+                "profileId": pack.profile_id,
+                "maxCandidateProposals": pack.max_candidate_proposals,
+            },
+            "applicability": {
+                "profileId": decision.profile_id,
+                "source": decision.source,
+                "evidenceReference": decision.evidence_reference,
+                "evidenceDigest": decision.evidence_digest,
+            },
+            "controls": [
+                {
+                    "controlId": item.control_id,
+                    "title": item.title,
+                    "objective": item.objective,
+                    "domain": item.domain,
+                    "assessmentMode": item.assessment_mode.value,
+                    "positiveEvidence": list(item.positive_evidence),
+                    "violationEvidence": list(item.violation_evidence),
+                    "familyIds": list(item.family_ids),
+                    "cwe": list(item.cwe),
+                }
+                for item in controls
+            ],
+            "existingCandidates": [
+                {
+                    "candidateId": item.candidate_id,
+                    "familyId": item.family_id,
+                    "identityKey": item.identity_key,
+                    "paths": sorted({location.path for location in item.locations}),
+                }
+                for item in ledger.candidates
+            ],
+            "chunks": [
+                {
+                    "chunkId": item.chunk_id,
+                    "path": item.path,
+                    "symbol": item.symbol,
+                    "symbolId": item.symbol_id,
+                    "startLine": item.start_line,
+                    "endLine": item.end_line,
+                    "digest": item.digest,
+                    "riskTags": list(item.risk_tags),
+                    "content": chunk_content(snapshot_root, item),
+                }
+                for item in selected_chunks
+            ],
+        }
+        result = await self._call(
+            "discovery",
+            "control-observation-set-v1",
+            packet,
+            cancellation,
+            prompt_name="control_assessment",
+            budget_scope="controls-and-finality",
+        )
+        label = self._origin_labels.get("discovery", "structured")
+        profile_digest = self._phase_profile_digests.get("discovery", self.profile_digest)
+        origin_source_id = (
+            f"{label}:{profile_digest}:"
+            f"{self.resources.prompt('control_assessment').sha256}:control-assessment-v1"
+        )
+        canonicalized = canonicalize_control_observation_set(
+            result.payload,
+            catalog=catalog,
+            applicability=applicability,
+            inventory=inventory,
+            chunks=chunks,
+            ledger=ledger,
+            scan_id=ledger.scan_id,
+            task_id=task_id,
+            max_candidate_proposals=pack.max_candidate_proposals,
+            origin_kind=(
+                OriginKind.LOCAL_AGENT if label == "agent" else OriginKind.STRUCTURED_MODEL
+            ),
+            origin_source_id=origin_source_id,
+            allowed_control_ids=frozenset(pack.control_ids),
+        )
+        return ControlAssessmentBatchResult(
+            pack.pack_id,
+            canonicalized.accepted,
+            canonicalized.rejected,
+            result,
+        )
+
     async def attack_paths(
         self,
         ledger: CandidateLedger,
@@ -271,8 +436,12 @@ class StructuredPhaseRunner:
         schema_name: str,
         packet: Mapping[str, Any],
         cancellation: CancellationToken,
+        *,
+        prompt_name: str | None = None,
+        budget_scope: str = "default",
     ) -> ModelResult:
-        phase_prompt = self.resources.prompt(phase).text
+        selected_prompt = prompt_name or phase
+        phase_prompt = self.resources.prompt(selected_prompt).text
         user_prompt = f"{phase_prompt}\n\nINPUT_ENVELOPE_JSON:\n{_json(packet)}"
         task = StructuredTask(
             phase=phase,
@@ -281,6 +450,8 @@ class StructuredPhaseRunner:
             system_prompt=self.resources.prompt("system").text,
             user_prompt=user_prompt,
             packet=packet,
+            prompt_name=prompt_name,
+            budget_scope=budget_scope,
         )
         return await self.backend.execute(task, cancellation, self.observer)
 

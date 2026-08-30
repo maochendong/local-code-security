@@ -239,7 +239,7 @@ class LocalAgentBackend:
             agent_name=self._agent_name,
             agent=self._agent,
             profile=self._profile,
-            prompt_digest=self._resources.prompt(task.phase).sha256,
+            prompt_digest=self._resources.prompt(task.prompt_name or task.phase).sha256,
             snapshot_root=context.snapshot_root,
             toolset=toolset,
             lease_id=self._lease_id,

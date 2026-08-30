@@ -209,6 +209,28 @@ async def test_happy_path_returns_model_result(tmp_path: Path) -> None:
     assert request.token_counter is not None
 
 
+async def test_prompt_name_selects_digest_without_changing_public_phase(tmp_path: Path) -> None:
+    driver = FakeDriver([_outcome({"observations": []})])
+    backend = _backend(tmp_path, driver)
+    task = StructuredTask(
+        phase="discovery",
+        schema_name="control-observation-set-v1",
+        schema={"type": "object"},
+        system_prompt="system",
+        user_prompt="prompt",
+        packet={"scanId": SCAN_ID},
+        prompt_name="control_assessment",
+        budget_scope="controls-and-finality",
+    )
+
+    await backend.execute(task, CancellationToken(), RecordingObserver())
+
+    request = driver.requests[0]
+    assert request.phase.value == "discovery"
+    assert request.prompt_digest == ResourceRegistry().prompt("control_assessment").sha256
+    assert task.budget_scope == "controls-and-finality"
+
+
 async def test_retry_uses_fresh_task_id_with_parent_link(tmp_path: Path) -> None:
     driver = FakeDriver([AgentProtocolError("garbage line"), _outcome({"candidates": []})])
     backend = _backend(tmp_path, driver)

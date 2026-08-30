@@ -47,8 +47,20 @@ _SECURITY_FIELDS = frozenset(
         "control_kind",
         "sink_kind",
         "instance_kind",
+        "control_ids",
     }
 )
+_CONTROL_ID_PATTERN = re.compile(r"^(AC|SE|API|TX|DP|FS|TR|MB)-([0-9]{3})$")
+_CONTROL_ID_LIMITS = {
+    "AC": 20,
+    "API": 12,
+    "DP": 27,
+    "FS": 11,
+    "MB": 7,
+    "SE": 18,
+    "TR": 6,
+    "TX": 9,
+}
 
 
 class _HashWriter(Protocol):
@@ -116,6 +128,7 @@ class SemgrepSecurityMetadata:
     control_kind: str | None
     sink_kind: str | None
     instance_discriminator: str
+    control_ids: tuple[str, ...] = ()
 
     @property
     def supports_strong_identity(self) -> bool:
@@ -507,6 +520,7 @@ def _parse_match(
         "controlKind": security.control_kind,
         "sinkKind": security.sink_kind,
         "instanceDiscriminator": security.instance_discriminator,
+        "controlIds": list(security.control_ids),
         "matchedCodeDigest": matched_code_digest,
         "syntaxAnchorDigest": syntax_anchor_digest,
     }
@@ -603,6 +617,7 @@ def _parse_security_metadata(value: object, *, index: int) -> SemgrepSecurityMet
             f"Semgrep result {index} metadata.security.instance_kind must be text"
         )
     instance = _canonical_instance(instance_raw, index=index)
+    control_ids = _control_ids(security.get("control_ids", []), index=index)
     return SemgrepSecurityMetadata(
         family_id=family_id,
         cwe=tuple(sorted(cwe)),
@@ -610,7 +625,32 @@ def _parse_security_metadata(value: object, *, index: int) -> SemgrepSecurityMet
         control_kind=control,
         sink_kind=sink,
         instance_discriminator=instance,
+        control_ids=control_ids,
     )
+
+
+def _control_ids(value: object, *, index: int) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise SemgrepMetadataError(
+            f"Semgrep result {index} metadata.security.control_ids must be an array"
+        )
+    result: list[str] = []
+    for entry in value:
+        if not isinstance(entry, str) or (match := _CONTROL_ID_PATTERN.fullmatch(entry)) is None:
+            raise SemgrepMetadataError(
+                f"Semgrep result {index} metadata.security.control_ids contains an invalid ID"
+            )
+        prefix, number = match.groups()
+        if not 1 <= int(number) <= _CONTROL_ID_LIMITS[prefix]:
+            raise SemgrepMetadataError(
+                f"Semgrep result {index} metadata.security.control_ids contains an unknown ID"
+            )
+        result.append(entry)
+    if result != sorted(result) or len(result) != len(set(result)):
+        raise SemgrepMetadataError(
+            f"Semgrep result {index} metadata.security.control_ids must be sorted and unique"
+        )
+    return tuple(result)
 
 
 def _optional_taxonomy(

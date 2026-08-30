@@ -16,6 +16,7 @@ rules:
         control_kind: canonicalization
         sink_kind: file-read
         instance_kind: read
+        control_ids: ["FS-008"]
   - id: code-security.python.sql-string-execute
     languages: [python]
     severity: ERROR
@@ -84,3 +85,120 @@ rules:
         control_kind: archive-path-validation
         sink_kind: archive-extract
         instance_kind: extract
+  - id: code-security.python.jwt-signature-verification-disabled
+    languages: [python]
+    severity: ERROR
+    message: JWT signature verification is explicitly disabled
+    pattern-either:
+      - pattern: 'jwt.decode(..., options={"verify_signature": False}, ...)'
+      - pattern: '$JWT.decode(..., options={"verify_signature": False}, ...)'
+    metadata:
+      security:
+        family_id: authentication-bypass
+        cwe: ["CWE-347"]
+        source_boundary: header
+        control_kind: authentication
+        sink_kind: authorization-decision
+        instance_kind: jwt-signature-disabled
+        control_ids: ["SE-006"]
+  - id: code-security.python.cookie-missing-security-settings
+    languages: [python]
+    severity: WARNING
+    message: Cookie is missing an explicit Secure, HttpOnly, or SameSite setting
+    pattern-either:
+      - patterns:
+          - pattern: $RESPONSE.set_cookie(...)
+          - pattern-not: $RESPONSE.set_cookie(..., secure=True, ...)
+      - patterns:
+          - pattern: $RESPONSE.set_cookie(...)
+          - pattern-not: $RESPONSE.set_cookie(..., httponly=True, ...)
+      - patterns:
+          - pattern: $RESPONSE.set_cookie(...)
+          - pattern-not: $RESPONSE.set_cookie(..., samesite=$SAMESITE, ...)
+    metadata:
+      security:
+        family_id: authentication-bypass
+        cwe: ["CWE-614", "CWE-1004"]
+        source_boundary: header
+        control_kind: authentication
+        sink_kind: authorization-decision
+        instance_kind: cookie-security-settings
+        control_ids: ["SE-004"]
+  - id: code-security.python.tls-verification-disabled
+    languages: [python]
+    severity: ERROR
+    message: TLS certificate verification is explicitly disabled
+    pattern-either:
+      - pattern: requests.$METHOD(..., verify=False, ...)
+      - pattern: httpx.$METHOD(..., verify=False, ...)
+      - pattern: ssl._create_unverified_context(...)
+    metadata:
+      security:
+        family_id: cryptographic-failure
+        cwe: ["CWE-295"]
+        source_boundary: config
+        control_kind: none
+        sink_kind: http-request
+        instance_kind: tls-verification-disabled
+        control_ids: ["TR-006"]
+  - id: code-security.python.uploaded-client-filename-write
+    languages: [python]
+    severity: ERROR
+    message: An uploaded client filename is used directly for a filesystem write
+    pattern-either:
+      - pattern: open($UPLOAD.filename, ...)
+      - pattern: pathlib.Path($UPLOAD.filename).write_bytes(...)
+      - pattern: pathlib.Path($UPLOAD.filename).write_text(...)
+      - pattern: $UPLOAD.save($UPLOAD.filename)
+    metadata:
+      security:
+        family_id: path-traversal
+        cwe: ["CWE-22", "CWE-434"]
+        source_boundary: file
+        control_kind: canonicalization
+        sink_kind: file-write
+        instance_kind: uploaded-client-filename
+        control_ids: ["FS-005", "FS-006"]
+  - id: code-security.python.tenant-query-omits-tenant-scope
+    languages: [python]
+    severity: ERROR
+    message: A tenant-aware function queries an object by ID without its tenant scope
+    patterns:
+      - pattern-inside: |
+          def $FUNCTION(..., current_tenant_id, ...):
+            ...
+      - pattern-regex: >-
+          (?is)\.execute\(\s*["']SELECT[^"']*\bWHERE\s+id\s*=\s*\?\s*["']\s*,
+    metadata:
+      security:
+        family_id: broken-access-control
+        cwe: ["CWE-862"]
+        source_boundary: tenant-context
+        control_kind: tenant-scope
+        sink_kind: sql-execute
+        instance_kind: tenant-query-without-scope
+        control_ids: ["AC-004", "AC-006"]
+  - id: code-security.java.client-admin-flag-authorization
+    languages: [java]
+    severity: ERROR
+    message: A client-provided admin flag is used as the sole authorization decision
+    patterns:
+      - pattern-inside: |
+          $TYPE $METHOD(..., Map<$K, $V> $FORM, ...) {
+            ...
+          }
+      - pattern: |
+          boolean $ADMIN = Boolean.parseBoolean($FORM.get("admin"));
+          ...
+          if (!$ADMIN) {
+            throw new SecurityException(...);
+          }
+    metadata:
+      security:
+        family_id: broken-access-control
+        cwe: ["CWE-862"]
+        source_boundary: request-body
+        control_kind: authorization-check
+        sink_kind: authorization-decision
+        instance_kind: client-admin-flag
+        control_ids: ["AC-003", "AC-014", "AC-015"]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import stat
 import sys
 import time
@@ -165,6 +166,68 @@ def test_rules_digest_is_location_independent_and_content_sensitive(tmp_path: Pa
     assert compute_rules_digest((first,)) != original
 
 
+def test_bundled_rules_cover_frozen_high_confidence_control_mappings() -> None:
+    rules = (
+        Path("src/code_security/resources/semgrep/python-security.yml")
+        .read_text(encoding="utf-8")
+        .lower()
+    )
+    for rule_id in (
+        "jwt-signature-verification-disabled",
+        "cookie-missing-security-settings",
+        "tls-verification-disabled",
+        "uploaded-client-filename-write",
+        "tenant-query-omits-tenant-scope",
+        "client-admin-flag-authorization",
+    ):
+        assert rule_id in rules
+    for control_id in (
+        "ac-003",
+        "ac-004",
+        "ac-006",
+        "ac-014",
+        "ac-015",
+        "se-006",
+        "se-004",
+        "tr-006",
+        "fs-005",
+        "fs-006",
+        "fs-008",
+    ):
+        assert control_id in rules
+    assert '$form.get("admin")' in rules
+    assert "current_tenant_id" in rules
+    cookie_rule = rules.split(
+        "- id: code-security.python.cookie-missing-security-settings", 1
+    )[1].split("- id: code-security.python.tls-verification-disabled", 1)[0]
+    assert "pattern-either:" in cookie_rule
+    assert cookie_rule.count("- patterns:") == 3
+    assert cookie_rule.count("pattern-not:") == 3
+
+
+def test_bundled_rule_control_ids_are_known_automatic_catalog_controls() -> None:
+    from code_security.application.control_catalog import load_bundled_control_catalog
+    from code_security.contracts.resources import ResourceRegistry
+    from code_security.domain.controls import ControlAssessmentMode
+
+    rules = Path("src/code_security/resources/semgrep/python-security.yml").read_text(
+        encoding="utf-8"
+    )
+    catalog = load_bundled_control_catalog(ResourceRegistry())
+    mapped = {
+        control_id
+        for line in re.findall(r"control_ids:\s*\[([^]]+)\]", rules)
+        for control_id in re.findall(r'"([A-Z]+-[0-9]{3})"', line)
+    }
+    assert mapped
+    assert mapped <= set(catalog.by_id)
+    assert all(
+        catalog.by_id[control_id].assessment_mode
+        is not ControlAssessmentMode.MANUAL_EVIDENCE
+        for control_id in mapped
+    )
+
+
 def test_parser_normalizes_security_metadata_and_preserves_provenance(tmp_path: Path) -> None:
     target = _target(tmp_path)
     matches = parse_semgrep_output(
@@ -188,11 +251,31 @@ def test_parser_normalizes_security_metadata_and_preserves_provenance(tmp_path: 
     assert match.security.control_kind == "canonicalization"
     assert match.security.sink_kind == "file-read"
     assert match.security.instance_discriminator == "read-file"
+    assert match.security.control_ids == ()
     assert match.metavariables[0].name == "$PATH"
     assert match.metavariables[0].abstract_content == "user_path"
     assert len(match.matched_code_digest) == 64
     assert len(match.syntax_anchor_digest) == 64
     assert len(match.result_digest) == 64
+
+
+def test_parser_accepts_frozen_control_ids_and_rejects_unknown_ids(tmp_path: Path) -> None:
+    target = _target(tmp_path)
+    match = parse_semgrep_output(
+        _payload(_result(security=_security_metadata(control_ids=["FS-008"]))),
+        target_root=target,
+        analyzer_version="1.99.0",
+        rules_digest="a" * 64,
+    )[0]
+    assert match.security.control_ids == ("FS-008",)
+
+    with pytest.raises(SemgrepMetadataError, match="control_ids"):
+        parse_semgrep_output(
+            _payload(_result(security=_security_metadata(control_ids=["AC-999"]))),
+            target_root=target,
+            analyzer_version="1.99.0",
+            rules_digest="a" * 64,
+        )
 
 
 def test_syntax_anchor_does_not_depend_on_line_number(tmp_path: Path) -> None:
@@ -258,6 +341,7 @@ def test_missing_identity_inputs_create_weak_identity(
         ({"family_id": "path-traversal"}, "cwe"),
         (_security_metadata(cwe="CWE-22"), "array"),
         (_security_metadata(typo_control="canonicalization"), "unknown"),
+        (_security_metadata(control_ids=["FS-008", "FS-008"]), "control_ids"),
         (_security_metadata(source_boundary="invented-boundary"), "taxonomy"),
     ],
 )

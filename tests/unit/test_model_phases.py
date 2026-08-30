@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +18,14 @@ from code_security.adapters.model import (
     StructuredTask,
 )
 from code_security.application.candidates import CandidateLedger
+from code_security.application.control_assessment import ControlAssessmentPack, build_control_packs
+from code_security.application.control_catalog import (
+    load_bundled_control_catalog,
+    resolve_control_applicability,
+)
 from code_security.application.model_phases import PhaseRunnerError, StructuredPhaseRunner
-from code_security.config import ModelProfile, TokenizerConfig
+from code_security.config import ControlConfig, ModelProfile, TokenizerConfig
+from code_security.contracts.resources import ResourceRegistry
 
 
 class FakeBackend:
@@ -194,3 +201,151 @@ async def test_missing_validation_is_rejected_before_ledger_mutation(tmp_path: P
     with pytest.raises(PhaseRunnerError, match="exact candidate batch"):
         await runner.validate(ledger, repo, CancellationToken())
     assert ledger.candidates[0].validation is None
+
+
+@pytest.mark.asyncio
+async def test_control_assessment_uses_discovery_phase_with_distinct_prompt_and_schema(
+    tmp_path: Path,
+) -> None:
+    repo, inventory, chunks = _repo(tmp_path)
+    resources = ResourceRegistry()
+    catalog = load_bundled_control_catalog(resources)
+    applicability = resolve_control_applicability(
+        catalog,
+        inventory,
+        chunks,
+        ControlConfig(enabled_profiles=("access-control",)),
+    )
+    pack = build_control_packs(
+        catalog,
+        applicability,
+        chunks,
+        max_controls=8,
+        max_candidate_proposals=2,
+    )[0]
+    chunk = chunks.chunks[0]
+    backend = FakeBackend(
+        [
+            {
+                "observations": [
+                    {
+                        "controlId": pack.control_ids[0],
+                        "kind": "positive",
+                        "rationale": "The implementation enforces the supplied objective.",
+                        "evidence": [
+                            {
+                                "path": chunk.path,
+                                "startLine": chunk.start_line,
+                                "endLine": chunk.end_line,
+                                "role": "root_control",
+                                "digest": chunk.digest,
+                                "symbolId": chunk.symbol_id,
+                            }
+                        ],
+                    }
+                ]
+            }
+        ]
+    )
+    ledger = CandidateLedger("scan-1")
+    runner = StructuredPhaseRunner(backend, _profile(), resources=resources)
+
+    result = await runner.assess_controls(
+        pack,
+        catalog=catalog,
+        applicability=applicability,
+        inventory=inventory,
+        chunks=chunks,
+        snapshot_root=repo,
+        ledger=ledger,
+        cancellation=CancellationToken(),
+        task_id="control-task-1",
+    )
+
+    assert len(result.observations) == 1
+    task = backend.tasks[0]
+    assert task.phase == "discovery"
+    assert task.prompt_name == "control_assessment"
+    assert task.budget_scope == "controls-and-finality"
+    assert task.schema_name == "control-observation-set-v1"
+    assert task.packet is not None
+    assert task.packet["dataClassification"] == "untrusted_repository_data"
+    assert task.packet["pack"]["packId"] == pack.pack_id
+    assert "Assess only the host-supplied Control IDs" in task.user_prompt
+
+
+@pytest.mark.asyncio
+async def test_control_assessment_rejects_a_forged_pack_before_backend_execution(
+    tmp_path: Path,
+) -> None:
+    repo, inventory, chunks = _repo(tmp_path)
+    resources = ResourceRegistry()
+    catalog = load_bundled_control_catalog(resources)
+    applicability = resolve_control_applicability(
+        catalog,
+        inventory,
+        chunks,
+        ControlConfig(enabled_profiles=("access-control",)),
+    )
+    backend = FakeBackend([])
+    runner = StructuredPhaseRunner(backend, _profile(), resources=resources)
+    forged = ControlAssessmentPack(
+        pack_id="control-pack:" + "0" * 64,
+        profile_id="access-control",
+        control_ids=("SE-001",),
+        chunk_ids=(chunks.chunks[0].chunk_id,),
+        estimated_tokens=100,
+        max_candidate_proposals=1,
+    )
+
+    with pytest.raises(PhaseRunnerError, match="outside its automatic profile"):
+        await runner.assess_controls(
+            forged,
+            catalog=catalog,
+            applicability=applicability,
+            inventory=inventory,
+            chunks=chunks,
+            snapshot_root=repo,
+            ledger=CandidateLedger("scan-1"),
+            cancellation=CancellationToken(),
+            task_id="forged-control-task",
+        )
+    assert backend.tasks == []
+
+
+@pytest.mark.asyncio
+async def test_control_assessment_rejects_catalog_digest_mismatch_before_backend(
+    tmp_path: Path,
+) -> None:
+    repo, inventory, chunks = _repo(tmp_path)
+    resources = ResourceRegistry()
+    catalog = load_bundled_control_catalog(resources)
+    applicability = resolve_control_applicability(
+        catalog,
+        inventory,
+        chunks,
+        ControlConfig(enabled_profiles=("access-control",)),
+    )
+    pack = build_control_packs(
+        catalog,
+        applicability,
+        chunks,
+        max_controls=8,
+        max_candidate_proposals=2,
+    )[0]
+    backend = FakeBackend([])
+    runner = StructuredPhaseRunner(backend, _profile(), resources=resources)
+
+    with pytest.raises(PhaseRunnerError, match="catalog digest mismatch"):
+        await runner.assess_controls(
+            pack,
+            catalog=catalog,
+            applicability=replace(applicability, catalog_digest="f" * 64),
+            inventory=inventory,
+            chunks=chunks,
+            snapshot_root=repo,
+            ledger=CandidateLedger("scan-1"),
+            cancellation=CancellationToken(),
+            task_id="mismatched-catalog-task",
+        )
+    assert backend.tasks == []

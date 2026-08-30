@@ -19,6 +19,21 @@ def test_candidate_schema_rejects_unknown_lifecycle_fields() -> None:
         registry.validate("candidate-set-v1", {"candidates": [], "scanStatus": "completed"})
 
 
+def test_control_observation_schema_is_bundled_without_remote_references() -> None:
+    registry = SchemaRegistry()
+    schema = registry.schema("control-observation-set-v1")
+    assert schema["$id"] == "urn:code-security:control-observation-set-v1"
+    assert "$ref" not in str(schema)
+
+    candidate = SchemaRegistry().schema("candidate-set-v1")["properties"]["candidates"][
+        "items"
+    ]
+    embedded = schema["properties"]["observations"]["items"]["properties"]["candidate"]
+    assert embedded["additionalProperties"] == candidate["additionalProperties"]
+    assert embedded["required"] == candidate["required"]
+    assert set(embedded["properties"]) == set(candidate["properties"])
+
+
 def test_canonical_json_is_order_independent() -> None:
     left = {"b": [2, 1], "a": "value"}
     right = {"a": "value", "b": [2, 1]}

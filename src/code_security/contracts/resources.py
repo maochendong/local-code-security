@@ -20,6 +20,7 @@ PROMPT_NAMES = (
     "system",
     "threat_model",
     "discovery",
+    "control_assessment",
     "validation",
     "attack_path",
 )

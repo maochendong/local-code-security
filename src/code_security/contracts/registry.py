@@ -19,6 +19,7 @@ class ContractError(ValueError):
 SCHEMA_FILES = {
     "threat-model-v1": "threat-model-v1.schema.json",
     "candidate-set-v1": "candidate-set-v1.schema.json",
+    "control-observation-set-v1": "control-observation-set-v1.schema.json",
     "validation-set-v1": "validation-set-v1.schema.json",
     "attack-path-set-v1": "attack-path-set-v1.schema.json",
     "scan-manifest-v1": "scan-manifest-v1.schema.json",
@@ -87,4 +88,3 @@ def _reject_remote_references(value: Any) -> None:
     elif isinstance(value, list):
         for nested in value:
             _reject_remote_references(nested)
-

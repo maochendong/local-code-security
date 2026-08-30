@@ -13,6 +13,11 @@ from code_security.application.candidates import (
     CandidateLocation,
     CandidateRecord,
 )
+from code_security.application.control_assessment import (
+    ControlEvidenceLocation,
+    ControlObservation,
+    ControlObservationKind,
+)
 from code_security.domain import (
     CandidateObservation,
     OriginKind,
@@ -26,6 +31,7 @@ class StaticIngestResult:
     candidate_ids: tuple[str, ...]
     new_candidates: int
     observations: int
+    control_observations: tuple[ControlObservation, ...]
 
 
 def ingest_semgrep_result(
@@ -37,13 +43,58 @@ def ingest_semgrep_result(
     pass_id: str = "standard-pass-1",
 ) -> StaticIngestResult:
     candidate_ids: list[str] = []
+    control_observations: list[ControlObservation] = []
     new_candidates = 0
     for match in result.matches:
         candidate, observation = _candidate_from_match(match, scan_id, chunks, pass_id)
         if ledger.add(candidate, observation):
             new_candidates += 1
         candidate_ids.append(candidate.candidate_id)
-    return StaticIngestResult(tuple(candidate_ids), new_candidates, len(result.matches))
+        for control_id in match.security.control_ids:
+            control_observations.append(
+                _control_observation(match, candidate.candidate_id, control_id, pass_id)
+            )
+    return StaticIngestResult(
+        tuple(candidate_ids),
+        new_candidates,
+        len(result.matches),
+        tuple(control_observations),
+    )
+
+
+def _control_observation(
+    match: SemgrepMatch,
+    candidate_id: str,
+    control_id: str,
+    task_id: str,
+) -> ControlObservation:
+    observation_id = "control-observation:" + digest_components(
+        "static-control-observation-v1",
+        match.analyzer_id,
+        match.analyzer_version,
+        match.rules_digest,
+        match.rule_id,
+        match.result_digest,
+        control_id,
+    )
+    return ControlObservation(
+        observation_id=observation_id,
+        control_id=control_id,
+        kind=ControlObservationKind.VIOLATION,
+        rationale=(match.message.strip() or f"Semgrep rule {match.rule_id} matched")[:2000],
+        locations=(
+            ControlEvidenceLocation(
+                path=match.path,
+                start_line=match.start.line,
+                end_line=match.end.line,
+                role="root_control",
+                digest=match.result_digest,
+            ),
+        ),
+        task_id=task_id,
+        candidate_id=candidate_id,
+        accepted=True,
+    )
 
 
 def _candidate_from_match(
