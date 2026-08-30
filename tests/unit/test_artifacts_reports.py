@@ -350,3 +350,38 @@ def test_verified_artifact_read_rejects_growth_beyond_limit(
 
     with pytest.raises(ArtifactError, match="read limit"):
         store.read_verified(reference, max_bytes=reference.size_bytes)
+
+
+def test_default_verified_artifact_read_bounds_growth_to_reference_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    manifest, findings, coverage = _documents()
+    prepared = store.prepare_contract(manifest=manifest, findings=findings, coverage=coverage)
+    reference = prepared.artifact("findings.json")
+    target = store.root / reference.relative_path
+    real_read = os.read
+    real_open = os.open
+    requested_bytes = 0
+    grew = False
+
+    def growing_read(descriptor: int, count: int) -> bytes:
+        nonlocal grew, requested_bytes
+        requested_bytes += count
+        if not grew:
+            grew = True
+            target.chmod(0o644)
+            writer = real_open(target, os.O_WRONLY | os.O_APPEND)
+            try:
+                os.write(writer, b"x" * (8 * 1024 * 1024))
+            finally:
+                os.close(writer)
+                target.chmod(0o444)
+        return real_read(descriptor, count)
+
+    monkeypatch.setattr(safefs.os, "read", growing_read)
+
+    with pytest.raises(ArtifactError, match="read limit"):
+        store.read_verified(reference)
+
+    assert requested_bytes <= reference.size_bytes + 1

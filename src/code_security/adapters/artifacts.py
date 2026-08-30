@@ -253,13 +253,18 @@ class ArtifactStore:
 
         if max_bytes is not None and reference.size_bytes > max_bytes:
             raise ArtifactError("artifact exceeds the configured read limit")
+        effective_max_bytes = (
+            reference.size_bytes
+            if max_bytes is None
+            else min(reference.size_bytes, max_bytes)
+        )
         path = self._artifact_path(reference.relative_path)
         _require_no_symlink_components(path, self._root)
         content = safefs.read_regular_file_beneath(
             self._root,
             reference.relative_path,
             ArtifactError,
-            max_bytes=max_bytes,
+            max_bytes=effective_max_bytes,
             # The root and ``generations`` directory remain writable so new
             # immutable generations can be staged.  A generation and every
             # descendant carrying sealed content must be read-only.
