@@ -8,9 +8,15 @@ from typing import Any, Protocol
 
 from code_security.adapters.chunks import ChunkIndex, SourceChunk
 from code_security.adapters.inventory import Inventory, estimate_tokens
-from code_security.adapters.model import CancellationToken, ModelResult
+from code_security.adapters.model import (
+    CancellationToken,
+    ModelBackendError,
+    ModelCancelled,
+    ModelResult,
+)
 from code_security.application.candidates import (
     CandidateLedger,
+    CandidateLimitReached,
     canonicalize_model_candidates,
 )
 from code_security.contracts.canonical import canonical_bytes, canonical_sha256
@@ -22,6 +28,7 @@ from code_security.domain.controls import (
     ControlDefinition,
     ControlProfileDecision,
 )
+from code_security.domain.errors import BudgetExceeded
 
 _EVIDENCE_ROLES = frozenset({"entrypoint", "source", "root_control", "sink", "evidence"})
 _OBSERVATION_KEYS = frozenset({"controlId", "kind", "rationale", "evidence", "candidate"})
@@ -175,6 +182,26 @@ class ControlAssessmentSummary:
     rejected: tuple[ControlObservationRejection, ...]
 
 
+class ControlAssessmentIncomplete(ControlAssessmentError):
+    """A recoverable pack failure carrying all previously completed work."""
+
+    code = "control_assessment_incomplete"
+
+    def __init__(
+        self,
+        summary: ControlAssessmentSummary,
+        *,
+        failed_control_ids: tuple[str, ...],
+        unexecuted_control_ids: tuple[str, ...],
+        cause_code: str,
+    ) -> None:
+        super().__init__(self.code)
+        self.summary = summary
+        self.failed_control_ids = failed_control_ids
+        self.unexecuted_control_ids = unexecuted_control_ids
+        self.cause_code = cause_code
+
+
 @dataclass(frozen=True, slots=True)
 class ControlAssessmentContext:
     catalog: ControlCatalog
@@ -235,22 +262,48 @@ class ControlAssessmentStrategy:
             if observation.accepted
         ]
         rejected: list[ControlObservationRejection] = []
-        for pack in packs:
-            result = await self._runner.assess_controls(
-                pack,
-                catalog=context.catalog,
-                applicability=context.applicability,
-                inventory=context.inventory,
-                chunks=context.chunks,
-                snapshot_root=context.snapshot_root,
-                ledger=context.ledger,
-                cancellation=context.cancellation,
-                task_id=pack.pack_id,
-            )
-            if result.pack_id != pack.pack_id:
-                raise ControlAssessmentError("control runner returned a mismatched pack ID")
-            accepted.extend(result.observations)
-            rejected.extend(result.rejected)
+        for index, pack in enumerate(packs):
+            try:
+                result = await self._runner.assess_controls(
+                    pack,
+                    catalog=context.catalog,
+                    applicability=context.applicability,
+                    inventory=context.inventory,
+                    chunks=context.chunks,
+                    snapshot_root=context.snapshot_root,
+                    ledger=context.ledger,
+                    cancellation=context.cancellation,
+                    task_id=pack.pack_id,
+                )
+                if result.pack_id != pack.pack_id:
+                    raise ControlAssessmentError(
+                        "control runner returned a mismatched pack ID"
+                    )
+                accepted.extend(result.observations)
+                rejected.extend(result.rejected)
+            except ModelCancelled:
+                raise
+            except (
+                BudgetExceeded,
+                CandidateLimitReached,
+                ControlAssessmentError,
+                ModelBackendError,
+            ) as exc:
+                remaining = tuple(
+                    control_id
+                    for pending in packs[index + 1 :]
+                    for control_id in pending.control_ids
+                )
+                raise ControlAssessmentIncomplete(
+                    ControlAssessmentSummary(
+                        packs,
+                        tuple(accepted),
+                        tuple(rejected),
+                    ),
+                    failed_control_ids=pack.control_ids,
+                    unexecuted_control_ids=remaining,
+                    cause_code=str(getattr(exc, "code", type(exc).__name__)),
+                ) from exc
         return ControlAssessmentSummary(packs, tuple(accepted), tuple(rejected))
 
 

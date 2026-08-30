@@ -17,6 +17,7 @@ from code_security.adapters.model import (
 from code_security.application.candidates import (
     CandidateError,
     CandidateLedger,
+    CandidateLimitReached,
     CandidateRecord,
     ValidationDisposition,
     apply_attack_path_payload,
@@ -26,6 +27,7 @@ from code_security.application.candidates import (
 from code_security.application.control_assessment import (
     CONTROL_SAFE_INPUT_TOKEN_CEILING,
     ControlAssessmentBatchResult,
+    ControlAssessmentError,
     ControlAssessmentPack,
     _control_pack_id,
     canonicalize_control_observation_set,
@@ -50,7 +52,7 @@ from code_security.domain.controls import (
 )
 
 
-class PhaseRunnerError(DiscoveryPassError):
+class PhaseRunnerError(DiscoveryPassError, ControlAssessmentError):
     """A structured phase violated a host-owned completeness invariant."""
 
 
@@ -207,6 +209,8 @@ class StructuredPhaseRunner:
                     else OriginKind.STRUCTURED_MODEL
                 ),
             )
+        except CandidateLimitReached:
+            raise
         except CandidateError as exc:
             raise PhaseRunnerError(str(exc)) from exc
         return DiscoveryBatchResult(
@@ -495,28 +499,15 @@ def _location_content(root: Path, path: str, start: int, end: int) -> str:
 
 
 def _candidate_groups(
-    candidates: Sequence[CandidateRecord], *, approximate_character_budget: int = 80_000
+    candidates: Sequence[CandidateRecord],
 ) -> tuple[tuple[CandidateRecord, ...], ...]:
-    groups: list[tuple[CandidateRecord, ...]] = []
-    current: list[CandidateRecord] = []
-    characters = 0
-    for candidate in candidates:
-        estimate = (
-            sum(
-                max(1, location.end_line - location.start_line + 1) * 100
-                for location in candidate.locations
-            )
-            + 2_000
-        )
-        if current and characters + estimate > approximate_character_budget:
-            groups.append(tuple(current))
-            current = []
-            characters = 0
-        current.append(candidate)
-        characters += estimate
-    if current:
-        groups.append(tuple(current))
-    return tuple(groups)
+    """Use a fixed host-owned width so finality task count is reservable."""
+
+    width = 10
+    return tuple(
+        tuple(candidates[offset : offset + width])
+        for offset in range(0, len(candidates), width)
+    )
 
 
 def _ids(payload: Mapping[str, Any], key: str) -> set[str]:

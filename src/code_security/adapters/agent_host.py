@@ -87,6 +87,7 @@ from code_security.application.agent_tools import AgentToolset
 from code_security.config import AgentConfig, ModelProfile
 from code_security.contracts.canonical import canonical_bytes
 from code_security.contracts.registry import ContractError, SchemaRegistry
+from code_security.domain.errors import BudgetExceeded
 from code_security.domain.models import sha256_bytes
 from code_security.domain.states import ScanPhase
 
@@ -440,8 +441,21 @@ class _AgentModelProxy:
                     f"{profile.max_output_tokens} exceeds working context "
                     f"{profile.working_context}"
                 )
+            if self.forward_attempts >= self._request.agent.max_model_calls_per_task:
+                limit = self._request.agent.max_model_calls_per_task
+                raise BudgetExceeded(
+                    ("model_calls",),
+                    budget={
+                        "dimensions": ["model_calls"],
+                        "scope": "agent_task",
+                        "usage": {
+                            "modelCalls": {"used": self.forward_attempts, "limit": limit}
+                        },
+                    },
+                )
             observer = self._request.model_call_observer
             reservation = observer.started(estimated_input) if observer else None
+            self._begin_forward()
         except BaseException as exc:
             self._record_failure(exc)
             await self._write_response(writer, 429, b'{"error":"request budget denied"}')
@@ -493,7 +507,6 @@ class _AgentModelProxy:
         if profile.api_key_env and (key := os.environ.get(profile.api_key_env)):
             headers["authorization"] = f"Bearer {key}"
         url = f"{profile.base_url.rstrip('/')}/chat/completions"
-        self._begin_forward()
         try:
             async with self._client.stream(
                 "POST",

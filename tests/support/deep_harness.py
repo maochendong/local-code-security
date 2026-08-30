@@ -28,11 +28,13 @@ class DeepModelServer:
         severity: str = "high",
         prompt_tokens: int = 1,
         block_schema: str | None = None,
+        transient_failures: Mapping[str, int] | None = None,
     ) -> None:
         self.finding = finding
         self.severity = severity
         self.prompt_tokens = prompt_tokens
         self.block_schema = block_schema
+        self.transient_failures = dict(transient_failures or {})
         self.requests: list[dict[str, Any]] = []
         self.schema_names: list[str] = []
         self.entered = threading.Event()
@@ -51,6 +53,16 @@ class DeepModelServer:
                 schema_name = str(request["response_format"]["json_schema"]["name"])
                 owner.requests.append(request)
                 owner.schema_names.append(schema_name)
+                remaining_failures = owner.transient_failures.get(schema_name, 0)
+                if remaining_failures > 0:
+                    owner.transient_failures[schema_name] = remaining_failures - 1
+                    content = b'{"error":"transient"}'
+                    self.send_response(503)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(content)))
+                    self.end_headers()
+                    self.wfile.write(content)
+                    return
                 if owner.block_schema == schema_name:
                     owner.entered.set()
                     owner.release.wait(timeout=15)
@@ -220,6 +232,7 @@ def write_config(
     deep_model_calls: int = 32,
     deep_input_tokens: int = 2_000_000,
     max_file_bytes: int = 2 * 1024 * 1024,
+    max_candidates_per_scan: int = 25,
 ) -> Path:
     state_dir = tmp_path / "state"
     config = tmp_path / "config.toml"
@@ -262,6 +275,7 @@ max_total_input_tokens = {deep_input_tokens}
 
 [security]
 max_file_bytes = {max_file_bytes}
+max_candidates_per_scan = {max_candidates_per_scan}
 
 [deep_scan]
 stop_after_no_new = 3

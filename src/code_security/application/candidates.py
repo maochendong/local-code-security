@@ -29,6 +29,20 @@ class CandidateError(ValueError):
     """A model/static candidate failed deterministic host validation."""
 
 
+class CandidateLimitReached(CandidateError):
+    """The host-owned per-scan candidate ledger reached its configured cap."""
+
+    code = "candidate_limit_reached"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
+# Frozen by candidate-set-v1.schema.json. Capacity planning uses this host-owned
+# upper bound rather than assuming the model will return a typical-sized batch.
+CANDIDATE_SET_MAX_ITEMS = 100
+
+
 class ValidationDisposition(StrEnum):
     REPORTABLE = "reportable"
     SUPPRESSED = "suppressed"
@@ -184,10 +198,17 @@ class CanonicalizationResult:
 class CandidateLedger:
     """Scan-local, host-owned candidate and provenance ledger."""
 
-    def __init__(self, scan_id: str) -> None:
+    def __init__(self, scan_id: str, *, max_candidates: int | None = None) -> None:
         if not scan_id.strip():
             raise CandidateError("scan_id is required")
+        if max_candidates is not None and (
+            isinstance(max_candidates, bool)
+            or not isinstance(max_candidates, int)
+            or max_candidates <= 0
+        ):
+            raise CandidateError("max_candidates must be a positive integer or None")
         self.scan_id = scan_id
+        self.max_candidates = max_candidates
         self._by_key: dict[str, CandidateRecord] = {}
         self._by_id: dict[str, CandidateRecord] = {}
 
@@ -201,6 +222,8 @@ class CandidateLedger:
             if observation not in existing.observations:
                 existing.observations.append(observation)
             return False
+        if self.max_candidates is not None and len(self._by_id) >= self.max_candidates:
+            raise CandidateLimitReached()
         candidate.observations.append(observation)
         self._by_key[candidate.identity_key] = candidate
         self._by_id[candidate.candidate_id] = candidate
@@ -323,6 +346,8 @@ def canonicalize_model_candidates(
             )
             is_new = ledger.add(candidate, observation)
             accepted.append((ledger.get(candidate.candidate_id), is_new))
+        except CandidateLimitReached:
+            raise
         except (CandidateError, DomainError, TypeError, ValueError) as exc:
             rejected.append(CanonicalizationRejection(index, str(exc)))
     return CanonicalizationResult(tuple(accepted), tuple(rejected))

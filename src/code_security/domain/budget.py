@@ -419,9 +419,19 @@ class ResourceTracker:
         _require_non_negative_int("estimated_input_tokens", estimated_input_tokens)
         state = self._hold_state(identifier, scope)
         if state.model_calls == 0:
-            raise ValueError("capacity hold has no remaining model-call capacity")
+            BudgetDecision(
+                (BudgetDimension.MODEL_CALLS,),
+                self.snapshot(),
+                self.budget,
+                estimated_input_tokens,
+            ).require_allowed()
         if estimated_input_tokens > state.estimated_input_tokens:
-            raise ValueError("capacity hold has insufficient input-token capacity")
+            BudgetDecision(
+                (BudgetDimension.TOTAL_INPUT_TOKENS,),
+                self.snapshot(),
+                self.budget,
+                estimated_input_tokens,
+            ).require_allowed()
         snapshot = self.snapshot()
         exhausted = self._common_exhaustion(snapshot)
         if (
@@ -462,7 +472,11 @@ class ResourceTracker:
     def _begin_held_agent_task(self, identifier: int, scope: str) -> None:
         state = self._hold_state(identifier, scope)
         if state.agent_tasks == 0:
-            raise ValueError("capacity hold has no remaining agent-task capacity")
+            BudgetDecision(
+                (BudgetDimension.AGENT_TASKS,),
+                self.snapshot(),
+                self.budget,
+            ).require_allowed()
         snapshot = self.snapshot()
         BudgetDecision(
             tuple(self._common_exhaustion(snapshot)),

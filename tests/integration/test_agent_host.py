@@ -9,6 +9,7 @@ import shutil
 import signal
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -41,9 +42,10 @@ from code_security.adapters.sqlite import (
 )
 from code_security.application.agent_tools import AgentToolset
 from code_security.application.candidates import CandidateLedger
-from code_security.application.model_budget import ResourceBudgetObserver
+from code_security.application.model_budget import BudgetScopeRegistry, ResourceBudgetObserver
 from code_security.config import AgentConfig, ModelProfile, TokenizerConfig
 from code_security.domain import ResourceBudget, ResourceTracker
+from code_security.domain.budget import ResourceCapacityRequest
 from code_security.domain.errors import BudgetExceeded
 from code_security.domain.models import sha256_text
 from code_security.domain.states import ScanPhase
@@ -739,6 +741,160 @@ async def test_model_proxy_stops_before_forwarding_call_over_scan_budget(
     usage = tracker.snapshot()
     assert usage.model_calls == 1
     assert usage.pending_model_calls == 0
+
+
+async def test_model_proxy_stops_before_forwarding_call_over_per_task_cap(
+    environment: Environment,
+) -> None:
+    observer = _RecordingModelObserver()
+    script = _write_http_agent(environment, "per_task_capped_model_calls", 2)
+    responses = [
+        ScriptedResponse(
+            200,
+            chat_response(
+                '{"action":"tool"}',
+                usage={"prompt_tokens": 11, "completion_tokens": 2},
+            ),
+        )
+    ]
+    with fake_openai_server(responses) as server:
+        profile = ModelProfile(
+            name="proxy-model",
+            base_url=server.base_url,
+            model="proxy-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            max_output_tokens=64,
+        )
+        request = environment.request(
+            "per_task_capped_model_calls",
+            [],
+            command=(sys.executable, str(script)),
+            profile=profile,
+            model_call_observer=observer,
+            max_model_calls_per_task=1,
+        )
+        with pytest.raises(BudgetExceeded) as exhausted:
+            await environment.driver().run(request, CancellationToken())
+
+    assert exhausted.value.dimensions == ("model_calls",)
+    assert len(server.requests) == 1
+    assert len(observer.started_estimates) == 1
+
+
+async def test_reference_agent_uses_tool_then_submit_for_finality_task(
+    environment: Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executable = Path(__file__).resolve().parents[2] / ".venv/bin/code-security-agent-jsonl"
+    if not executable.is_file():
+        pytest.skip("reference Agent console entry point is not installed")
+    # Editable-source tests run outside an installed wheel. Force the explicit
+    # allow-unsandboxed fallback so the real entry point can import its package.
+    monkeypatch.setattr(
+        "code_security.adapters.agent_sandbox.platform.system",
+        lambda: "TestWithoutPlatformSandbox",
+    )
+    lease = environment.lease
+    assert lease is not None
+    now = time.time()
+    assert environment.repository.promote_phase(
+        scan_id=environment.scan_id,
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        expected_phase=ScanPhase.DISCOVERY,
+        requested_phase=ScanPhase.CANONICALIZATION,
+        now=now,
+    )
+    assert environment.repository.promote_phase(
+        scan_id=environment.scan_id,
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        expected_phase=ScanPhase.CANONICALIZATION,
+        requested_phase=ScanPhase.VALIDATION,
+        now=now + 1,
+    )
+    candidate_id = "candidate-finality-1"
+    responses = [
+        ScriptedResponse(
+            200,
+            chat_response(
+                json.dumps(
+                    {
+                        "action": "tool",
+                        "name": "list_review_items",
+                        "arguments": {},
+                    }
+                ),
+                usage={"prompt_tokens": 11, "completion_tokens": 2},
+            ),
+        ),
+        ScriptedResponse(
+            200,
+            chat_response(
+                json.dumps(
+                    {
+                        "action": "submit",
+                        "payload": {
+                            "validations": [
+                                {
+                                    "candidateId": candidate_id,
+                                    "disposition": "reportable",
+                                    "confidence": 0.9,
+                                    "rationale": "reachable",
+                                    "counterevidence": [],
+                                    "missingEvidence": [],
+                                }
+                            ]
+                        },
+                    }
+                ),
+                usage={"prompt_tokens": 17, "completion_tokens": 3},
+            ),
+        ),
+    ]
+    tracker = ResourceTracker(ResourceBudget(60, 2, 1, 200_000))
+    scopes = BudgetScopeRegistry(tracker)
+    scopes.reserve(
+        "controls-and-finality",
+        ResourceCapacityRequest(
+            model_calls=2,
+            agent_tasks=0,
+            estimated_input_tokens=200_000,
+        ),
+    )
+    with fake_openai_server(responses) as server:
+        profile = ModelProfile(
+            name="proxy-model",
+            base_url=server.base_url,
+            model="proxy-model",
+            tokenizer=TokenizerConfig(kind="conservative"),
+            max_output_tokens=64,
+        )
+        base_request = environment.request(
+            "reference_finality",
+            [],
+            command=(str(executable),),
+            profile=profile,
+            model_call_observer=scopes.observer_for("controls-and-finality"),
+            max_model_calls_per_task=8,
+        )
+        request = replace(
+            base_request,
+            phase=ScanPhase.VALIDATION,
+            result_schema="validation-set-v1",
+            task_input={
+                "dataClassification": "untrusted_repository_data",
+                "candidates": [{"candidateId": candidate_id}],
+            },
+        )
+        outcome = await environment.driver().run(request, CancellationToken())
+
+    scopes.release("controls-and-finality")
+
+    assert outcome.payload["validations"][0]["candidateId"] == candidate_id
+    assert outcome.request_count == 2
+    assert len(server.requests) == 2
+    assert tracker.snapshot().model_calls == 2
 
 
 async def test_model_proxy_forwards_upstream_error_with_unavailable_accounting(

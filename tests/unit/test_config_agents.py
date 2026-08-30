@@ -142,6 +142,7 @@ threat_model = "agent:local"
             "task_timeout_seconds": 1800,
             "cancel_grace_seconds": 5,
             "completion_exit_grace_seconds": 2,
+            "max_model_calls_per_task": 8,
             "command": ["code-security-agent-jsonl"],
         }
     }

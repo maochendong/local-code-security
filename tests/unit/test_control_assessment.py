@@ -11,6 +11,7 @@ from code_security.adapters.model import (
     CancellationToken,
     ModelCallAttempt,
     ModelResult,
+    ModelSchemaInvalid,
     ModelUsage,
 )
 from code_security.application.candidates import CandidateLedger
@@ -19,6 +20,7 @@ from code_security.application.control_assessment import (
     CONTROL_SAFE_INPUT_TOKEN_CEILING,
     ControlAssessmentBatchResult,
     ControlAssessmentContext,
+    ControlAssessmentIncomplete,
     ControlAssessmentStrategy,
     ControlEvidenceLocation,
     ControlObservation,
@@ -302,6 +304,82 @@ async def test_strategy_returns_static_observations_with_model_results(tmp_path:
     summary = await ControlAssessmentStrategy(EmptyRunner(), max_controls=8).run(context)
 
     assert summary.observations == (static,)
+
+
+@pytest.mark.asyncio
+async def test_strategy_failure_carries_completed_pack_and_exact_remaining_controls(
+    tmp_path: Path,
+) -> None:
+    repo, inventory, chunks, catalog, applicability = _repo(tmp_path)
+    applicability = resolve_control_applicability(
+        catalog,
+        inventory,
+        chunks,
+        ControlConfig(enabled_profiles=("access-control", "web-api")),
+    )
+    usage = ModelUsage(1, 1, True)
+    model_result = ModelResult(
+        {"observations": []},
+        usage,
+        "stop",
+        (ModelCallAttempt(0, 1, 1, "a" * 64, "b" * 64, "stop", usage, 1),),
+    )
+    completed: list[Any] = []
+
+    class LaterFailureRunner:
+        async def assess_controls(self, pack, **kwargs):  # type: ignore[no-untyped-def]
+            del kwargs
+            completed.append(pack)
+            if len(completed) == 2:
+                raise ModelSchemaInvalid("later pack schema failure")
+            observation = ControlObservation(
+                observation_id="control-observation:" + "c" * 64,
+                control_id=pack.control_ids[0],
+                kind=ControlObservationKind.POSITIVE,
+                rationale="The first pack has verified evidence.",
+                locations=(
+                    ControlEvidenceLocation(
+                        chunks.chunks[0].path,
+                        chunks.chunks[0].start_line,
+                        chunks.chunks[0].end_line,
+                        "root_control",
+                        chunks.chunks[0].digest,
+                        chunks.chunks[0].symbol_id,
+                    ),
+                ),
+                task_id=pack.pack_id,
+                candidate_id=None,
+                accepted=True,
+            )
+            return ControlAssessmentBatchResult(
+                pack.pack_id,
+                (observation,),
+                (),
+                model_result,
+            )
+
+    context = ControlAssessmentContext(
+        catalog=catalog,
+        applicability=applicability,
+        inventory=inventory,
+        chunks=chunks,
+        snapshot_root=repo,
+        ledger=CandidateLedger("scan-1"),
+        scan_id="scan-1",
+        cancellation=CancellationToken(),
+    )
+
+    with pytest.raises(ControlAssessmentIncomplete) as raised:
+        await ControlAssessmentStrategy(LaterFailureRunner(), max_controls=8).run(context)
+
+    incomplete = raised.value
+    packs = incomplete.summary.packs
+    assert len(packs) >= 3
+    assert len(incomplete.summary.observations) == 1
+    assert incomplete.failed_control_ids == packs[1].control_ids
+    assert incomplete.unexecuted_control_ids == tuple(
+        control_id for pack in packs[2:] for control_id in pack.control_ids
+    )
 
 
 def test_unknown_control_and_wrong_digest_are_rejected(tmp_path: Path) -> None:

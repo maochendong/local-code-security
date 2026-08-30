@@ -12,21 +12,37 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from code_security.adapters.artifacts import ArtifactStore, PreparedArtifactSet
-from code_security.adapters.chunks import ChunkIndex, build_chunk_index, pack_review_batches
+from code_security.adapters.chunks import (
+    ChunkIndex,
+    ReviewBatch,
+    build_chunk_index,
+    pack_review_batches,
+)
 from code_security.adapters.inventory import (
     Inventory,
     build_inventory,
     create_readonly_snapshot,
     remove_snapshot,
 )
-from code_security.adapters.model import CancellationToken, ModelBackendError, ModelCancelled
+from code_security.adapters.model import (
+    DEFAULT_MAX_TRANSPORT_ATTEMPTS,
+    CancellationToken,
+    ModelBackendError,
+    ModelCancelled,
+)
 from code_security.adapters.semgrep import SemgrepError, SemgrepRunResult
 from code_security.application.agent_tools import AgentPhaseContext
-from code_security.application.candidates import CandidateLedger, ValidationDisposition
+from code_security.application.candidates import (
+    CANDIDATE_SET_MAX_ITEMS,
+    CandidateLedger,
+    CandidateLimitReached,
+    ValidationDisposition,
+)
 from code_security.application.contracts import ContractBundle, build_contract_bundle
 from code_security.application.control_assessment import (
     ControlAssessmentContext,
     ControlAssessmentError,
+    ControlAssessmentIncomplete,
     ControlAssessmentPack,
     ControlAssessmentStrategy,
     ControlEvidenceLocation,
@@ -38,13 +54,18 @@ from code_security.application.control_catalog import resolve_control_applicabil
 from code_security.application.control_projection import project_control_coverage
 from code_security.application.discovery import (
     DiscoveryContext,
+    DiscoveryPassError,
     DiscoveryStrategy,
     DiscoverySummary,
     ScanMode,
     StandardDiscoveryStrategy,
     candidate_risk_surface,
 )
-from code_security.application.model_budget import BudgetScopeRegistry
+from code_security.application.model_budget import (
+    BudgetScopeRegistry,
+    PhaseCapacity,
+    structured_phase_capacity,
+)
 from code_security.application.model_phases import StructuredPhaseRunner
 from code_security.application.scan_ledger import NullScanLedgerSink, ScanLedgerSink
 from code_security.application.static_analysis import ingest_semgrep_result
@@ -85,6 +106,15 @@ class TargetIdentityMismatch(StandardScanError):
     """The repository identity changed after the scan was submitted."""
 
 
+class StaticControlObservationConflict(StandardScanError):
+    """Trusted static evidence reused an observation ID for different payloads."""
+
+    code = "conflicting_static_control_observation"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
 class StaticAnalyzer(Protocol):
     def run(
         self,
@@ -103,6 +133,7 @@ class ScanRequest:
     mode: ScanMode = "standard"
     expected_target_id: str | None = None
     max_file_bytes: int = 2 * 1024 * 1024
+    max_candidates: int | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in {"standard", "deep"}:
@@ -115,6 +146,12 @@ class ScanRequest:
             or self.max_file_bytes <= 0
         ):
             raise ValueError("max_file_bytes must be a positive integer")
+        if self.max_candidates is not None and (
+            isinstance(self.max_candidates, bool)
+            or not isinstance(self.max_candidates, int)
+            or self.max_candidates <= 0
+        ):
+            raise ValueError("max_candidates must be a positive integer or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,7 +188,7 @@ class ScanEngine:
         control_config: ControlConfig | None = None,
         budget_scopes: BudgetScopeRegistry | None = None,
         phase_profiles: Mapping[str, ModelProfile] | None = None,
-        agent_backed_phases: frozenset[str] = frozenset(),
+        phase_capacities: Mapping[str, PhaseCapacity] | None = None,
     ) -> None:
         self.phases = phases
         self.semgrep = semgrep
@@ -166,7 +203,7 @@ class ScanEngine:
         self.control_config = control_config
         self.budget_scopes = budget_scopes
         self.phase_profiles = dict(phase_profiles or {})
-        self.agent_backed_phases = frozenset(agent_backed_phases)
+        self.phase_capacities = dict(phase_capacities or {})
         if (control_catalog is None) is not (control_config is None):
             raise ValueError("control catalog and configuration must be supplied together")
         if control_catalog is not None and budget_scopes is None:
@@ -198,7 +235,7 @@ class ScanEngine:
         )
         inventory: Inventory | None = None
         chunks: ChunkIndex | None = None
-        ledger = CandidateLedger(request.scan_id)
+        ledger = CandidateLedger(request.scan_id, max_candidates=request.max_candidates)
         if self.agent_context is not None:
             self.agent_context.ledger = ledger
         snapshot_root: Path | None = None
@@ -212,6 +249,7 @@ class ScanEngine:
         control_hold_active = False
         control_budget_diagnostics: Mapping[str, Any] | None = None
         control_observations_recorded = False
+        batches: tuple[ReviewBatch, ...] = ()
         try:
             _raise_if_cancelled(cancellation)
             observe(ScanPhase.INVENTORY)
@@ -323,15 +361,32 @@ class ScanEngine:
                     max_candidate_proposals=(self.control_config.max_candidate_proposals_per_pack),
                     static_observations=control_observations,
                 )
+                batches = await asyncio.to_thread(
+                    pack_review_batches,
+                    chunks.chunks,
+                    cancel_probe=lambda: _raise_if_cancelled(cancellation),
+                )
+                planned_discovery_tasks = len(batches)
+                policy = getattr(self.discovery_strategy, "policy", None)
+                if request.mode == "deep" and policy is not None:
+                    planned_discovery_tasks *= policy.max_discovery_passes
+                candidate_upper_bound = len(ledger.candidates) + (
+                    planned_discovery_tasks * CANDIDATE_SET_MAX_ITEMS
+                ) + sum(pack.max_candidate_proposals for pack in packs)
+                if ledger.max_candidates is not None:
+                    candidate_upper_bound = min(
+                        ledger.max_candidates,
+                        candidate_upper_bound,
+                    )
                 try:
                     self.budget_scopes.reserve(
                         "controls-and-finality",
                         _control_capacity_request(
                             packs,
-                            known_candidates=len(ledger.candidates),
+                            candidate_upper_bound=candidate_upper_bound,
                             default_profile=self.phases.profile,
                             phase_profiles=self.phase_profiles,
-                            agent_backed_phases=self.agent_backed_phases,
+                            phase_capacities=self.phase_capacities,
                         ),
                     )
                     control_hold_active = True
@@ -345,11 +400,12 @@ class ScanEngine:
 
             observe(ScanPhase.DISCOVERY)
             if can_run_model_phases:
-                batches = await asyncio.to_thread(
-                    pack_review_batches,
-                    chunks.chunks,
-                    cancel_probe=lambda: _raise_if_cancelled(cancellation),
-                )
+                if not batches:
+                    batches = await asyncio.to_thread(
+                        pack_review_batches,
+                        chunks.chunks,
+                        cancel_probe=lambda: _raise_if_cancelled(cancellation),
+                    )
                 _raise_if_cancelled(cancellation)
                 discovery_summary = await self.discovery_strategy.run(
                     DiscoveryContext(
@@ -396,6 +452,12 @@ class ScanEngine:
                         )
                     except ModelCancelled:
                         raise
+                    except ControlAssessmentIncomplete as exc:
+                        control_assessment_failed = True
+                        control_observations = exc.summary.observations
+                        control_rejected = exc.summary.rejected
+                        if isinstance(exc.__cause__, (BudgetExceeded, CandidateLimitReached)):
+                            phase_error = exc.__cause__
                     except (BudgetExceeded, ModelBackendError, ControlAssessmentError):
                         control_assessment_failed = True
                     else:
@@ -440,7 +502,14 @@ class ScanEngine:
             if snapshot_root is not None:
                 await _remove_snapshot(snapshot_root)
             raise
-        except (BudgetExceeded, ModelBackendError, SemgrepError, StandardScanError) as exc:
+        except (
+            BudgetExceeded,
+            CandidateLimitReached,
+            DiscoveryPassError,
+            ModelBackendError,
+            SemgrepError,
+            StandardScanError,
+        ) as exc:
             phase_error = exc
         except BaseException:
             if snapshot_root is not None:
@@ -638,10 +707,10 @@ class ScanEngine:
 def _control_capacity_request(
     packs: tuple[ControlAssessmentPack, ...],
     *,
-    known_candidates: int,
+    candidate_upper_bound: int,
     default_profile: ModelProfile,
     phase_profiles: Mapping[str, ModelProfile],
-    agent_backed_phases: frozenset[str],
+    phase_capacities: Mapping[str, PhaseCapacity],
 ) -> ResourceCapacityRequest:
     """Conservatively reserve control packs and centralized finality batches."""
 
@@ -649,31 +718,38 @@ def _control_capacity_request(
         phase: phase_profiles.get(phase, default_profile)
         for phase in ("discovery", "validation", "attack_path")
     }
-    attempts = {phase: profile.max_schema_retries + 1 for phase, profile in profiles.items()}
-    candidate_upper_bound = known_candidates + sum(pack.max_candidate_proposals for pack in packs)
     finality_groups = max(1, math.ceil(candidate_upper_bound / 10))
     logical_calls = {
         "discovery": len(packs),
         "validation": finality_groups,
         "attack_path": finality_groups,
     }
-    model_calls = sum(logical_calls[phase] * attempts[phase] for phase in logical_calls)
-    control_tokens = sum(pack.estimated_tokens for pack in packs) * attempts["discovery"]
-    finality_tokens = sum(
-        finality_groups
-        * attempts[phase]
-        * (profiles[phase].working_context - profiles[phase].max_output_tokens)
-        for phase in ("validation", "attack_path")
+    capacities = {
+        phase: phase_capacities.get(
+            phase,
+            structured_phase_capacity(
+                profiles[phase],
+                max_transport_attempts=DEFAULT_MAX_TRANSPORT_ATTEMPTS,
+            ),
+        )
+        for phase in logical_calls
+    }
+    model_calls = sum(
+        logical_calls[phase] * capacities[phase].model_calls_per_task
+        for phase in logical_calls
     )
     agent_tasks = sum(
-        logical_calls[phase] * attempts[phase]
+        logical_calls[phase] * capacities[phase].agent_tasks_per_task
         for phase in logical_calls
-        if phase in agent_backed_phases
+    )
+    estimated_input_tokens = sum(
+        logical_calls[phase] * capacities[phase].estimated_input_tokens_per_task
+        for phase in logical_calls
     )
     return ResourceCapacityRequest(
         model_calls=model_calls,
         agent_tasks=agent_tasks,
-        estimated_input_tokens=control_tokens + finality_tokens,
+        estimated_input_tokens=estimated_input_tokens,
     )
 
 
@@ -686,7 +762,7 @@ def _canonical_static_control_observations(
     by_path: dict[str, list[Any]] = {}
     for chunk in chunks.chunks:
         by_path.setdefault(chunk.path, []).append(chunk)
-    result: list[ControlObservation] = []
+    result: dict[str, tuple[bytes, ControlObservation]] = {}
     for observation in observations:
         locations: list[ControlEvidenceLocation] = []
         for location in observation.locations:
@@ -709,9 +785,39 @@ def _canonical_static_control_observations(
                     symbol_id=selected.symbol_id,
                 )
             )
-        if locations:
-            result.append(replace(observation, locations=tuple(locations)))
-    return tuple(sorted(result, key=lambda item: item.observation_id))
+        if not locations:
+            continue
+        canonical = replace(observation, locations=tuple(locations))
+        payload = canonical_bytes(_control_observation_payload(canonical))
+        existing = result.get(canonical.observation_id)
+        if existing is None:
+            result[canonical.observation_id] = (payload, canonical)
+        elif existing[0] != payload:
+            raise StaticControlObservationConflict()
+    return tuple(result[item][1] for item in sorted(result))
+
+
+def _control_observation_payload(observation: ControlObservation) -> Mapping[str, Any]:
+    return {
+        "observationId": observation.observation_id,
+        "controlId": observation.control_id,
+        "kind": observation.kind.value,
+        "rationale": observation.rationale,
+        "locations": [
+            {
+                "path": location.path,
+                "startLine": location.start_line,
+                "endLine": location.end_line,
+                "role": location.role,
+                "digest": location.digest,
+                "symbolId": location.symbol_id,
+            }
+            for location in observation.locations
+        ],
+        "taskId": observation.task_id,
+        "candidateId": observation.candidate_id,
+        "accepted": observation.accepted,
+    }
 
 
 def _widen_static_control_applicability(

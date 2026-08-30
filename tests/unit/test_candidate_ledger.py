@@ -7,14 +7,17 @@ import pytest
 from code_security.adapters.chunks import build_chunk_index
 from code_security.adapters.inventory import build_inventory
 from code_security.application.candidates import (
+    CANDIDATE_SET_MAX_ITEMS,
     AttackDecision,
     CandidateAttackPath,
     CandidateError,
     CandidateLedger,
+    CandidateLimitReached,
     CandidateValidation,
     ValidationDisposition,
     canonicalize_model_candidates,
 )
+from code_security.contracts.registry import SchemaRegistry
 from code_security.domain import IdentityStrength
 
 
@@ -54,6 +57,12 @@ def _inventory(tmp_path: Path):
     return inventory, chunks
 
 
+def test_capacity_candidate_bound_matches_the_frozen_schema() -> None:
+    schema = SchemaRegistry().schema("candidate-set-v1")
+
+    assert schema["properties"]["candidates"]["maxItems"] == CANDIDATE_SET_MAX_ITEMS
+
+
 def test_canonicalization_produces_strong_identity_and_dedupes_replays(
     tmp_path: Path,
 ) -> None:
@@ -85,6 +94,48 @@ def test_canonicalization_produces_strong_identity_and_dedupes_replays(
     assert second.accepted[0][1] is False
     assert candidate.identity_strength is IdentityStrength.STRONG
     assert len(candidate.observations) == 2
+
+
+def test_global_candidate_cap_keeps_duplicates_but_rejects_a_new_identity(
+    tmp_path: Path,
+) -> None:
+    inventory, chunks = _inventory(tmp_path)
+    ledger = CandidateLedger("scan-1", max_candidates=1)
+    first = _candidate()
+    second = _candidate()
+    second["instanceDiscriminator"] = "execute-other"
+
+    canonicalize_model_candidates(
+        {"candidates": [first]},
+        scan_id="scan-1",
+        origin_source_id="structured:profile-v1:discovery-v1",
+        inventory=inventory,
+        chunks=chunks,
+        ledger=ledger,
+        task_id="task-1",
+    )
+    replay = canonicalize_model_candidates(
+        {"candidates": [first]},
+        scan_id="scan-1",
+        origin_source_id="structured:profile-v1:discovery-v1",
+        inventory=inventory,
+        chunks=chunks,
+        ledger=ledger,
+        task_id="task-2",
+    )
+
+    assert replay.accepted[0][1] is False
+    with pytest.raises(CandidateLimitReached, match="candidate_limit_reached"):
+        canonicalize_model_candidates(
+            {"candidates": [second]},
+            scan_id="scan-1",
+            origin_source_id="structured:profile-v1:discovery-v1",
+            inventory=inventory,
+            chunks=chunks,
+            ledger=ledger,
+            task_id="task-3",
+        )
+    assert len(ledger.candidates) == 1
 
 
 def test_unresolved_symbol_is_scan_local_weak_identity(tmp_path: Path) -> None:

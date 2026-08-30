@@ -9,7 +9,11 @@ from typing import cast
 
 from code_security import __version__
 from code_security.adapters.agent_host import AgentHostDriver
-from code_security.adapters.model import CancellationToken, StructuredModelBackend
+from code_security.adapters.model import (
+    DEFAULT_MAX_TRANSPORT_ATTEMPTS,
+    CancellationToken,
+    StructuredModelBackend,
+)
 from code_security.adapters.semgrep import (
     ANALYZER_ID,
     RULE_BUNDLE_VERSION,
@@ -33,7 +37,13 @@ from code_security.application.discovery import (
     SerialDeepDiscoveryStrategy,
     StandardDiscoveryStrategy,
 )
-from code_security.application.model_budget import BudgetScopedBackend, BudgetScopeRegistry
+from code_security.application.model_budget import (
+    BudgetScopedBackend,
+    BudgetScopeRegistry,
+    PhaseCapacity,
+    agent_phase_capacity,
+    structured_phase_capacity,
+)
 from code_security.application.model_phases import (
     PhaseRoutingBackend,
     StructuredBackend,
@@ -191,7 +201,7 @@ def build_in_process_executor(
         origin_labels: dict[str, str] = {}
         profile_digests: dict[str, str] = {}
         phase_profiles: dict[str, ModelProfile] = {}
-        agent_backed_phases: set[str] = set()
+        phase_capacities: dict[str, PhaseCapacity] = {}
         for phase in _STRUCTURED_PHASES:
             selection = config.execution.backend_for(phase)
             kind, _, name = selection.partition(":") if selection is not None else ("model", "", "")
@@ -222,7 +232,10 @@ def build_in_process_executor(
                     audit=audit,
                 )
                 origin_labels[phase] = "agent"
-                agent_backed_phases.add(phase)
+                phase_capacities[phase] = agent_phase_capacity(
+                    profile,
+                    max_model_calls_per_task=agent_config.max_model_calls_per_task,
+                )
             else:
                 profile = config.models[name] if name else config.model
                 audit = RepositoryModelAuditObserver(
@@ -234,6 +247,10 @@ def build_in_process_executor(
                     backend="structured_model",
                 )
                 backend = StructuredModelBackend(profile, config.security, execution_observer=audit)
+                phase_capacities[phase] = structured_phase_capacity(
+                    profile,
+                    max_transport_attempts=DEFAULT_MAX_TRANSPORT_ATTEMPTS,
+                )
             backends[phase] = BudgetScopedBackend(backend, budget_scopes)
             profile_digests[phase] = _profile_digest(profile)
             phase_profiles[phase] = profile
@@ -284,7 +301,7 @@ def build_in_process_executor(
                 control_config=config.controls,
                 budget_scopes=budget_scopes,
                 phase_profiles=phase_profiles,
-                agent_backed_phases=frozenset(agent_backed_phases),
+                phase_capacities=phase_capacities,
             )
             return await engine.run(
                 ScanRequest(
@@ -296,6 +313,7 @@ def build_in_process_executor(
                     mode=cast(ScanMode, context.mode),
                     expected_target_id=context.target_id,
                     max_file_bytes=config.security.max_file_bytes,
+                    max_candidates=config.security.max_candidates_per_scan,
                 ),
                 cancellation,
             )

@@ -103,6 +103,7 @@ class ScanLedgerSink(Protocol):
         error_code: str,
         new_candidates: int,
         stop_reason: str | None,
+        count_error: bool = True,
     ) -> int: ...
 
     def stop_scan_pass(
@@ -189,8 +190,9 @@ class NullScanLedgerSink:
         error_code: str,
         new_candidates: int,
         stop_reason: str | None,
+        count_error: bool = True,
     ) -> int:
-        del pass_id, error_code, stop_reason
+        del pass_id, error_code, stop_reason, count_error
         return new_candidates
 
     def stop_scan_pass(
@@ -630,6 +632,7 @@ class RepositoryScanLedgerSink:
         error_code: str,
         new_candidates: int,
         stop_reason: str | None,
+        count_error: bool = True,
     ) -> int:
         record = self.repository.fail_scan_pass(
             scan_id=self.lease.scan_id,
@@ -638,6 +641,7 @@ class RepositoryScanLedgerSink:
             pass_id=pass_id,
             error_code=error_code,
             stop_reason=stop_reason,
+            count_error=count_error,
             now=self.wall_clock(),
         )
         return self._require_new_candidate_count(record, new_candidates)

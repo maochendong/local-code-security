@@ -60,7 +60,8 @@ def test_deep_cli_completed_uses_deep_limits_and_seals_manifest(tmp_path: Path) 
             base_url=server.base_url,
             semgrep=semgrep,
             standard_model_calls=1,
-            deep_model_calls=10,
+            deep_model_calls=128,
+            deep_input_tokens=8_000_000,
         )
 
         result = _run(config, "scan", str(target), "--mode", "deep")
@@ -86,7 +87,8 @@ def test_deep_cli_finding_threshold_returns_exit_one(tmp_path: Path) -> None:
             tmp_path,
             base_url=server.base_url,
             semgrep=semgrep,
-            deep_model_calls=10,
+            deep_model_calls=128,
+            deep_input_tokens=8_000_000,
         )
 
         result = _run(
@@ -135,7 +137,8 @@ def test_standard_cli_entry_remains_one_discovery_pass(tmp_path: Path) -> None:
             tmp_path,
             base_url=server.base_url,
             semgrep=semgrep,
-            standard_model_calls=4,
+            standard_model_calls=64,
+            standard_input_tokens=4_000_000,
             deep_model_calls=1,
         )
 

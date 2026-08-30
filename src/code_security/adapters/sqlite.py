@@ -2394,9 +2394,12 @@ class SQLiteScanRepository:
         error_code: str,
         now: float,
         stop_reason: str | None = None,
+        count_error: bool = True,
     ) -> ScanPassRecord | None:
         error_code = _required_text("scan pass error_code", error_code)
         stop_reason = _optional_text("deep stop reason", stop_reason)
+        if not isinstance(count_error, bool):
+            raise ValueError("scan pass count_error must be a boolean")
         return self._finish_scan_pass(
             scan_id=scan_id,
             lease_id=lease_id,
@@ -2404,7 +2407,7 @@ class SQLiteScanRepository:
             pass_id=pass_id,
             status="failed",
             error_code=error_code,
-            increment_errors=True,
+            increment_errors=count_error,
             update_no_new=False,
             deep_stop_reason=stop_reason,
             now=now,

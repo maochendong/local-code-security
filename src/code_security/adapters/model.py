@@ -18,6 +18,8 @@ from tokenizers import Tokenizer
 from code_security.config import ModelProfile, SecurityConfig, TokenizerConfig
 from code_security.contracts.canonical import canonical_bytes
 
+DEFAULT_MAX_TRANSPORT_ATTEMPTS = 3
+
 
 class ModelBackendError(RuntimeError):
     code = "MODEL_ERROR"
@@ -280,7 +282,7 @@ class StructuredModelBackend:
         token_counter: TokenCounter | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 1800.0,
-        max_transport_attempts: int = 3,
+        max_transport_attempts: int = DEFAULT_MAX_TRANSPORT_ATTEMPTS,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         execution_observer: ModelExecutionObserver | None = None,
     ) -> None:

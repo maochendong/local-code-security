@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from code_security.config import (
+    AgentConfig,
     AppConfig,
     ConfigError,
     ModelProfile,
@@ -167,6 +168,27 @@ def test_app_validation_rejects_invalid_operational_limits(
 def test_app_validation_rejects_unknown_selected_profile() -> None:
     with pytest.raises(ConfigError, match="selected model profile does not exist"):
         _validate_app_config(_app(selected_model="missing"))
+
+
+def test_candidate_and_agent_model_call_caps_are_public_and_bounded() -> None:
+    agent = AgentConfig(
+        command=("code-security-agent-jsonl",),
+        protocol="code-security-agent-jsonl/v1",
+        model_profile="local",
+    )
+    config = _app(agents={"reference": agent})
+
+    assert config.security.max_candidates_per_scan == 25
+    assert agent.max_model_calls_per_task == 8
+    assert config.public_recipe()["security"]["maxCandidatesPerScan"] == 25
+    assert config.public_recipe()["agents"]["reference"]["max_model_calls_per_task"] == 8
+
+    with pytest.raises(ConfigError, match="max_candidates_per_scan"):
+        _validate_app_config(
+            _app(security=SecurityConfig(max_candidates_per_scan=101))
+        )
+    with pytest.raises(ConfigError, match="max_model_calls_per_task"):
+        replace(agent, max_model_calls_per_task=0).validate()
 
 
 def test_default_state_dir_obeys_xdg_then_home(

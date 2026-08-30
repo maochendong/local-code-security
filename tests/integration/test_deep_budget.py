@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -66,12 +67,12 @@ async def test_bootstrap_runs_the_complete_deep_recipe_with_independent_limits(
             tmp_path,
             base_url=server.base_url,
             semgrep=semgrep,
-            # If bootstrap accidentally selects Standard limits, the second
-            # model task would be rejected and this Deep scan could not finish.
+            # If bootstrap accidentally selects Standard limits, the reserved
+            # worst-case control/finality capacity cannot be established.
             standard_model_calls=1,
             standard_input_tokens=1,
-            deep_model_calls=10,
-            deep_input_tokens=2_000_000,
+            deep_model_calls=128,
+            deep_input_tokens=8_000_000,
         )
 
         config, repository, scan_id = await _run_scan(config_path, target, mode="deep")
@@ -82,8 +83,8 @@ async def test_bootstrap_runs_the_complete_deep_recipe_with_independent_limits(
     assert context.mode == "deep"
     assert context.resource_budget == {
         "maxAgentTasks": config.deep_limits.max_agent_tasks,
-        "maxModelCalls": 10,
-        "maxTotalInputTokens": 2_000_000,
+        "maxModelCalls": 128,
+        "maxTotalInputTokens": 8_000_000,
         "maxWallClockSeconds": config.deep_limits.max_wall_clock_seconds,
     }
     assert server.schema_names == [
@@ -172,6 +173,54 @@ async def test_deep_model_call_budget_stops_before_a_third_model_request(
 
 
 @pytest.mark.asyncio
+async def test_deep_candidate_cap_fails_current_pass_and_seals_accepted_prefix(
+    tmp_path: Path,
+) -> None:
+    semgrep = write_fake_semgrep(tmp_path)
+    target = write_target(tmp_path)
+    with deep_model_server(finding=True) as server:
+        original_payload = server._payload
+
+        def payload(schema_name: str, request: Mapping[str, Any]) -> Mapping[str, Any]:
+            value = original_payload(schema_name, request)
+            if schema_name != "candidate_set_v1":
+                return value
+            first = dict(value["candidates"][0])  # type: ignore[index]
+            return {
+                "candidates": [
+                    first,
+                    {**first, "instanceDiscriminator": "second-candidate"},
+                ]
+            }
+
+        server._payload = payload  # type: ignore[method-assign]
+        config_path = write_config(
+            tmp_path,
+            base_url=server.base_url,
+            semgrep=semgrep,
+            deep_model_calls=128,
+            deep_input_tokens=8_000_000,
+            max_candidates_per_scan=1,
+        )
+
+        _, repository, scan_id = await _run_scan(config_path, target, mode="deep")
+
+    record = repository.get_scan(scan_id)
+    assert record.status is ScanStatus.COMPLETED_PARTIAL
+    assert record.terminal_reason == "candidate_limit_reached"
+    assert len(repository.candidate_snapshots(scan_id)) == 1
+    passes = repository.scan_passes(scan_id)
+    assert len(passes) == 1
+    assert passes[0].status == "failed"
+    assert passes[0].error_code == "candidate_limit_reached"
+    progress = repository.scan_progress(scan_id)
+    assert progress["consecutive_errors"] == 0
+    assert progress["deep_stop_reason"] == "candidate_limit_reached"
+    assert server.schema_names == ["threat_model_v1", "candidate_set_v1"]
+    assert len(repository.artifacts(scan_id)) == 6
+
+
+@pytest.mark.asyncio
 async def test_deep_input_token_budget_stops_before_discovery_network_io(
     tmp_path: Path,
 ) -> None:
@@ -213,7 +262,8 @@ async def test_bootstrap_standard_entry_remains_a_single_discovery_pass(
             tmp_path,
             base_url=server.base_url,
             semgrep=semgrep,
-            standard_model_calls=4,
+            standard_model_calls=64,
+            standard_input_tokens=4_000_000,
             deep_model_calls=32,
         )
 

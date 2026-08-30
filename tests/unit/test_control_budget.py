@@ -4,6 +4,11 @@ from dataclasses import dataclass
 
 import pytest
 
+from code_security.application.model_budget import (
+    agent_phase_capacity,
+    structured_phase_capacity,
+)
+from code_security.config import ModelProfile, TokenizerConfig
 from code_security.domain.budget import (
     BudgetDimension,
     ResourceBudget,
@@ -24,6 +29,28 @@ class FakeClock:
 
 def _tracker() -> ResourceTracker:
     return ResourceTracker(ResourceBudget(100, 5, 3, 10_000), FakeClock())
+
+
+def _profile() -> ModelProfile:
+    return ModelProfile(
+        name="local",
+        base_url="http://127.0.0.1:8000/v1",
+        model="local",
+        tokenizer=TokenizerConfig(kind="conservative"),
+        max_schema_retries=2,
+    )
+
+
+def test_phase_capacity_counts_every_possible_http_attempt() -> None:
+    structured = structured_phase_capacity(_profile(), max_transport_attempts=3)
+    agent = agent_phase_capacity(_profile(), max_model_calls_per_task=8)
+
+    assert structured.model_calls_per_task == 9
+    assert structured.agent_tasks_per_task == 0
+    assert structured.estimated_input_tokens_per_task == 9 * (65_536 - 16_384)
+    assert agent.model_calls_per_task == 24
+    assert agent.agent_tasks_per_task == 3
+    assert agent.estimated_input_tokens_per_task == 24 * (65_536 - 16_384)
 
 
 def test_default_calls_cannot_consume_held_future_capacity() -> None:
@@ -82,10 +109,32 @@ def test_hold_actions_consume_only_their_reserved_dimensions() -> None:
     reservation = hold.begin_model_call(2_000)
     hold.abandon_model_call(reservation)
 
-    with pytest.raises(ValueError, match="model-call capacity"):
+    with pytest.raises(BudgetExceeded) as model_exhausted:
         hold.begin_model_call(1)
-    with pytest.raises(ValueError, match="agent-task capacity"):
+    assert model_exhausted.value.dimensions == (BudgetDimension.MODEL_CALLS.value,)
+    with pytest.raises(BudgetExceeded) as agent_exhausted:
         hold.begin_agent_task()
+    assert agent_exhausted.value.dimensions == (BudgetDimension.AGENT_TASKS.value,)
+
+
+def test_hold_token_exhaustion_is_a_budget_error_with_diagnostics() -> None:
+    tracker = _tracker()
+    hold = tracker.reserve_capacity(
+        "control",
+        ResourceCapacityRequest(
+            model_calls=1,
+            agent_tasks=0,
+            estimated_input_tokens=100,
+        ),
+    )
+
+    with pytest.raises(BudgetExceeded) as exhausted:
+        hold.begin_model_call(101)
+
+    assert exhausted.value.dimensions == (BudgetDimension.TOTAL_INPUT_TOKENS.value,)
+    assert exhausted.value.details["budget"]["usage"]["totalInputTokens"][
+        "requestedEstimate"
+    ] == 101
 
 
 def test_reservation_checks_pending_calls_and_other_holds() -> None:

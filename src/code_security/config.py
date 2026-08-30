@@ -374,6 +374,7 @@ class SemgrepConfig:
 class SecurityConfig:
     max_file_bytes: int = 2 * 1024 * 1024
     max_response_bytes: int = 16 * 1024 * 1024
+    max_candidates_per_scan: int = 25
     allowed_tokenizer_hosts: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 
 
@@ -472,6 +473,7 @@ class AgentConfig:
     task_timeout_seconds: float = 1800
     cancel_grace_seconds: float = 5
     completion_exit_grace_seconds: float = 2
+    max_model_calls_per_task: int = 8
     session_mode: str = "per_task"
     allow_unsandboxed_agent: bool = False
 
@@ -488,6 +490,7 @@ class AgentConfig:
             task_timeout_seconds=float(value.get("task_timeout_seconds", 1800)),
             cancel_grace_seconds=float(value.get("cancel_grace_seconds", 5)),
             completion_exit_grace_seconds=float(value.get("completion_exit_grace_seconds", 2)),
+            max_model_calls_per_task=int(value.get("max_model_calls_per_task", 8)),
             session_mode=str(value.get("session_mode", "per_task")),
             allow_unsandboxed_agent=bool(value.get("allow_unsandboxed_agent", False)),
         )
@@ -503,6 +506,11 @@ class AgentConfig:
             raise ConfigError("agent model_profile is required")
         if self.session_mode != "per_task":
             raise ConfigError("agent session_mode must be per_task")
+        if (
+            isinstance(self.max_model_calls_per_task, bool)
+            or not 1 <= self.max_model_calls_per_task <= 64
+        ):
+            raise ConfigError("agent max_model_calls_per_task must be between 1 and 64")
         timeouts = (
             self.startup_timeout_seconds,
             self.task_timeout_seconds,
@@ -612,6 +620,7 @@ class AppConfig:
             "security": {
                 "maxFileBytes": self.security.max_file_bytes,
                 "maxResponseBytes": self.security.max_response_bytes,
+                "maxCandidatesPerScan": self.security.max_candidates_per_scan,
                 "allowedTokenizerHosts": list(
                     self.security.allowed_tokenizer_hosts
                 ),
@@ -799,6 +808,9 @@ def load_config(path: Path | None) -> AppConfig:
         security=SecurityConfig(
             max_file_bytes=int(security_raw.get("max_file_bytes", 2 * 1024 * 1024)),
             max_response_bytes=int(security_raw.get("max_response_bytes", 16 * 1024 * 1024)),
+            max_candidates_per_scan=int(
+                security_raw.get("max_candidates_per_scan", 25)
+            ),
             allowed_tokenizer_hosts=tuple(
                 str(host)
                 for host in security_raw.get(
@@ -848,6 +860,11 @@ def _validate_app_config(config: AppConfig) -> None:
         raise ConfigError("Semgrep limits must be positive")
     if config.security.max_file_bytes <= 0 or config.security.max_response_bytes <= 0:
         raise ConfigError("security size limits must be positive")
+    if (
+        isinstance(config.security.max_candidates_per_scan, bool)
+        or not 1 <= config.security.max_candidates_per_scan <= 100
+    ):
+        raise ConfigError("security.max_candidates_per_scan must be between 1 and 100")
     for agent_name, agent in config.agents.items():
         agent.validate()
         if agent.model_profile not in config.models:

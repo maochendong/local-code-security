@@ -8,6 +8,7 @@ from pathlib import Path
 from code_security.adapters.sqlite import _MIGRATIONS, SQLiteScanRepository
 from code_security.application.bootstrap import build_in_process_executor
 from code_security.config import (
+    AgentConfig,
     DeepScanPolicy,
     ExecutionConfig,
     ResourceLimits,
@@ -221,6 +222,32 @@ def test_executor_affinity_excludes_limits_but_covers_execution_identity(
             build_in_process_executor(changed, repository).executor_affinity_digest
             != base_digest
         )
+
+
+def test_executor_affinity_binds_agent_task_model_call_cap(tmp_path: Path) -> None:
+    repository = SQLiteScanRepository(tmp_path / "ledger.sqlite3")
+    repository.initialize(now=1.0)
+    base = replace(default_config(), state_dir=tmp_path / "state")
+    agent = AgentConfig(
+        command=("reference-agent",),
+        protocol="code-security-agent-jsonl/v1",
+        model_profile=base.selected_model,
+        max_model_calls_per_task=8,
+    )
+    configured = replace(
+        base,
+        agents={"reference": agent},
+        execution=ExecutionConfig(discovery="agent:reference"),
+    )
+    changed = replace(
+        configured,
+        agents={"reference": replace(agent, max_model_calls_per_task=9)},
+    )
+
+    assert (
+        build_in_process_executor(configured, repository).executor_affinity_digest
+        != build_in_process_executor(changed, repository).executor_affinity_digest
+    )
 
 
 def test_executor_affinity_covers_configured_semgrep_rule_content(tmp_path: Path) -> None:

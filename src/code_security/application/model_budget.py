@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol
 
 from code_security.adapters.model import (
@@ -9,8 +10,69 @@ from code_security.adapters.model import (
     ModelUsage,
     StructuredTask,
 )
+from code_security.config import ModelProfile
 from code_security.domain import ResourceTracker, TokenUsage
 from code_security.domain.budget import ResourceCapacityHold, ResourceCapacityRequest
+
+
+@dataclass(frozen=True, slots=True)
+class PhaseCapacity:
+    """Worst-case real resource use for one host logical phase task."""
+
+    model_calls_per_task: int
+    agent_tasks_per_task: int
+    estimated_input_tokens_per_task: int
+
+    def __post_init__(self) -> None:
+        values = (
+            self.model_calls_per_task,
+            self.agent_tasks_per_task,
+            self.estimated_input_tokens_per_task,
+        )
+        if any(
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+            for value in values
+        ):
+            raise ValueError("phase capacity values must be non-negative integers")
+        if self.model_calls_per_task == 0:
+            raise ValueError("phase capacity must reserve at least one model call")
+
+
+def structured_phase_capacity(
+    profile: ModelProfile,
+    *,
+    max_transport_attempts: int,
+) -> PhaseCapacity:
+    """Bound schema repair attempts and every transport retry."""
+
+    if (
+        isinstance(max_transport_attempts, bool)
+        or not isinstance(max_transport_attempts, int)
+        or max_transport_attempts <= 0
+    ):
+        raise ValueError("max_transport_attempts must be a positive integer")
+    model_calls = (profile.max_schema_retries + 1) * max_transport_attempts
+    input_ceiling = profile.working_context - profile.max_output_tokens
+    return PhaseCapacity(model_calls, 0, model_calls * input_ceiling)
+
+
+def agent_phase_capacity(
+    profile: ModelProfile,
+    *,
+    max_model_calls_per_task: int,
+) -> PhaseCapacity:
+    """Bound retried Agent tasks and every task-local proxy model call."""
+
+    if (
+        isinstance(max_model_calls_per_task, bool)
+        or not isinstance(max_model_calls_per_task, int)
+        or max_model_calls_per_task <= 0
+    ):
+        raise ValueError("max_model_calls_per_task must be a positive integer")
+    agent_tasks = profile.max_schema_retries + 1
+    model_calls = agent_tasks * max_model_calls_per_task
+    input_ceiling = profile.working_context - profile.max_output_tokens
+    return PhaseCapacity(model_calls, agent_tasks, model_calls * input_ceiling)
 
 
 class _StructuredBackend(Protocol):

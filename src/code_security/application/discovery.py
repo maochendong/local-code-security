@@ -13,7 +13,11 @@ from code_security.adapters.model import (
     ModelBackendError,
     ModelCancelled,
 )
-from code_security.application.candidates import CandidateLedger, ValidationDisposition
+from code_security.application.candidates import (
+    CandidateLedger,
+    CandidateLimitReached,
+    ValidationDisposition,
+)
 from code_security.application.scan_ledger import NullScanLedgerSink, ScanLedgerSink
 from code_security.domain import (
     DeepFocus,
@@ -374,6 +378,23 @@ class SerialDeepDiscoveryStrategy:
                     error_code=_error_code(exc),
                     new_candidates=authoritative_new,
                     stop_reason=None,
+                )
+                _require_matching_count(persisted_new, authoritative_new)
+                raise
+            except CandidateLimitReached as exc:
+                authoritative_new = await asyncio.to_thread(
+                    _authoritative_new,
+                    context,
+                    pass_id=pass_id,
+                    results=results,
+                )
+                persisted_new = await asyncio.to_thread(
+                    context.pass_ledger.fail_scan_pass,
+                    pass_id=pass_id,
+                    error_code=exc.code,
+                    new_candidates=authoritative_new,
+                    stop_reason=exc.code,
+                    count_error=False,
                 )
                 _require_matching_count(persisted_new, authoritative_new)
                 raise
