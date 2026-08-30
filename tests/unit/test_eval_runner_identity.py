@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,10 +8,12 @@ from pathlib import Path
 import pytest
 
 from code_security.evaluation.runner_identity import (
+    RunnerCapsuleManifest,
     RunnerIdentityError,
     SandboxProof,
     approve_runner,
     compute_runner_identity,
+    materialize_runner_capsule,
     verify_runner_approval,
 )
 from tests.support.eval_authority import (
@@ -54,6 +57,50 @@ def _sandbox_proof() -> SandboxProof:
     )
 
 
+def test_runner_capsule_materializes_and_verifies_only_the_approved_snapshot(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    executable = source / "adapter"
+    executable.write_bytes(b"#!/bin/sh\nexit 0\n")
+    executable.chmod(0o555)
+    ignored = source / "control-gold.json"
+    ignored.write_text('{"expectedAssessments": []}', encoding="utf-8")
+    payload = executable.read_bytes()
+    manifest = RunnerCapsuleManifest.from_mapping(
+        {
+            "schemaVersion": "runner-capsule-v1",
+            "entrypoint": "adapter",
+            "assets": [
+                {
+                    "path": "adapter",
+                    "role": "entrypoint",
+                    "size": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "mode": 0o555,
+                }
+            ],
+        }
+    )
+
+    capsule = materialize_runner_capsule(manifest, source, tmp_path / "stage")
+    original_digest = capsule.verify()
+
+    assert capsule.entrypoint == tmp_path / "stage" / "adapter"
+    assert original_digest == capsule.digest
+    assert not (tmp_path / "stage" / ignored.name).exists()
+    executable.chmod(0o755)
+    executable.write_bytes(b"#!/bin/sh\nexit 99\n")
+    assert capsule.verify() == original_digest
+
+    capsule.entrypoint.chmod(0o755)
+    capsule.entrypoint.write_bytes(b"#!/bin/sh\nexit 7\n")
+    capsule.entrypoint.chmod(0o555)
+    with pytest.raises(RunnerIdentityError, match=r"capsule.*changed"):
+        capsule.verify()
+
+
 def test_authority_approves_only_the_exact_recomputed_runner_identity(
     tmp_path: Path,
 ) -> None:
@@ -63,6 +110,7 @@ def test_authority_approves_only_the_exact_recomputed_runner_identity(
         model_profile={"modelId": "deepseek-v4-flash", "contextWindow": 131072},
         execution_profile={"track": "model-capability-core", "role": "candidate"},
         sandbox_proof=_sandbox_proof(),
+        capsule_digest="f" * 64,
     )
     paths = initialize_test_authority(tmp_path / "authority")
     private = load_test_private_authority(paths.private_key)
@@ -92,6 +140,7 @@ def test_runner_approval_rejects_binary_mutation_and_another_authority(
         model_profile={"modelId": "deepseek-v4-flash"},
         execution_profile={"track": "model-capability-core", "role": "candidate"},
         sandbox_proof=_sandbox_proof(),
+        capsule_digest="f" * 64,
     )
     first = initialize_test_authority(tmp_path / "first-authority")
     first_private = load_test_private_authority(first.private_key)
@@ -105,6 +154,7 @@ def test_runner_approval_rejects_binary_mutation_and_another_authority(
         model_profile={"modelId": "deepseek-v4-flash"},
         execution_profile={"track": "model-capability-core", "role": "candidate"},
         sandbox_proof=_sandbox_proof(),
+        capsule_digest="f" * 64,
     )
     with pytest.raises(RunnerIdentityError, match="recomputed identity"):
         verify_runner_approval(
@@ -142,6 +192,7 @@ def test_runner_identity_rejects_linked_adapter_tree_entries(
             model_profile={"modelId": "deepseek-v4-flash"},
             execution_profile={"track": "model-capability-core", "role": "candidate"},
             sandbox_proof=_sandbox_proof(),
+            capsule_digest="f" * 64,
         )
 
 
@@ -176,6 +227,7 @@ def test_candidate_and_reference_runner_identities_may_differ_under_one_authorit
             model_profile={"modelId": "deepseek-v4-flash"},
             execution_profile={"track": "model-capability-core", "role": role},
             sandbox_proof=_sandbox_proof(),
+            capsule_digest="f" * 64,
         )
         for role in ("candidate", "reference")
     ]

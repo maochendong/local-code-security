@@ -79,7 +79,7 @@ def _adapter_script(
                 ),
                 f"time.sleep({sleep_seconds!r})",
                 "response = {",
-                "  'protocolVersion': 'code-security-eval-adapter/v1',",
+                "  'protocolVersion': 'code-security-eval-adapter/v2',",
                 "  'type': 'eval.result',",
                 "  'requestId': request['requestId'],",
                 "  'status': 'completed',",
@@ -238,6 +238,39 @@ def test_external_request_binds_host_target_schema_and_opaque_task_identity(
     assert response.request_id == request_id
 
 
+def test_external_request_is_a_strict_private_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture = tmp_path / "request.json"
+    script = tmp_path / "adapter.py"
+    _adapter_script(script, capture_path=capture)
+    monkeypatch.setenv("EVAL_ALLOWED_MARKER", "visible")
+
+    _invoke(ExternalJsonAdapter(_config(tmp_path, script)))
+
+    request = json.loads(capture.read_text(encoding="utf-8"))
+    assert set(request) == {
+        "protocolVersion",
+        "type",
+        "kind",
+        "evaluationTarget",
+        "resultSchemaVersion",
+        "runHandle",
+        "taskId",
+        "anchorId",
+        "generation",
+        "task",
+        "requestId",
+    }
+    assert request["protocolVersion"] == "code-security-eval-adapter/v2"
+    serialized = json.dumps(request, sort_keys=True)
+    for stable in ("a" * 64, "b" * 64, "benchmarkProtocolId", "trialId"):
+        assert stable not in serialized
+    for handle in ("runHandle", "taskId", "anchorId"):
+        assert len(request[handle]) == 64
+        assert set(request[handle]) <= set("0123456789abcdef")
+
+
 @pytest.mark.parametrize("forbidden_key", ("gold", "metrics", "thresholds"))
 def test_external_request_rejects_host_authority_material(
     tmp_path: Path,
@@ -282,7 +315,7 @@ def test_scanner_executor_uses_opaque_read_only_staging_and_host_binds_result(
                 "}",
                 f"json.dump(capture, open({str(capture)!r}, 'w', encoding='utf-8'))",
                 "response = {",
-                "  'protocolVersion': 'code-security-eval-adapter/v1',",
+                "  'protocolVersion': 'code-security-eval-adapter/v2',",
                 "  'type': 'eval.result',",
                 "  'requestId': request['requestId'],",
                 "  'status': 'completed',",
@@ -363,7 +396,7 @@ def test_scanner_executor_rejects_mutated_staging_and_preserves_source(
                 "target.chmod(0o644)",
                 "target.write_text(\"print('mutated')\\n\", encoding='utf-8')",
                 "response = {",
-                "  'protocolVersion': 'code-security-eval-adapter/v1',",
+                "  'protocolVersion': 'code-security-eval-adapter/v2',",
                 "  'type': 'eval.result',",
                 "  'requestId': request['requestId'],",
                 "  'status': 'completed',",
@@ -588,7 +621,7 @@ def test_external_adapter_timeout_applies_while_adapter_refuses_to_read_stdin(
             evaluation_target="vulnerability-assessment",
             result_schema_version="prediction-v1",
             run={"benchmarkProtocolId": "a" * 64},
-            task={"packet": {"evidence": "x" * 2_000_000}},
+            task={"packet": {"payload": {"evidence": "x" * 2_000_000}}},
             trial={"trialId": "trial-1", "seed": 101},
         )
 
@@ -716,8 +749,8 @@ def test_capability_executor_replaces_every_stable_identity_with_fresh_host_bind
     executor.execute(packet, trial=EvalTrialSpec("trial-1", 101))
     second = json.loads(capture.read_text(encoding="utf-8"))
 
-    first_packet = first["task"]["packet"]
-    second_packet = second["task"]["packet"]
+    first_packet = first["task"]
+    second_packet = second["task"]
     assert set(first_packet["payload"]["evidenceAnchor"]) == {
         "anchorId",
         "byteLength",
@@ -727,8 +760,8 @@ def test_capability_executor_replaces_every_stable_identity_with_fresh_host_bind
         "payload"
     ]["evidenceAnchor"]["anchorId"]
     assert first["taskId"] != second["taskId"]
-    assert "taskPackets" not in first["run"]["protocolInputs"]
-    assert "controlSuite" not in first["run"]["protocolInputs"]
+    assert "run" not in first
+    assert "trial" not in first
     serialized = json.dumps(first, sort_keys=True)
     assert {value for value in stable_values if value in serialized} == set()
 

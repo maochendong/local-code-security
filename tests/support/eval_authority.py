@@ -4,6 +4,7 @@ import hashlib
 import os
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +16,12 @@ from code_security.evaluation.bundle_attestation import (
 from code_security.evaluation.bundles import EvalBundleStore, verify_bundle
 from code_security.evaluation.execution_attestation import (
     AuthorityPaths,
+    ExecutionPermitLedger,
     PassphraseSource,
     PrivateExecutionAuthority,
+    execution_invocation_binding,
     initialize_authority,
+    issue_execution_permit,
     load_private_authority,
 )
 from code_security.evaluation.runner import EvalRunMaterial
@@ -85,6 +89,7 @@ def attest_test_diagnostic_material(
         adapter_tree_digest="3" * 64,
         adapter_config_digest="4" * 64,
         dependency_roots=(),
+        capsule_digest="3" * 64,
         model_profile_digest=hashlib.sha256(
             canonical_bytes(manifest["modelProfile"])
         ).hexdigest(),
@@ -109,7 +114,7 @@ def attest_test_diagnostic_material(
     documents = dict(material.documents)
     documents["execution-transcript.json"] = dict(transcript)
     documents["execution-boundary.json"] = {
-        "schemaVersion": "external-execution-boundary-v1",
+        "schemaVersion": "external-execution-boundary-v2",
         "authorizing": True,
         "sandboxBackend": proof.backend,
         "sandboxProfileDigest": proof.profile_digest,
@@ -118,9 +123,62 @@ def attest_test_diagnostic_material(
         "runnerApprovalId": verified.approval_id,
         "runnerApprovalDigest": verified.approval_digest,
         "runnerIdentityDigest": verified.identity_digest,
+        "capsuleDigest": "3" * 64,
         "authorityDigest": verified.authority_digest,
-        "processIsolation": "posix-process-group-v1",
+        "processIsolation": "macos-single-process-v1",
     }
+    host = root / "official-test-host"
+    host.parent.mkdir(parents=True, exist_ok=True)
+    host.write_bytes(b"fixed official test host")
+    host.chmod(0o555)
+    transcript_records = transcript.get("records")
+    assert isinstance(transcript_records, list) and transcript_records
+    task_bindings = [
+        execution_invocation_binding(
+            record["taskBindingDigest"],
+            record["trialDigest"],
+        )
+        for record in transcript_records
+    ]
+    protocol_inputs = manifest["protocolInputs"]
+    assert isinstance(protocol_inputs, Mapping)
+    now = datetime.now(UTC)
+    issued = issue_execution_permit(
+        authority,
+        official_host=host,
+        binding={
+            "runnerApprovalId": verified.approval_id,
+            "runnerApprovalDigest": verified.approval_digest,
+            "capsuleDigest": "3" * 64,
+            "profileDigest": identity.model_profile_digest,
+            "protocolDigest": manifest["benchmarkProtocolId"],
+            "suiteDigest": protocol_inputs.get("controlSuite") or "0" * 64,
+            "packetSetDigest": protocol_inputs.get("taskPackets") or "0" * 64,
+            "trialsDigest": hashlib.sha256(canonical_bytes(manifest["trials"])).hexdigest(),
+            "expectedTaskBindings": task_bindings,
+        },
+        issued_at=(now - timedelta(minutes=1)).isoformat(),
+        expires_at=(now + timedelta(hours=1)).isoformat(),
+    )
+    for sequence, record in enumerate(transcript_records):
+        issued.record(
+            sequence=sequence,
+            task_id=record["taskId"],
+            anchor_id=f"{sequence + 1:064x}",
+            task_binding_digest=record["taskBindingDigest"],
+            trial_digest=record["trialDigest"],
+            request_digest=record["requestDigest"],
+            response_digest=record["responseDigest"],
+            normalized_result_digest=record["normalizedResultDigest"],
+            telemetry_digest=record["telemetryDigest"],
+            stage_before_digest="3" * 64,
+            stage_after_digest="3" * 64,
+            sandbox_proof_digest="d" * 64,
+            process_start_digest=f"{sequence + 10_001:064x}",
+            process_exit_digest=f"{sequence + 20_001:064x}",
+            status=record["status"],
+        )
+    documents["execution-lifecycle.json"] = issued.finish(final_stage_digest="3" * 64)
     diagnostic = EvalBundleStore(root / "diagnostic").seal(manifest, documents)
     return attest_execution_bundle(
         verify_bundle(diagnostic.path),
@@ -128,4 +186,5 @@ def attest_test_diagnostic_material(
         verified,
         signed_approval.to_mapping(),
         purpose=purpose,
+        permit_ledger=ExecutionPermitLedger.create(root / "permit-ledger"),
     )

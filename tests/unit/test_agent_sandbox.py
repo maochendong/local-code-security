@@ -71,6 +71,30 @@ def test_sandbox_spec_is_frozen(tmp_path: Path) -> None:
 
 
 class TestSeatbeltProfile:
+    def test_authorizing_profile_forbids_descendants_and_remote_endpoints(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        sandbox = MacOSSeatbeltSandbox()
+        profile = sandbox.render_profile(_authorizing_spec(tmp_path))
+
+        assert "(deny process-fork)" in profile
+        assert "(allow process-fork)" not in profile
+        (tmp_path / "remote").mkdir()
+        remote = _authorizing_spec(tmp_path / "remote")
+        remote = SandboxSpec(
+            snapshot_root=remote.snapshot_root,
+            agent_work=remote.agent_work,
+            state_dir=remote.state_dir,
+            model_endpoint=("203.0.113.10", 443),
+            denied_read_files=remote.denied_read_files,
+            denied_list_directories=remote.denied_list_directories,
+            require_parent_process_denial=True,
+            authorizing_evaluation=True,
+        )
+        with pytest.raises(AgentSandboxError, match="literal loopback"):
+            sandbox.render_profile(remote)
+
     def test_authorizing_profile_explicitly_denies_keys_gold_fixtures_and_process_info(
         self,
         tmp_path: Path,

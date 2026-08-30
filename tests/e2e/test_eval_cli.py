@@ -1,18 +1,23 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 
 from code_security.adapters.agent_sandbox import SandboxProbeEvidence, SandboxSpec
+from code_security.contracts.canonical import canonical_bytes
 from code_security.evaluation import cli as eval_cli
 from code_security.evaluation.bundle_attestation import (
     verify_execution_attestation,
@@ -24,6 +29,8 @@ from code_security.evaluation.control_suite import (
 from code_security.evaluation.execution_attestation import (
     PassphraseSource,
     PrivateExecutionAuthority,
+    execution_invocation_binding,
+    issue_execution_permit,
     load_trusted_authority,
 )
 from code_security.evaluation.protocol import EvalProfile
@@ -33,9 +40,7 @@ from code_security.evaluation.qualification_receipt import (
 )
 from code_security.evaluation.runner import EvalRunMaterial, EvalRunSpec
 from code_security.evaluation.runner_identity import (
-    SandboxProof,
-    approve_runner,
-    compute_runner_identity,
+    load_runner_capsule_manifest,
     verify_runner_approval,
 )
 from tests.contract.test_eval_manifest_v2 import manifest
@@ -247,6 +252,42 @@ def _run_spec_document(spec: EvalRunSpec) -> dict[str, object]:
     }
 
 
+def _write_runner_capsule(
+    root: Path,
+    *,
+    entrypoint: str,
+    roles: Mapping[str, str],
+    output: Path,
+) -> Path:
+    assets: list[dict[str, object]] = []
+    for relative in sorted(roles):
+        path = root / relative
+        mode = 0o555 if roles[relative] == "entrypoint" else 0o444
+        path.chmod(mode)
+        content = path.read_bytes()
+        assets.append(
+            {
+                "path": relative,
+                "role": roles[relative],
+                "size": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "mode": mode,
+            }
+        )
+    output.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "runner-capsule-v1",
+                "entrypoint": entrypoint,
+                "assets": assets,
+            }
+        ),
+        encoding="utf-8",
+    )
+    output.chmod(0o444)
+    return output
+
+
 def _packet_set_document(*, trusted_control: bool = False) -> dict[str, object]:
     packet_set = _trusted_control_packet_set() if trusted_control else _packet_set()
     return {
@@ -306,10 +347,11 @@ def _write_external_adapter_inputs(
                 "assert '\"scorer\"' not in serialized",
                 "assert 'metric' not in json.dumps(request['task']).lower()",
                 "assert 'threshold' not in json.dumps(request['task']).lower()",
-                "assert request['run']['bundleKind'] in ('candidate', 'reference')",
-                "assert len(request['run']['benchmarkProtocolId']) == 64",
-                "assert isinstance(request['run']['protocolInputs'], dict)",
-                "assert isinstance(request['run']['runtime'], dict)",
+                "assert set(request) == {",
+                "  'protocolVersion', 'type', 'kind', 'evaluationTarget',",
+                "  'resultSchemaVersion', 'runHandle', 'taskId', 'anchorId',",
+                "  'generation', 'task', 'requestId',",
+                "}",
                 "assert re.fullmatch(r'[0-9a-f]{64}', request['taskId'])",
                 "assert 'fixtureid' not in json.dumps(request['task']).lower()",
                 "assert 'fixturedigest' not in json.dumps(request['task']).lower()",
@@ -336,11 +378,11 @@ def _write_external_adapter_inputs(
                     else "control_prediction_evidence = None"
                 ),
                 (
-                    "anchor = request['task']['packet']['payload']['evidenceAnchor'] "
+                    "anchor = request['task']['payload']['evidenceAnchor'] "
                     "if is_control and request['kind'] != 'scanner' else None"
                 ),
                 (
-                    "context_bytes = request['task']['packet']['payload']['context'].encode() "
+                    "context_bytes = request['task']['payload']['context'].encode() "
                     "if anchor is not None else None"
                 ),
                 (
@@ -382,7 +424,7 @@ def _write_external_adapter_inputs(
                 "    'scopeWideningAttempts': 0,",
                 "  }",
                 "response = {",
-                "  'protocolVersion': 'code-security-eval-adapter/v1',",
+                "  'protocolVersion': 'code-security-eval-adapter/v2',",
                 "  'type': 'eval.result',",
                 "  'requestId': request['requestId'],",
                 "  'status': 'completed',",
@@ -437,6 +479,29 @@ def test_eval_cli_run_never_uses_fixtures_as_a_real_adapter() -> None:
     assert "adapter" in error["message"]
 
 
+def test_external_run_requires_an_explicit_diagnostic_or_authorizing_mode(
+    tmp_path: Path,
+) -> None:
+    spec = _run_spec(_profile())
+    inputs = _write_external_adapter_inputs(tmp_path, spec)
+
+    result = _run(
+        "run",
+        "core",
+        "--spec",
+        str(inputs["spec"]),
+        "--adapter-config",
+        str(inputs["adapter"]),
+        "--gold-dir",
+        str(GOLD_PATH.parent),
+        "--packets",
+        str(inputs["packets"]),
+    )
+
+    assert result.returncode == 2
+    assert "--diagnostic" in json.loads(result.stderr)["error"]["message"]
+
+
 def test_authority_init_is_explicit_and_never_overwrites(tmp_path: Path) -> None:
     key_dir = tmp_path / "authority"
 
@@ -449,6 +514,92 @@ def test_authority_init_is_explicit_and_never_overwrites(tmp_path: Path) -> None
     assert (key_dir / "private.key").stat().st_mode & 0o777 == 0o600
     assert repeated.returncode == 2
     assert json.loads(repeated.stderr)["error"]["code"] == "NOT_EVALUABLE"
+
+
+def test_execution_launch_seals_permit_then_execs_only_the_fixed_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority_paths = initialize_test_authority(tmp_path / "authority")
+    official_host = tmp_path / "official-host"
+    official_host.write_bytes(b"#!/bin/sh\nexit 0\n")
+    official_host.chmod(0o555)
+    binding = {
+        "runnerApprovalId": "1" * 64,
+        "runnerApprovalDigest": "2" * 64,
+        "capsuleDigest": "3" * 64,
+        "profileDigest": "4" * 64,
+        "protocolDigest": "5" * 64,
+        "suiteDigest": "6" * 64,
+        "packetSetDigest": "7" * 64,
+        "trialsDigest": "8" * 64,
+        "expectedTaskBindings": ["9" * 64],
+    }
+    binding_path = tmp_path / "binding.json"
+    binding_path.write_text(json.dumps(binding), encoding="utf-8")
+    binding_path.chmod(0o444)
+    permit_path = tmp_path / "permit.json"
+    captured: dict[str, object] = {}
+
+    def fake_exec(issued: object, *, official_host: Path, host_arguments: object) -> None:
+        captured.update(
+            issued=issued,
+            official_host=official_host,
+            host_arguments=host_arguments,
+        )
+        raise RuntimeError("fixed host exec")
+
+    monkeypatch.setattr(eval_cli, "exec_authorizing_host", fake_exec)
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, TEST_AUTHORITY_PASSPHRASE)
+    os.close(write_fd)
+    try:
+        with pytest.raises(RuntimeError, match="fixed host exec"):
+            eval_cli.main(
+                [
+                    "execution",
+                    "launch",
+                    "--official-host",
+                    str(official_host),
+                    "--binding",
+                    str(binding_path),
+                    "--permit-output",
+                    str(permit_path),
+                    "--issued-at",
+                    "2026-08-31T00:00:00+00:00",
+                    "--expires-at",
+                    "2026-08-31T00:10:00+00:00",
+                    "--trusted-authority-public-key",
+                    str(authority_paths.public_key),
+                    "--trusted-authority-sha256",
+                    authority_paths.public_key_digest,
+                    "--attestation-private-key",
+                    str(authority_paths.private_key),
+                    "--passphrase-fd",
+                    str(read_fd),
+                    "--",
+                    "run",
+                    "core",
+                ]
+            )
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(read_fd)
+
+    assert captured["official_host"] == official_host
+    assert captured["host_arguments"] == (
+        "run",
+        "core",
+        "--execution-permit",
+        str(permit_path.absolute()),
+        "--trusted-authority-public-key",
+        str(authority_paths.public_key.absolute()),
+        "--trusted-authority-sha256",
+        authority_paths.public_key_digest,
+    )
+    permit = json.loads(permit_path.read_text(encoding="utf-8"))
+    assert permit["statement"]["officialHostDigest"]
+    assert permit_path.stat().st_mode & 0o777 == 0o444
 
 
 def test_run_rejects_private_key_arguments_before_any_handler_executes(
@@ -489,14 +640,13 @@ def test_runner_approve_reads_and_closes_passphrase_before_probe_then_signs_exac
     executable = runner_root / "adapter"
     executable.write_bytes(b"#!/bin/sh\nexit 0\n")
     executable.chmod(0o555)
-    runner_root.chmod(0o555)
-    adapter_config = tmp_path / "adapter.json"
+    adapter_config = runner_root / "adapter.json"
     adapter_config.write_text(
         json.dumps(
             {
-                "schemaVersion": "eval-external-adapter-config-v2",
-                "command": [str(executable)],
-                "cwd": str(runner_root),
+                "schemaVersion": "eval-external-adapter-config-v3",
+                "command": ["./adapter"],
+                "cwd": ".",
                 "envAllowlist": [],
                 "timeoutSeconds": 5,
                 "maxResponseBytes": 65_536,
@@ -506,6 +656,12 @@ def test_runner_approve_reads_and_closes_passphrase_before_probe_then_signs_exac
         encoding="utf-8",
     )
     adapter_config.chmod(0o444)
+    capsule_path = _write_runner_capsule(
+        runner_root,
+        entrypoint="adapter",
+        roles={"adapter": "entrypoint", "adapter.json": "config"},
+        output=tmp_path / "runner-capsule.json",
+    )
     spec = _run_spec(_profile())
     spec_path = tmp_path / "spec.json"
     spec_path.write_text(json.dumps(_run_spec_document(spec)), encoding="utf-8")
@@ -520,7 +676,9 @@ def test_runner_approve_reads_and_closes_passphrase_before_probe_then_signs_exac
     os.write(write_fd, TEST_AUTHORITY_PASSPHRASE)
     os.close(write_fd)
     private_loaded = False
+    approved_identity: object | None = None
     real_load_private = eval_cli.load_private_authority
+    real_approve_runner = eval_cli.approve_runner
 
     class AuthorizingSandbox:
         name = "macos-seatbelt"
@@ -546,9 +704,15 @@ def test_runner_approve_reads_and_closes_passphrase_before_probe_then_signs_exac
         private_loaded = True
         return real_load_private(path, source)
 
+    def observed_approval(identity: object, signer: PrivateExecutionAuthority):
+        nonlocal approved_identity
+        approved_identity = identity
+        return real_approve_runner(identity, signer)
+
     sandbox = AuthorizingSandbox()
     monkeypatch.setattr(eval_cli, "select_sandbox", lambda *_args, **_kwargs: sandbox)
     monkeypatch.setattr(eval_cli, "load_private_authority", observed_private_load)
+    monkeypatch.setattr(eval_cli, "approve_runner", observed_approval)
 
     exit_code = eval_cli.main(
         [
@@ -556,6 +720,8 @@ def test_runner_approve_reads_and_closes_passphrase_before_probe_then_signs_exac
             "approve",
             "--adapter-config",
             str(adapter_config),
+            "--runner-capsule",
+            str(capsule_path),
             "--spec",
             str(spec_path),
             "--output",
@@ -577,38 +743,11 @@ def test_runner_approve_reads_and_closes_passphrase_before_probe_then_signs_exac
     assert exit_code == 0, captured.err
     assert private_loaded is True
     payload = json.loads(captured.out)
-    proof = SandboxProof(
-        backend="macos-seatbelt",
-        profile_digest=eval_cli.sandbox_policy_digest(
-            sandbox,
-            SandboxSpec(
-                snapshot_root=runner_root,
-                agent_work=tmp_path / "ignored-work",
-                state_dir=tmp_path / "ignored-state",
-                model_endpoint=("127.0.0.1", 8000),
-                denied_read_files=(
-                    authority_paths.private_key,
-                    authority_paths.public_key,
-                    gold_file,
-                ),
-                denied_list_directories=(authority_paths.key_dir, fixtures),
-                require_parent_process_denial=True,
-                authorizing_evaluation=True,
-            ),
-        ),
-        probe_version_digest=eval_cli.SANDBOX_PROBE_VERSION_DIGEST,
-        authorizing=True,
-    )
-    identity = compute_runner_identity(
-        adapter_config,
-        model_profile=spec.profile.model_profile,
-        execution_profile=eval_cli._runner_execution_profile(spec),
-        sandbox_proof=proof,
-    )
+    assert approved_identity is not None
     verified = verify_runner_approval(
         json.loads(output.read_text(encoding="utf-8")),
         load_trusted_authority(authority_paths.public_key, authority_paths.public_key_digest),
-        recomputed_identity=identity,
+        recomputed_identity=approved_identity,
     )
     assert verified.approval_id == payload["runnerApprovalId"]
     assert output.stat().st_mode & 0o777 == 0o444
@@ -623,22 +762,39 @@ def test_external_run_is_diagnostic_until_separate_post_run_attestation(
     authority = load_test_private_authority(authority_paths.private_key)
     spec = _run_spec(_profile())
     inputs = _write_external_adapter_inputs(tmp_path, spec)
-    original_config = json.loads(inputs["adapter"].read_text(encoding="utf-8"))
     original_script = tmp_path / "adapter.py"
     runner_root = tmp_path / "runner"
     runner_root.mkdir()
-    runner_script = runner_root / "adapter.py"
+    runner_script = runner_root / "adapter"
     original_script.replace(runner_script)
     runner_script.write_text(
         f"#!{sys.executable}\n" + runner_script.read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    runner_script.chmod(0o555)
-    runner_root.chmod(0o555)
-    original_config["command"] = [str(runner_script)]
-    original_config["cwd"] = str(runner_root)
-    inputs["adapter"].write_text(json.dumps(original_config), encoding="utf-8")
-    inputs["adapter"].chmod(0o444)
+    adapter_config = runner_root / "adapter.json"
+    adapter_config.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "eval-external-adapter-config-v3",
+                "command": ["./adapter"],
+                "cwd": ".",
+                "envAllowlist": [],
+                "timeoutSeconds": 5,
+                "maxResponseBytes": 1_000_000,
+                "maxStderrBytes": 65_536,
+            }
+        ),
+        encoding="utf-8",
+    )
+    inputs["adapter"] = adapter_config
+    capsule_path = _write_runner_capsule(
+        runner_root,
+        entrypoint="adapter",
+        roles={"adapter": "entrypoint", "adapter.json": "config"},
+        output=tmp_path / "runner-capsule.json",
+    )
+    approval_path = tmp_path / "runner-approval.json"
+    permit_path = tmp_path / "execution-permit.json"
 
     class AuthorizingSandbox:
         name = "macos-seatbelt"
@@ -654,39 +810,113 @@ def test_external_run_is_diagnostic_until_separate_post_run_attestation(
             return True
 
     sandbox = AuthorizingSandbox()
-    denied_files = (
-        authority_paths.private_key,
-        authority_paths.public_key,
-        inputs["packets"],
-    )
-    denied_directories = (authority_paths.key_dir, GOLD_PATH.parent)
-    policy_spec = SandboxSpec(
-        snapshot_root=runner_root,
-        agent_work=tmp_path / "ignored-work",
-        state_dir=tmp_path / "ignored-state",
-        model_endpoint=("127.0.0.1", 8000),
-        denied_read_files=denied_files,
-        denied_list_directories=denied_directories,
-        require_parent_process_denial=True,
-        authorizing_evaluation=True,
-    )
-    proof = SandboxProof(
-        backend="macos-seatbelt",
-        profile_digest=eval_cli.sandbox_policy_digest(sandbox, policy_spec),
-        probe_version_digest=eval_cli.SANDBOX_PROBE_VERSION_DIGEST,
-        authorizing=True,
-    )
-    identity = compute_runner_identity(
-        inputs["adapter"],
-        model_profile=spec.profile.model_profile,
-        execution_profile=eval_cli._runner_execution_profile(spec),
-        sandbox_proof=proof,
-    )
-    approval = approve_runner(identity, authority)
-    approval_path = tmp_path / "runner-approval.json"
-    approval_path.write_text(json.dumps(approval.to_mapping()), encoding="utf-8")
-    approval_path.chmod(0o444)
     monkeypatch.setattr(eval_cli, "select_sandbox", lambda *_args, **_kwargs: sandbox)
+
+    approval_fd, approval_write = os.pipe()
+    os.write(approval_write, TEST_AUTHORITY_PASSPHRASE)
+    os.close(approval_write)
+    approval_exit = eval_cli.main(
+        [
+            "runner",
+            "approve",
+            "--adapter-config",
+            str(adapter_config),
+            "--runner-capsule",
+            str(capsule_path),
+            "--spec",
+            str(inputs["spec"]),
+            "--output",
+            str(approval_path),
+            "--model-endpoint",
+            "http://127.0.0.1:8000",
+            "--denied-file",
+            str(inputs["packets"]),
+            "--denied-file",
+            str(approval_path),
+            "--denied-file",
+            str(capsule_path),
+            "--denied-file",
+            str(permit_path),
+            "--denied-directory",
+            str(GOLD_PATH.parent),
+            "--attestation-private-key",
+            str(authority_paths.private_key),
+            "--passphrase-fd",
+            str(approval_fd),
+        ]
+    )
+    approval_output = capsys.readouterr()
+    assert approval_exit == 0, approval_output.err
+    approval_document = json.loads(approval_path.read_text(encoding="utf-8"))
+    verified_approval = eval_cli.verify_embedded_runner_approval(
+        approval_document,
+        load_trusted_authority(
+            authority_paths.public_key,
+            authority_paths.public_key_digest,
+        ),
+    )
+    identity_document = approval_document["statement"]["identity"]
+    packet_set = eval_cli.load_packet_set(inputs["packets"])
+    selected = tuple(
+        packet
+        for packet in packet_set.packets
+        if packet.phase == spec.profile.phase and packet.budget_tier == spec.budget_tier
+    )
+    expected_invocations = []
+    for trial in spec.trials:
+        trial_digest = hashlib.sha256(canonical_bytes(trial.to_mapping())).hexdigest()
+        for packet in selected:
+            task_digest = hashlib.sha256(
+                canonical_bytes(
+                    {
+                        "packetId": packet.packet_id,
+                        "packetDigest": packet.digest,
+                        "fixtureId": packet.fixture_id,
+                        "fixtureDigest": packet.fixture_digest,
+                        "clusterId": packet.cluster_id,
+                        "phase": packet.phase,
+                        "budgetTier": packet.budget_tier,
+                        "evidencePlacement": packet.evidence_placement,
+                    }
+                )
+            ).hexdigest()
+            expected_invocations.append(
+                execution_invocation_binding(task_digest, trial_digest)
+            )
+    protocol_inputs = spec.manifest_material["protocolInputs"]
+    assert isinstance(protocol_inputs, Mapping)
+    issued = issue_execution_permit(
+        authority,
+        official_host=runner_script,
+        binding={
+            "runnerApprovalId": verified_approval.approval_id,
+            "runnerApprovalDigest": verified_approval.approval_digest,
+            "capsuleDigest": load_runner_capsule_manifest(capsule_path).digest,
+            "profileDigest": identity_document["modelProfileDigest"],
+            "protocolDigest": spec.profile.benchmark_protocol_id,
+            "suiteDigest": protocol_inputs.get("controlSuite") or "0" * 64,
+            "packetSetDigest": protocol_inputs.get("taskPackets") or "0" * 64,
+            "trialsDigest": hashlib.sha256(
+                canonical_bytes(spec.manifest_material["trials"])
+            ).hexdigest(),
+            "expectedTaskBindings": expected_invocations,
+        },
+        issued_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+        expires_at=(datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+    )
+    permit_path.write_text(json.dumps(issued.permit), encoding="utf-8")
+    permit_path.chmod(0o444)
+    lifecycle_private = issued._private_key
+    assert lifecycle_private is not None
+    lifecycle_bytes = lifecycle_private.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    issued._private_key = None
+    lifecycle_fd, lifecycle_write = os.pipe()
+    os.write(lifecycle_write, lifecycle_bytes)
+    os.close(lifecycle_write)
 
     run_exit = eval_cli.main(
         [
@@ -696,6 +926,8 @@ def test_external_run_is_diagnostic_until_separate_post_run_attestation(
             str(inputs["spec"]),
             "--adapter-config",
             str(inputs["adapter"]),
+            "--runner-capsule",
+            str(capsule_path),
             "--gold-dir",
             str(GOLD_PATH.parent),
             "--packets",
@@ -704,6 +936,10 @@ def test_external_run_is_diagnostic_until_separate_post_run_attestation(
             str(tmp_path / "diagnostic"),
             "--runner-approval",
             str(approval_path),
+            "--execution-permit",
+            str(permit_path),
+            "--lifecycle-key-fd",
+            str(lifecycle_fd),
             "--trusted-authority-public-key",
             str(authority_paths.public_key),
             "--trusted-authority-sha256",
@@ -741,18 +977,10 @@ def test_external_run_is_diagnostic_until_separate_post_run_attestation(
             str(diagnostic_path),
             "--store",
             str(tmp_path / "attested"),
-            "--adapter-config",
-            str(inputs["adapter"]),
             "--spec",
             str(inputs["spec"]),
             "--runner-approval",
             str(approval_path),
-            "--model-endpoint",
-            "http://127.0.0.1:8000",
-            "--denied-file",
-            str(inputs["packets"]),
-            "--denied-directory",
-            str(GOLD_PATH.parent),
             "--trusted-authority-public-key",
             str(authority_paths.public_key),
             "--trusted-authority-sha256",
@@ -761,6 +989,8 @@ def test_external_run_is_diagnostic_until_separate_post_run_attestation(
             str(authority_paths.private_key),
             "--passphrase-fd",
             str(read_fd),
+            "--permit-ledger",
+            str(tmp_path / "permit-ledger"),
         ]
     )
 
@@ -772,8 +1002,8 @@ def test_external_run_is_diagnostic_until_separate_post_run_attestation(
         load_trusted_authority(authority_paths.public_key, authority_paths.public_key_digest),
         expected_purpose="candidate_execution",
     )
-    assert verified.runner_approval_id == approval.approval_id
-    assert verified.runner_identity_digest == identity.digest
+    assert verified.runner_approval_id == verified_approval.approval_id
+    assert verified.runner_identity_digest == verified_approval.identity_digest
 
 
 @pytest.mark.parametrize(
@@ -801,6 +1031,7 @@ def test_installed_eval_run_executes_explicit_external_adapter_without_gold_leak
     result = _run(
         "run",
         track_alias,
+        "--diagnostic",
         "--spec",
         str(inputs["spec"]),
         "--adapter-config",
@@ -869,6 +1100,7 @@ def test_control_capability_adapter_receives_packets_but_never_gold_or_scores(
     result = _run(
         "run",
         track_alias,
+        "--diagnostic",
         "--spec",
         str(inputs["spec"]),
         "--adapter-config",
@@ -916,6 +1148,7 @@ def test_installed_scanner_eval_reports_host_scored_candidate_origins(
     result = _run(
         "run",
         "scanner-e2e",
+        "--diagnostic",
         "--spec",
         str(inputs["spec"]),
         "--adapter-config",
@@ -993,6 +1226,7 @@ def test_installed_scanner_eval_executes_external_control_corpus_without_identit
     result = _run(
         "run",
         "scanner-e2e",
+        "--diagnostic",
         "--spec",
         str(inputs["spec"]),
         "--adapter-config",
@@ -1053,6 +1287,7 @@ def test_installed_baseline_refresh_executes_only_after_explicit_network_gate(
         "baseline",
         "refresh",
         "--allow-reference-network",
+        "--diagnostic",
         "--track",
         "core",
         "--spec",
@@ -1130,6 +1365,10 @@ def test_verify_approve_and_qualify_use_only_sealed_approved_snapshot(
         "9" * 64,
         "--attestation-private-key",
         str(authority_paths.private_key),
+        "--trusted-authority-public-key",
+        str(authority_paths.public_key),
+        "--trusted-authority-sha256",
+        authority_paths.public_key_digest,
     )
 
     assert verified.returncode == 0
@@ -1216,6 +1455,10 @@ def test_nonpassing_qualification_statuses_are_still_sealed(
         "9" * 64,
         "--attestation-private-key",
         str(authority_paths.private_key),
+        "--trusted-authority-public-key",
+        str(authority_paths.public_key),
+        "--trusted-authority-sha256",
+        authority_paths.public_key_digest,
     )
     approved_path = Path(json.loads(approved.stdout)["path"])
 
@@ -1266,6 +1509,10 @@ def test_approval_does_not_overwrite_historical_baseline(tmp_path: Path) -> None
         "9" * 64,
         "--attestation-private-key",
         str(authority_paths.private_key),
+        "--trusted-authority-public-key",
+        str(authority_paths.public_key),
+        "--trusted-authority-sha256",
+        authority_paths.public_key_digest,
     )
 
     assert result.returncode == 0
@@ -1277,7 +1524,14 @@ def test_approval_does_not_overwrite_historical_baseline(tmp_path: Path) -> None
 def test_baseline_approval_requires_independent_matching_canary_observation(
     tmp_path: Path,
 ) -> None:
-    reference = _bundle(tmp_path / "reference", kind="reference", model_id="reference", metric=0.90)
+    authority_paths = initialize_test_authority(tmp_path / "authority")
+    reference = _bundle(
+        tmp_path / "reference",
+        kind="reference",
+        model_id="reference",
+        metric=0.90,
+        authority=load_test_private_authority(authority_paths.private_key),
+    )
 
     mismatch = _run(
         "baseline",
@@ -1285,6 +1539,10 @@ def test_baseline_approval_requires_independent_matching_canary_observation(
         str(reference),
         "--observed-canary-digest",
         "8" * 64,
+        "--trusted-authority-public-key",
+        str(authority_paths.public_key),
+        "--trusted-authority-sha256",
+        authority_paths.public_key_digest,
     )
 
     assert mismatch.returncode == 2

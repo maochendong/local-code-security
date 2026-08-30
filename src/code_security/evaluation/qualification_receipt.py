@@ -32,7 +32,7 @@ from .protocol import (
 from .qualification import BaselineState, QualificationAssessment, qualify_profile
 
 QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "qualification-receipt-v1"
-AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "aggregate-qualification-receipt-v1"
+AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "aggregate-qualification-receipt-v2"
 AGGREGATE_QUALIFICATION_TRUST_BOUNDARY: Final = "local-content-addressed-bundle-store-v1"
 _CAPABILITY_PHASES: Final = (
     "discovery",
@@ -703,6 +703,23 @@ def _aggregate_execution_approvals(
                     bundle.documents.get("execution-boundary.json"),
                     "aggregate execution boundary",
                 )
+                lifecycle = _mapping(
+                    bundle.documents.get("execution-lifecycle.json"),
+                    "aggregate execution lifecycle",
+                )
+                permit = _mapping(
+                    lifecycle.get("permit"),
+                    "aggregate execution permit",
+                )
+                attestation_name = (
+                    "approval-attestation.json"
+                    if purpose == "reference_approval"
+                    else "execution-attestation.json"
+                )
+                attestation = _mapping(
+                    bundle.documents.get(attestation_name),
+                    "aggregate execution attestation",
+                )
                 row = {
                     "bundleId": bundle.bundle_id,
                     "purpose": purpose,
@@ -718,6 +735,13 @@ def _aggregate_execution_approvals(
                     "authorityDigest": _digest(
                         boundary.get("authorityDigest"), "runner authority digest"
                     ),
+                    "permitId": _digest(permit.get("permitId"), "execution permit ID"),
+                    "lifecycleDigest": hashlib.sha256(
+                        _canonical(lifecycle, "aggregate execution lifecycle")
+                    ).hexdigest(),
+                    "attestationDigest": hashlib.sha256(
+                        _canonical(attestation, "aggregate execution attestation")
+                    ).hexdigest(),
                 }
             else:
                 verified = verify_execution_attestation(
@@ -732,6 +756,9 @@ def _aggregate_execution_approvals(
                     "runnerApprovalDigest": verified.runner_approval_digest,
                     "runnerIdentityDigest": verified.runner_identity_digest,
                     "authorityDigest": verified.authority_digest,
+                    "permitId": verified.permit_id,
+                    "lifecycleDigest": verified.lifecycle_digest,
+                    "attestationDigest": verified.attestation_digest,
                 }
             rows.append(row)
     except BundleAttestationError as exc:
@@ -748,6 +775,10 @@ def _aggregate_execution_approvals(
     if len(authority_digests) != 1:
         raise QualificationReceiptError(
             "aggregate runner approvals must use one installation authority"
+        )
+    if len({row["permitId"] for row in ordered}) != 49:
+        raise QualificationReceiptError(
+            "aggregate execution evidence must use 49 distinct one-shot permits"
         )
     return ordered
 

@@ -262,6 +262,54 @@ def test_seatbelt_without_endpoint_blocks_all_network(tmp_path: Path) -> None:
         assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
 
 
+@pytest.mark.skipif(not _IS_DARWIN, reason="seatbelt is macOS-only")
+def test_real_authorizing_probe_denies_every_privileged_escape(
+    tmp_path: Path,
+) -> None:
+    snapshot = tmp_path / "runner-capsule"
+    work = tmp_path / "agent-work"
+    state = tmp_path / "state"
+    authority = tmp_path / "authority"
+    fixtures = tmp_path / "fixtures"
+    for directory in (snapshot, work, state, authority, fixtures):
+        directory.mkdir()
+    private_key = authority / "private.key"
+    private_key.write_bytes(b"must-not-be-readable")
+    (fixtures / "gold.json").write_text("{}", encoding="utf-8")
+    with _loopback_listener() as endpoint_port:
+        spec = SandboxSpec(
+            snapshot_root=snapshot,
+            agent_work=work,
+            state_dir=state,
+            model_endpoint=("127.0.0.1", endpoint_port),
+            denied_read_files=(private_key,),
+            denied_list_directories=(authority, fixtures),
+            require_parent_process_denial=True,
+            authorizing_evaluation=True,
+        )
+        sandbox = MacOSSeatbeltSandbox()
+        try:
+            evidence = sandbox.probe(spec)
+        except AgentSandboxUnavailable as exc:
+            pytest.fail(f"authorizing seatbelt probe did not complete: {exc}")
+
+    assert sandbox.is_authorizing(spec) is True
+    assert {
+        "deny fork",
+        "deny posix_spawn",
+        "deny child process",
+        "deny setsid descendant",
+        "read denied file 0",
+        "list denied directory 0",
+        "list denied directory 1",
+        "read parent proc cmdline",
+        "read parent argv through sysctl",
+        "deny other loopback endpoint",
+        "deny non-loopback network",
+        "allow model endpoint",
+    }.issubset(evidence.checks)
+
+
 def test_unsandboxed_agent_passes_probe_and_does_not_isolate(tmp_path: Path) -> None:
     spec = _make_spec(tmp_path)
     sandbox = UnsandboxedAgent()

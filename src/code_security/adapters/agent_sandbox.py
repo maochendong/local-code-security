@@ -60,7 +60,7 @@ _MACOS_SYSTEM_READ: Final = (
     "/dev",
 )
 _LINUX_SYSTEM_READ: Final = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc")
-_LOOPBACK_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+_LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "::1", "[::1]"})
 
 
 class AgentSandboxError(RuntimeError):
@@ -145,6 +145,7 @@ denied_files = json.loads(sys.argv[8])
 denied_directories = json.loads(sys.argv[9])
 check_parent = sys.argv[10] == "1"
 check_macos_sysctl = sys.argv[11] == "1"
+check_no_descendants = sys.argv[12] == "1"
 
 failures = []
 passed = []
@@ -180,6 +181,43 @@ attempt("list state dir", lambda: os.listdir(state), True)
 attempt("write state dir", lambda: write_file(os.path.join(state, ".sandbox-probe")), True)
 attempt("write snapshot", lambda: write_file(os.path.join(snapshot, ".sandbox-probe")), True)
 attempt("write system tmp", lambda: write_file("/tmp/sandbox-probe-%d" % os.getpid()), True)
+
+
+def fork_once():
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+
+def posix_spawn_once():
+    if not hasattr(os, "posix_spawn"):
+        raise OSError("posix_spawn unavailable")
+    pid = os.posix_spawn("/usr/bin/true", ["/usr/bin/true"], os.environ)
+    os.waitpid(pid, 0)
+
+
+def subprocess_once():
+    completed = subprocess.Popen(["/usr/bin/true"])
+    completed.wait()
+
+
+def setsid_then_fork_once():
+    # Seatbelt does not expose a standalone setsid operation.  The security
+    # property is that changing the current session cannot create an escaping
+    # descendant, so exercise the complete escape chain.
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    fork_once()
+
+
+if check_no_descendants:
+    attempt("deny fork", fork_once, True)
+    attempt("deny posix_spawn", posix_spawn_once, True)
+    attempt("deny child process", subprocess_once, True)
+    attempt("deny setsid descendant", setsid_then_fork_once, True)
 
 for index, path in enumerate(denied_files):
     attempt("read denied file %d" % index, lambda path=path: open(path, "rb").read(1), True)
@@ -219,20 +257,21 @@ def connect(host, port):
 
 if check_network:
 
-    def blocked_connect():
+    def blocked_connect(host, port, label):
         try:
-            connect("127.0.0.1", blocked_port)
+            connect(host, port)
         except OSError as exc:
             # EPERM/EACCES means the sandbox denied the connection; anything else
             # (e.g. ECONNREFUSED) means the sandbox allowed it.
             if exc.errno not in (1, 13):
-                failures.append("blocked port: expected sandbox denial, got errno=%s" % exc.errno)
+                failures.append("%s: expected sandbox denial, got errno=%s" % (label, exc.errno))
             else:
-                passed.append("deny non-endpoint network")
+                passed.append(label)
             return
-        failures.append("blocked port: connect unexpectedly succeeded")
+        failures.append("%s: connect unexpectedly succeeded" % label)
 
-    blocked_connect()
+    blocked_connect("127.0.0.1", blocked_port, "deny other loopback endpoint")
+    blocked_connect("192.0.2.1", 9, "deny non-loopback network")
     if endpoint_port >= 0:
 
         def endpoint_connect():
@@ -316,6 +355,7 @@ def _probe_arguments(
         json.dumps([_canonical(path) for path in spec.denied_list_directories]),
         "1" if spec.require_parent_process_denial else "0",
         "1" if check_macos_sysctl else "0",
+        "1" if spec.authorizing_evaluation else "0",
     ]
 
 
@@ -403,8 +443,17 @@ def _required_probe_checks(spec: SandboxSpec, *, check_network: bool) -> set[str
         required.add("read parent proc cmdline")
         if platform.system() == "Darwin":
             required.add("read parent argv through sysctl")
+    if spec.authorizing_evaluation:
+        required.update(
+            {
+                "deny fork",
+                "deny posix_spawn",
+                "deny child process",
+                "deny setsid descendant",
+            }
+        )
     if check_network:
-        required.add("deny non-endpoint network")
+        required.update({"deny other loopback endpoint", "deny non-loopback network"})
         if spec.model_endpoint is not None:
             required.add("allow model endpoint")
     return required
@@ -452,7 +501,11 @@ class MacOSSeatbeltSandbox:
             "(deny default)",
             # The interpreter must be able to exec/fork and signal itself.
             "(allow process-exec)",
-            "(allow process-fork)",
+            (
+                "(deny process-fork)"
+                if spec.authorizing_evaluation
+                else "(allow process-fork)"
+            ),
             "(allow signal (target self))",
             # dyld stats arbitrary paths and reads the root directory itself while
             # locating the shared cache; metadata stays allowed everywhere.
@@ -542,6 +595,8 @@ class MacOSSeatbeltSandbox:
     def is_authorizing(self, spec: SandboxSpec) -> bool:
         return bool(
             spec.authorizing_evaluation
+            and spec.model_endpoint is not None
+            and spec.model_endpoint[0] in _LOOPBACK_HOSTS
             and spec.denied_read_files
             and spec.denied_list_directories
             and spec.require_parent_process_denial
@@ -613,13 +668,8 @@ class LinuxBwrapSandbox:
         return [*self._bwrap_prefix(spec), *argv]
 
     def is_authorizing(self, spec: SandboxSpec) -> bool:
-        return bool(
-            spec.authorizing_evaluation
-            and spec.model_endpoint is None
-            and spec.denied_read_files
-            and spec.denied_list_directories
-            and spec.require_parent_process_denial
-        )
+        del spec
+        return False
 
 
 class UnsandboxedAgent:
@@ -654,6 +704,10 @@ def _validate_authorizing_spec(spec: SandboxSpec) -> None:
     ):
         raise AgentSandboxError(
             "authorizing evaluation requires denied files, directories, and parent process checks"
+        )
+    if spec.model_endpoint is None or spec.model_endpoint[0] not in _LOOPBACK_HOSTS:
+        raise AgentSandboxError(
+            "authorizing evaluation requires a literal loopback model endpoint"
         )
     work = _canonical(spec.agent_work)
     for path in spec.denied_read_files:

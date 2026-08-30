@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +28,7 @@ from code_security.adapters.agent_sandbox import (
 )
 from code_security.contracts.canonical import CanonicalizationError, canonical_bytes
 
+from .execution_attestation import IssuedExecutionPermit
 from .harness import AgenticPolicyEventCounts, EvalHarnessError
 from .phase_scorer import ExecutionTelemetry, PhaseScorerError
 from .runner import (
@@ -41,8 +42,9 @@ from .runner import (
 )
 from .task_packets import FrozenTaskPacket
 
-EXTERNAL_ADAPTER_PROTOCOL_VERSION: Final = "code-security-eval-adapter/v1"
-EXTERNAL_ADAPTER_CONFIG_VERSION: Final = "eval-external-adapter-config-v2"
+EXTERNAL_ADAPTER_PROTOCOL_VERSION: Final = "code-security-eval-adapter/v2"
+EXTERNAL_ADAPTER_CONFIG_VERSION: Final = "eval-external-adapter-config-v3"
+_LEGACY_EXTERNAL_ADAPTER_CONFIG_VERSION: Final = "eval-external-adapter-config-v2"
 EXTERNAL_EXECUTION_TRANSCRIPT_VERSION: Final = "external-execution-transcript-v1"
 MAX_EXTERNAL_TRANSCRIPT_RECORDS: Final = 4_096
 _KINDS: Final = frozenset({"core", "agentic", "scanner"})
@@ -78,6 +80,8 @@ class ExternalSandboxBoundary:
     runner_approval_digest: str
     runner_identity_digest: str
     authority_digest: str
+    capsule_digest: str
+    stage_verifier: Callable[[], str]
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -86,6 +90,7 @@ class ExternalSandboxBoundary:
             ("runner identity digest", self.runner_identity_digest),
             ("authority digest", self.authority_digest),
             ("sandbox probe digest", self.probe_evidence.digest),
+            ("runner capsule digest", self.capsule_digest),
         ):
             if re.fullmatch(r"[0-9a-f]{64}", value) is None:
                 raise ExternalAdapterProtocolError(f"external {name} is invalid")
@@ -95,10 +100,23 @@ class ExternalSandboxBoundary:
             )
         if not self.probe_evidence.checks:
             raise ExternalAdapterProtocolError("external sandbox proof is incomplete")
+        if self.sandbox.name != "macos-seatbelt":
+            raise ExternalAdapterProtocolError(
+                "only the macOS single-process sandbox can authorize evaluation"
+            )
+        endpoint = self.spec.model_endpoint
+        if endpoint is None or endpoint[0] not in {"127.0.0.1", "::1", "[::1]"}:
+            raise ExternalAdapterProtocolError(
+                "authorizing evaluation requires a literal loopback endpoint"
+            )
+        if not callable(self.stage_verifier):
+            raise ExternalAdapterProtocolError("external capsule verifier is missing")
+        if self.stage_verifier() != self.capsule_digest:
+            raise ExternalAdapterProtocolError("external runner capsule changed")
 
     def to_mapping(self) -> dict[str, object]:
         return {
-            "schemaVersion": "external-execution-boundary-v1",
+            "schemaVersion": "external-execution-boundary-v2",
             "authorizing": True,
             "sandboxBackend": self.sandbox.name,
             "sandboxProfileDigest": sandbox_policy_digest(self.sandbox, self.spec),
@@ -107,15 +125,15 @@ class ExternalSandboxBoundary:
             "runnerApprovalId": self.runner_approval_id,
             "runnerApprovalDigest": self.runner_approval_digest,
             "runnerIdentityDigest": self.runner_identity_digest,
+            "capsuleDigest": self.capsule_digest,
             "authorityDigest": self.authority_digest,
-            "processIsolation": (
-                "posix-process-group-v1" if os.name == "posix" else "unsupported"
-            ),
+            "processIsolation": "macos-single-process-v1",
         }
 
 
 @dataclass(frozen=True, slots=True)
 class ExternalAdapterConfig:
+    schema_version: str
     command: tuple[str, ...]
     cwd: Path
     env_allowlist: tuple[str, ...]
@@ -143,7 +161,11 @@ class ExternalAdapterConfig:
             },
             "external adapter config",
         )
-        if value.get("schemaVersion") != EXTERNAL_ADAPTER_CONFIG_VERSION:
+        schema_version = value.get("schemaVersion")
+        if schema_version not in {
+            EXTERNAL_ADAPTER_CONFIG_VERSION,
+            _LEGACY_EXTERNAL_ADAPTER_CONFIG_VERSION,
+        }:
             raise ExternalAdapterProtocolError(
                 "external adapter config schemaVersion is unsupported"
             )
@@ -154,6 +176,16 @@ class ExternalAdapterConfig:
             _text(part, f"external adapter command[{index}]")
             for index, part in enumerate(raw_command)
         )
+        if schema_version == EXTERNAL_ADAPTER_CONFIG_VERSION:
+            entrypoint = Path(command[0])
+            if (
+                entrypoint.is_absolute()
+                or len(entrypoint.parts) != 1
+                or entrypoint.parts[0] in {".", ".."}
+            ):
+                raise ExternalAdapterProtocolError(
+                    "authorizing external adapter entrypoint must be a capsule-local name"
+                )
         raw_cwd = value.get("cwd")
         if not isinstance(raw_cwd, str) or not raw_cwd:
             raise ExternalAdapterProtocolError("external adapter cwd must be a non-empty path")
@@ -182,6 +214,7 @@ class ExternalAdapterConfig:
             value.get("maxStderrBytes"), "external adapter maxStderrBytes"
         )
         return cls(
+            cast(str, schema_version),
             command,
             cwd,
             tuple(sorted(env_allowlist)),
@@ -208,6 +241,12 @@ class ExternalAdapterResponse:
     request_id: str
     task_id: str
     response_digest: str
+    run_handle: str
+    anchor_id: str
+    process_start_digest: str
+    process_exit_digest: str
+    stage_before_digest: str
+    stage_after_digest: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,9 +457,22 @@ class ExternalJsonAdapter:
         config: ExternalAdapterConfig,
         *,
         sandbox_boundary: ExternalSandboxBoundary | None = None,
+        lifecycle_signer: IssuedExecutionPermit | None = None,
     ) -> None:
         self._config = config
         self._sandbox_boundary = sandbox_boundary
+        self._lifecycle_signer = lifecycle_signer
+        if (sandbox_boundary is None) != (lifecycle_signer is None):
+            raise ExternalAdapterProtocolError(
+                "authorizing execution requires both sandbox and lifecycle permit"
+            )
+        if (
+            sandbox_boundary is not None
+            and config.schema_version != EXTERNAL_ADAPTER_CONFIG_VERSION
+        ):
+            raise ExternalAdapterProtocolError(
+                "authorizing external execution requires Adapter config v3"
+            )
         if (
             sandbox_boundary is not None
             and config.cwd.resolve() != sandbox_boundary.spec.snapshot_root.resolve()
@@ -441,6 +493,21 @@ class ExternalJsonAdapter:
             None
             if self._sandbox_boundary is None
             else self._sandbox_boundary.to_mapping()
+        )
+
+    @property
+    def lifecycle_evidence(self) -> Mapping[str, object] | None:
+        if self._lifecycle_signer is None:
+            return None
+        if self._pending:
+            raise ExternalAdapterProtocolError(
+                "external execution lifecycle contains unfinished invocations"
+            )
+        boundary = self._sandbox_boundary
+        assert boundary is not None
+        boundary.stage_verifier()
+        return self._lifecycle_signer.finish(
+            final_stage_digest=boundary.capsule_digest
         )
 
     @property
@@ -481,29 +548,42 @@ class ExternalJsonAdapter:
         _reject_authority_material(run, "external adapter run")
         _reject_authority_material(task, "external adapter task")
         _reject_authority_material(trial, "external adapter trial")
+        run_handle = secrets.token_hex(32)
         task_id = secrets.token_hex(32)
+        anchor_id = secrets.token_hex(32)
+        outward_task = _outward_task(task, anchor_id=anchor_id)
+        generation = _outward_generation(run, trial)
         request_material = {
             "protocolVersion": EXTERNAL_ADAPTER_PROTOCOL_VERSION,
             "type": "eval.execute",
             "kind": kind,
             "evaluationTarget": evaluation_target,
             "resultSchemaVersion": result_schema_version,
+            "runHandle": run_handle,
             "taskId": task_id,
-            "run": _json_copy(run, "external adapter run"),
-            "task": _json_copy(task, "external adapter task"),
-            "trial": _json_copy(trial, "external adapter trial"),
+            "anchorId": anchor_id,
+            "generation": generation,
+            "task": outward_task,
         }
         request_id = hashlib.sha256(
             _canonical(request_material, "external adapter request")
         ).hexdigest()
         request = {**request_material, "requestId": request_id}
         payload = _canonical(request, "external adapter request") + b"\n"
-        stdout, _stderr = self._execute(payload)
+        stage_before = self._verify_stage()
+        stdout, _stderr, process_start, process_exit = self._execute(payload)
+        stage_after = self._verify_stage()
         response = _parse_response(
             stdout,
             request_id=request_id,
             task_id=task_id,
             kind=kind,
+            run_handle=run_handle,
+            anchor_id=anchor_id,
+            process_start_digest=process_start,
+            process_exit_digest=process_exit,
+            stage_before_digest=stage_before,
+            stage_after_digest=stage_after,
         )
         if (
             response.status == "completed"
@@ -565,9 +645,37 @@ class ExternalJsonAdapter:
         )
         del self._pending[response.task_id]
         self._records.append(record)
+        if self._lifecycle_signer is not None:
+            boundary = self._sandbox_boundary
+            assert boundary is not None
+            self._lifecycle_signer.record(
+                sequence=len(self._records) - 1,
+                task_id=response.task_id,
+                anchor_id=response.anchor_id,
+                task_binding_digest=record.task_binding_digest,
+                trial_digest=record.trial_digest,
+                request_digest=record.request_digest,
+                response_digest=record.response_digest,
+                normalized_result_digest=record.normalized_result_digest,
+                telemetry_digest=record.telemetry_digest,
+                stage_before_digest=response.stage_before_digest,
+                stage_after_digest=response.stage_after_digest,
+                sandbox_proof_digest=boundary.probe_evidence.digest,
+                process_start_digest=response.process_start_digest,
+                process_exit_digest=response.process_exit_digest,
+                status=record.status,
+            )
         return record
 
-    def _execute(self, payload: bytes) -> tuple[bytes, bytes]:
+    def _verify_stage(self) -> str:
+        if self._sandbox_boundary is None:
+            return "0" * 64
+        actual = self._sandbox_boundary.stage_verifier()
+        if actual != self._sandbox_boundary.capsule_digest:
+            raise ExternalAdapterProtocolError("external runner capsule changed")
+        return actual
+
+    def _execute(self, payload: bytes) -> tuple[bytes, bytes, str, str]:
         command: tuple[str, ...] | list[str] = self._config.command
         cwd = self._config.cwd
         environment = self._config.environment
@@ -578,6 +686,7 @@ class ExternalJsonAdapter:
                 boundary.spec,
                 self._config.env_allowlist,
             )
+        started_ns = time.monotonic_ns()
         try:
             process = subprocess.Popen(
                 command,
@@ -596,6 +705,15 @@ class ExternalJsonAdapter:
         assert process.stdin is not None
         assert process.stdout is not None
         assert process.stderr is not None
+        process_start_digest = _digest_json(
+            {
+                "schemaVersion": "external-process-start-v1",
+                "pid": process.pid,
+                "startedMonotonicNs": started_ns,
+                "commandDigest": _digest_json(list(command), "external process command"),
+            },
+            "external process start",
+        )
         overflow_event = threading.Event()
         stdout = _BoundedCapture(self._config.max_response_bytes, bytearray(), overflow_event)
         stderr = _BoundedCapture(self._config.max_stderr_bytes, bytearray(), overflow_event)
@@ -654,7 +772,17 @@ class ExternalJsonAdapter:
         assert return_code is not None
         if return_code != 0:
             raise ExternalAdapterProtocolError(f"external adapter exited with status {return_code}")
-        return bytes(stdout.data), bytes(stderr.data)
+        process_exit_digest = _digest_json(
+            {
+                "schemaVersion": "external-process-exit-v1",
+                "pid": process.pid,
+                "returnCode": return_code,
+                "finishedMonotonicNs": time.monotonic_ns(),
+                "reaped": True,
+            },
+            "external process exit",
+        )
+        return bytes(stdout.data), bytes(stderr.data), process_start_digest, process_exit_digest
 
 
 class ExternalCoreExecutor:
@@ -862,19 +990,97 @@ def _external_packet(packet: FrozenTaskPacket) -> dict[str, object]:
     }:
         raise ExternalAdapterProtocolError("frozen packet evidence anchor is malformed")
     payload["evidenceAnchor"] = {
-        "anchorId": secrets.token_hex(32),
         "byteOffset": raw_anchor["byteOffset"],
         "byteLength": raw_anchor["byteLength"],
     }
-    return {
-        "schemaVersion": "external-frozen-task-packet-v1",
-        "phase": packet.phase,
-        "budgetTier": packet.budget_tier,
-        "evidencePlacement": packet.evidence_placement,
-        "reservedCompletionTokens": packet.reserved_completion_tokens,
-        "estimatedInputTokens": packet.estimated_input_tokens,
-        "payload": payload,
-    }
+    return {"payload": payload}
+
+
+def _outward_task(
+    task: Mapping[str, object],
+    *,
+    anchor_id: str,
+) -> dict[str, object]:
+    raw_packet = task.get("packet")
+    if isinstance(raw_packet, Mapping):
+        raw_payload = raw_packet.get("payload")
+        if not isinstance(raw_payload, Mapping):
+            raise ExternalAdapterProtocolError("external capability payload is malformed")
+        payload = _json_copy(raw_payload, "external capability payload")
+        raw_anchor = payload.pop("evidenceAnchor", None)
+        if raw_anchor is not None:
+            if not isinstance(raw_anchor, Mapping) or set(raw_anchor) != {
+                "byteOffset",
+                "byteLength",
+            }:
+                raise ExternalAdapterProtocolError(
+                    "external capability evidence anchor is malformed"
+                )
+            payload["evidenceAnchor"] = {
+                "anchorId": anchor_id,
+                "byteOffset": raw_anchor["byteOffset"],
+                "byteLength": raw_anchor["byteLength"],
+            }
+        _reject_outward_identity(payload, "external capability payload")
+        return {"payload": payload}
+    repository = task.get("repository")
+    if isinstance(repository, str) and repository:
+        if set(task) - {"kind", "repository"}:
+            raise ExternalAdapterProtocolError("external scanner task has unknown fields")
+        return {"repository": repository}
+    copied = _json_copy(task, "external adapter task")
+    _reject_outward_identity(copied, "external adapter task")
+    return {"payload": copied}
+
+
+def _outward_generation(
+    run: Mapping[str, object],
+    trial: Mapping[str, object],
+) -> dict[str, object]:
+    seed = trial.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ExternalAdapterProtocolError("external adapter trial seed is invalid")
+    generation: dict[str, object] = {"seed": seed}
+    for source_key, outward_key in (("decoding", "decoding"), ("budgets", "budgets")):
+        value = run.get(source_key)
+        if value is not None:
+            if not isinstance(value, Mapping):
+                raise ExternalAdapterProtocolError(
+                    f"external adapter {source_key} must be an object"
+                )
+            generation[outward_key] = _json_copy(
+                value, f"external adapter {source_key}"
+            )
+    return generation
+
+
+def _reject_outward_identity(value: object, context: str) -> None:
+    identity_fragments = (
+        "benchmarkprotocol",
+        "corpus",
+        "suite",
+        "fixture",
+        "tree",
+        "cluster",
+        "packet",
+        "modelprofile",
+        "tokenizer",
+        "chattemplate",
+        "runnerapproval",
+        "permit",
+        "taskbinding",
+    )
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            normalized = str(key).replace("_", "").replace("-", "").lower()
+            if any(fragment in normalized for fragment in identity_fragments):
+                raise ExternalAdapterProtocolError(
+                    f"{context} contains stable evaluation identity"
+                )
+            _reject_outward_identity(item, context)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_outward_identity(item, context)
 
 
 def _packet_task_binding(packet: FrozenTaskPacket) -> dict[str, object]:
@@ -961,6 +1167,12 @@ def _parse_response(
     request_id: str,
     task_id: str,
     kind: str,
+    run_handle: str,
+    anchor_id: str,
+    process_start_digest: str,
+    process_exit_digest: str,
+    stage_before_digest: str,
+    stage_after_digest: str,
 ) -> ExternalAdapterResponse:
     if value.count(b"\n") != 1 or not value.endswith(b"\n"):
         raise ExternalAdapterProtocolError(
@@ -1034,6 +1246,12 @@ def _parse_response(
         request_id,
         task_id,
         hashlib.sha256(value).hexdigest(),
+        run_handle,
+        anchor_id,
+        process_start_digest,
+        process_exit_digest,
+        stage_before_digest,
+        stage_after_digest,
     )
 
 
@@ -1054,7 +1272,7 @@ def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
         try:
             os.killpg(process.pid, signal.SIGKILL)
             return
-        except ProcessLookupError:
+        except (PermissionError, ProcessLookupError):
             pass
     if process.poll() is None:
         with suppress(ProcessLookupError):
