@@ -93,7 +93,47 @@ class ControlObservation:
 class ControlObservationRejection:
     index: int
     reason: str
-    control_id: str | None = None
+    control_id: str | None
+    task_id: str
+    payload_digest: str
+    audit_id: str
+
+    def __post_init__(self) -> None:
+        if type(self.index) is not int or self.index < 0:
+            raise ValueError("control rejection index must be a non-negative integer")
+        if (
+            not self.reason
+            or len(self.reason) > 128
+            or not self.reason[0].isalpha()
+            or any(
+                not (
+                    character.islower()
+                    or character.isdigit()
+                    or character == "_"
+                )
+                for character in self.reason
+            )
+        ):
+            raise ValueError("control rejection reason must be a canonical reason code")
+        if self.control_id is not None:
+            raise ValueError("control rejection cannot retain a supplied Control ID")
+        if not self.task_id.strip() or any(character.isspace() for character in self.task_id):
+            raise ValueError("control rejection task ID is invalid")
+        if (
+            len(self.payload_digest) != 64
+            or self.payload_digest.lower() != self.payload_digest
+            or any(character not in "0123456789abcdef" for character in self.payload_digest)
+        ):
+            raise ValueError("control rejection payload digest is invalid")
+        expected = "control-rejection:" + digest_components(
+            "control-observation-rejection-v1",
+            self.task_id,
+            str(self.index),
+            self.reason,
+            self.payload_digest,
+        )
+        if self.audit_id != expected:
+            raise ValueError("control rejection audit ID is not deterministic")
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,8 +382,6 @@ def canonicalize_control_observation_set(
     seen_ids: set[str] = set()
     candidate_proposals = 0
     for index, raw in enumerate(values):
-        control_id = raw.get("controlId") if isinstance(raw, Mapping) else None
-        label = control_id if isinstance(control_id, str) else None
         try:
             observation, candidate_was_proposed = _canonical_observation(
                 raw,
@@ -366,8 +404,35 @@ def canonicalize_control_observation_set(
                 candidate_proposals += 1
             accepted.append(observation)
         except ControlAssessmentError as exc:
-            rejected.append(ControlObservationRejection(index, str(exc), label))
+            payload_digest = _control_rejection_payload_digest(raw, index=index)
+            reason = str(exc)
+            audit_id = "control-rejection:" + digest_components(
+                "control-observation-rejection-v1",
+                task_id,
+                str(index),
+                reason,
+                payload_digest,
+            )
+            rejected.append(
+                ControlObservationRejection(
+                    index=index,
+                    reason=reason,
+                    control_id=None,
+                    task_id=task_id,
+                    payload_digest=payload_digest,
+                    audit_id=audit_id,
+                )
+            )
     return ControlCanonicalizationResult(tuple(accepted), tuple(rejected))
+
+
+def _control_rejection_payload_digest(raw: object, *, index: int) -> str:
+    try:
+        return canonical_sha256(raw)
+    except (TypeError, ValueError):
+        return digest_components(
+            "control-observation-unserializable-v1", str(index), type(raw).__qualname__
+        )
 
 
 def _canonical_observation(

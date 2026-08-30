@@ -13,6 +13,10 @@ from code_security.adapters.sqlite import (
     CandidateLocationEntry,
     CandidateObservationEntry,
     ChunkEntry,
+    ControlAssessmentEntry,
+    ControlObservationEntry,
+    ControlObservationLocationEntry,
+    ControlProfileEntry,
     FileDispositionEntry,
     FindingProjectionEntry,
     InventoryFileEntry,
@@ -22,7 +26,16 @@ from code_security.adapters.sqlite import (
     ValidationEntry,
 )
 from code_security.application.candidates import CandidateLedger, ValidationDisposition
+from code_security.application.control_assessment import (
+    ControlObservation,
+    ControlObservationRejection,
+)
+from code_security.contracts.canonical import canonical_sha256
 from code_security.domain import CandidateObservation, FileCoverageSnapshot, ScanPhase
+from code_security.domain.controls import (
+    ControlApplicabilitySnapshot,
+    ControlCoverageSnapshot,
+)
 
 
 class ScanLedgerFenceRejected(RuntimeError):
@@ -49,6 +62,17 @@ class ScanLedgerSink(Protocol):
     def record_findings(
         self, ledger: CandidateLedger, findings: Sequence[Mapping[str, Any]]
     ) -> None: ...
+
+    def record_control_profiles(self, snapshot: ControlApplicabilitySnapshot) -> None: ...
+
+    def record_control_observations(
+        self,
+        observations: Sequence[ControlObservation],
+        *,
+        rejected: Sequence[ControlObservationRejection] = (),
+    ) -> None: ...
+
+    def record_control_assessments(self, snapshot: ControlCoverageSnapshot) -> None: ...
 
     def begin_scan_pass(
         self,
@@ -116,6 +140,20 @@ class NullScanLedgerSink:
         self, ledger: CandidateLedger, findings: Sequence[Mapping[str, Any]]
     ) -> None:
         del ledger, findings
+
+    def record_control_profiles(self, snapshot: ControlApplicabilitySnapshot) -> None:
+        del snapshot
+
+    def record_control_observations(
+        self,
+        observations: Sequence[ControlObservation],
+        *,
+        rejected: Sequence[ControlObservationRejection] = (),
+    ) -> None:
+        del observations, rejected
+
+    def record_control_assessments(self, snapshot: ControlCoverageSnapshot) -> None:
+        del snapshot
 
     def begin_scan_pass(
         self,
@@ -422,6 +460,117 @@ class RepositoryScanLedgerSink:
         )
         self._require_fence(accepted)
 
+    def record_control_profiles(self, snapshot: ControlApplicabilitySnapshot) -> None:
+        accepted = self.repository.record_control_profiles(
+            scan_id=self.lease.scan_id,
+            lease_id=self.lease.lease_id,
+            generation=self.lease.generation,
+            entries=tuple(
+                ControlProfileEntry(
+                    profile_id=item.profile_id,
+                    applicable=item.applicable,
+                    source_kind=item.source,
+                    evidence_reference=item.evidence_reference,
+                    evidence_digest=item.evidence_digest,
+                )
+                for item in snapshot.decisions
+            ),
+            now=self.wall_clock(),
+        )
+        self._require_fence(accepted)
+
+    def record_control_observations(
+        self,
+        observations: Sequence[ControlObservation],
+        *,
+        rejected: Sequence[ControlObservationRejection] = (),
+    ) -> None:
+        entries: list[ControlObservationEntry] = []
+        for observation in observations:
+            locations = tuple(
+                sorted(
+                    (
+                        ControlObservationLocationEntry(
+                            path=item.path,
+                            start_line=item.start_line,
+                            end_line=item.end_line,
+                            role=item.role,
+                            digest=item.digest,
+                            symbol_id=item.symbol_id,
+                        )
+                        for item in observation.locations
+                    ),
+                    key=lambda item: (
+                        item.path,
+                        item.start_line,
+                        item.end_line,
+                        item.role,
+                        item.digest,
+                        item.symbol_id or "",
+                    ),
+                )
+            )
+            entries.append(
+                ControlObservationEntry(
+                    observation_id=observation.observation_id,
+                    control_id=observation.control_id,
+                    kind=observation.kind.value,
+                    accepted=observation.accepted,
+                    rejection_reason=None,
+                    rationale=observation.rationale,
+                    locations=locations,
+                    evidence_digest=canonical_sha256(
+                        [_control_location_payload(item) for item in locations]
+                    ),
+                    task_id=observation.task_id,
+                    candidate_id=observation.candidate_id,
+                )
+            )
+        for item in rejected:
+            entries.append(
+                ControlObservationEntry(
+                    observation_id=item.audit_id,
+                    control_id=None,
+                    kind="insufficient",
+                    accepted=False,
+                    rejection_reason=item.reason,
+                    rationale="rejected_model_observation",
+                    locations=(),
+                    evidence_digest=item.payload_digest,
+                    task_id=item.task_id,
+                    candidate_id=None,
+                )
+            )
+        accepted = self.repository.record_control_observations(
+            scan_id=self.lease.scan_id,
+            lease_id=self.lease.lease_id,
+            generation=self.lease.generation,
+            entries=tuple(entries),
+            now=self.wall_clock(),
+        )
+        self._require_fence(accepted)
+
+    def record_control_assessments(self, snapshot: ControlCoverageSnapshot) -> None:
+        accepted = self.repository.record_control_assessments(
+            scan_id=self.lease.scan_id,
+            lease_id=self.lease.lease_id,
+            generation=self.lease.generation,
+            entries=tuple(
+                ControlAssessmentEntry(
+                    control_id=item.control_id,
+                    disposition=item.disposition.value,
+                    observation_ids=item.observation_ids,
+                    candidate_ids=item.candidate_ids,
+                    finding_ids=item.finding_ids,
+                    reason=item.reason,
+                )
+                for item in snapshot.assessments
+            ),
+            automatic_complete=snapshot.automatic_complete,
+            now=self.wall_clock(),
+        )
+        self._require_fence(accepted)
+
     def begin_scan_pass(
         self,
         *,
@@ -561,3 +710,14 @@ def _first_pass(observations: Sequence[CandidateObservation]) -> int | None:
         if match is not None:
             values.append(int(match.group(1)))
     return min(values) if values else None
+
+
+def _control_location_payload(item: ControlObservationLocationEntry) -> dict[str, Any]:
+    return {
+        "path": item.path,
+        "startLine": item.start_line,
+        "endLine": item.end_line,
+        "role": item.role,
+        "digest": item.digest,
+        "symbolId": item.symbol_id,
+    }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -9,9 +10,17 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import cache
+from importlib.resources import files as resource_files
 from pathlib import Path
 from typing import Any, Final
 
+from code_security.contracts.canonical import canonical_sha256
+from code_security.domain.controls import (
+    CONTROL_PROFILES,
+    ControlAssessmentMode,
+    ControlCatalog,
+)
 from code_security.domain.coverage import BASELINE_RISK_SURFACES
 from code_security.domain.errors import DomainError
 from code_security.domain.identity import StrongCandidateIdentity, finding_fingerprint
@@ -27,8 +36,41 @@ from code_security.domain.states import (
     require_phase_transition,
 )
 
-MIGRATION_VERSION: Final = 6
+MIGRATION_VERSION: Final = 7
 REQUIRED_ARTIFACT_KINDS: Final = frozenset({"manifest", "findings", "coverage", "report", "sarif"})
+_CONTROL_REJECTION_REASON_PATTERN: Final = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
+_CONTROL_OBSERVATION_ROLES: Final = frozenset(
+    {"entrypoint", "source", "root_control", "sink", "evidence"}
+)
+_FROZEN_CONTROL_COUNT: Final = 110
+_FROZEN_MANUAL_CONTROL_IDS: Final = (
+    "AC-007",
+    "AC-008",
+    "AC-011",
+    "AC-017",
+    "AC-018",
+    "DP-004",
+    "DP-026",
+    "DP-027",
+    "MB-001",
+    "MB-002",
+    "MB-003",
+    "MB-004",
+    "MB-005",
+    "MB-006",
+    "MB-007",
+    "TR-004",
+    "TX-003",
+    "TX-004",
+    "TX-005",
+    "TX-006",
+    "TX-007",
+    "TX-008",
+    "TX-009",
+)
+_FROZEN_MANUAL_CONTROL_SQL: Final = ",".join(
+    f"'{control_id}'" for control_id in _FROZEN_MANUAL_CONTROL_IDS
+)
 
 
 class RepositoryError(RuntimeError):
@@ -283,6 +325,49 @@ class FindingOccurrenceRecord:
     summary: str
     severity: str
     confidence: float
+
+
+@dataclass(frozen=True, slots=True)
+class ControlProfileEntry:
+    profile_id: str
+    applicable: bool
+    source_kind: str
+    evidence_reference: str
+    evidence_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class ControlObservationLocationEntry:
+    path: str
+    start_line: int
+    end_line: int
+    role: str
+    digest: str
+    symbol_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ControlObservationEntry:
+    observation_id: str
+    control_id: str | None
+    kind: str
+    accepted: bool
+    rejection_reason: str | None
+    rationale: str
+    locations: tuple[ControlObservationLocationEntry, ...]
+    evidence_digest: str
+    task_id: str
+    candidate_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ControlAssessmentEntry:
+    control_id: str
+    disposition: str
+    observation_ids: tuple[str, ...]
+    candidate_ids: tuple[str, ...]
+    finding_ids: tuple[str, ...]
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -1142,6 +1227,146 @@ _MIGRATION_6: tuple[str, ...] = (
     """,
 )
 
+_MIGRATION_7_CONTROL_TABLES: tuple[str, ...] = (
+    """
+    CREATE TABLE scan_control_profiles (
+      scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+      profile_id TEXT NOT NULL,
+      applicable INTEGER NOT NULL CHECK (applicable IN (0,1)),
+      source_kind TEXT NOT NULL,
+      evidence_reference TEXT NOT NULL,
+      evidence_digest TEXT NOT NULL,
+      PRIMARY KEY (scan_id, profile_id)
+    )
+    """,
+    """
+    CREATE TABLE control_observations (
+      scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+      observation_id TEXT NOT NULL,
+      control_id TEXT,
+      kind TEXT NOT NULL CHECK (kind IN ('positive','violation','insufficient')),
+      accepted INTEGER NOT NULL CHECK (accepted IN (0,1)),
+      rejection_reason TEXT,
+      rationale TEXT NOT NULL,
+      locations_json TEXT NOT NULL,
+      evidence_digest TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      candidate_id TEXT,
+      created_at REAL NOT NULL,
+      PRIMARY KEY (scan_id, observation_id),
+      FOREIGN KEY(scan_id,candidate_id)
+        REFERENCES candidates(scan_id,candidate_id),
+      CHECK((accepted=1 AND control_id IS NOT NULL AND rejection_reason IS NULL)
+            OR (accepted=0 AND control_id IS NULL AND rejection_reason IS NOT NULL))
+    )
+    """,
+    """
+    CREATE TABLE scan_control_assessments (
+      scan_id TEXT NOT NULL REFERENCES scans(scan_id) ON DELETE CASCADE,
+      control_id TEXT NOT NULL,
+      disposition TEXT NOT NULL CHECK (disposition IN
+        ('met','violated','not_applicable','needs_follow_up','not_assessed')),
+      observation_ids_json TEXT NOT NULL,
+      candidate_ids_json TEXT NOT NULL,
+      finding_ids_json TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      PRIMARY KEY (scan_id, control_id)
+    )
+    """,
+    """
+    ALTER TABLE scan_progress
+    ADD COLUMN controls_total INTEGER NOT NULL DEFAULT 0
+      CHECK(controls_total >= 0)
+    """,
+    """
+    ALTER TABLE scan_progress
+    ADD COLUMN controls_assessed INTEGER NOT NULL DEFAULT 0
+      CHECK(controls_assessed >= 0)
+    """,
+    """
+    ALTER TABLE scan_progress
+    ADD COLUMN controls_violated INTEGER NOT NULL DEFAULT 0
+      CHECK(controls_violated >= 0)
+    """,
+    """
+    ALTER TABLE scan_progress
+    ADD COLUMN controls_follow_up INTEGER NOT NULL DEFAULT 0
+      CHECK(controls_follow_up >= 0)
+    """,
+    """
+    ALTER TABLE scan_progress
+    ADD COLUMN control_projection_recorded INTEGER NOT NULL DEFAULT 0
+      CHECK(control_projection_recorded IN (0,1))
+    """,
+    """
+    UPDATE scan_progress
+    SET controls_total=COALESCE(controls_total,0),
+        controls_assessed=COALESCE(controls_assessed,0),
+        controls_violated=COALESCE(controls_violated,0),
+        controls_follow_up=COALESCE(controls_follow_up,0),
+        control_projection_recorded=COALESCE(control_projection_recorded,0)
+    """,
+)
+
+_MIGRATION_7: tuple[str, ...] = (
+    *_MIGRATION_7_CONTROL_TABLES,
+    *(
+        f"""
+    CREATE TRIGGER terminal_{table}_no_{action.lower()}
+    BEFORE {action} ON {table}
+    WHEN EXISTS(
+      SELECT 1 FROM scans
+      WHERE scan_id={row_alias}.scan_id
+        AND status IN ('completed','completed_partial','failed','cancelled','interrupted')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'terminal scan ledger is immutable');
+    END
+    """
+        for table in (
+            "scan_control_profiles",
+            "control_observations",
+            "scan_control_assessments",
+        )
+        for action, row_alias in (
+            ("INSERT", "NEW"),
+            ("UPDATE", "OLD"),
+            ("DELETE", "OLD"),
+        )
+    ),
+    f"""
+    CREATE TRIGGER scan_contract_control_projection_guard
+    BEFORE UPDATE OF status ON scans
+    WHEN NEW.status IN ('completed','completed_partial')
+      AND json_type(NEW.recipe_json,'$.resources.controlCatalog') IS NOT NULL
+      AND (
+        COALESCE((SELECT control_projection_recorded FROM scan_progress
+                  WHERE scan_id=NEW.scan_id),0) <> 1
+        OR (SELECT COUNT(*) FROM scan_control_profiles
+            WHERE scan_id=NEW.scan_id) <> 8
+        OR EXISTS(
+             SELECT 1 FROM scan_control_profiles
+             WHERE scan_id=NEW.scan_id AND profile_id NOT IN
+               ('access-control','browser-session','data-privacy','file-exchange',
+                'high-risk-transaction','mobile-client','transport-security','web-api')
+           )
+        OR (SELECT COUNT(*) FROM scan_control_assessments
+            WHERE scan_id=NEW.scan_id) <> 110
+        OR (SELECT controls_total FROM scan_progress WHERE scan_id=NEW.scan_id)
+           <> (SELECT COUNT(*) FROM scan_control_assessments
+               WHERE scan_id=NEW.scan_id)
+        OR (NEW.status='completed' AND EXISTS(
+             SELECT 1 FROM scan_control_assessments
+             WHERE scan_id=NEW.scan_id AND disposition='needs_follow_up'
+               AND control_id NOT IN ({_FROZEN_MANUAL_CONTROL_SQL})
+           ))
+      )
+    BEGIN
+      SELECT RAISE(ABORT, 'control projection invariants are not satisfied');
+    END
+    """,
+)
+
 _MIGRATIONS: Final = (
     ("m1-active-ledger", _MIGRATION_1),
     ("m2-agent-ledger", _MIGRATION_2),
@@ -1149,6 +1374,7 @@ _MIGRATIONS: Final = (
     ("m4-executor-affinity", _MIGRATION_4),
     ("m5-authoritative-findings", _MIGRATION_5),
     ("m6-authoritative-model-usage", _MIGRATION_6),
+    ("m7-authoritative-control-coverage", _MIGRATION_7),
 )
 
 
@@ -1335,6 +1561,309 @@ class SQLiteScanRepository:
                 "SELECT MAX(version) AS version FROM schema_migrations"
             ).fetchone()
         return int(row["version"] or 0)
+
+    def record_control_profiles(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        entries: Sequence[ControlProfileEntry],
+        now: float,
+    ) -> bool:
+        """Persist one host-owned applicability snapshot under its active fence."""
+
+        normalized = tuple(
+            sorted(
+                (_control_profile_entry(item) for item in entries),
+                key=lambda item: item.profile_id,
+            )
+        )
+        if len({item.profile_id for item in normalized}) != len(normalized):
+            raise ValueError("control profile IDs must be unique")
+        if {item.profile_id for item in normalized} != set(CONTROL_PROFILES):
+            raise ValueError("control profile snapshot must contain every frozen profile")
+        with self._transaction(durable=True) as connection:
+            phase = self._control_holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase.THREAT_MODEL, ScanPhase.DISCOVERY),
+            )
+            if phase is None:
+                return False
+            existing = self._control_profiles_locked(connection, scan_id)
+            if existing:
+                if existing != normalized:
+                    raise RepositoryError("control profiles have a conflicting retry")
+                return True
+            connection.executemany(
+                """
+                INSERT INTO scan_control_profiles(
+                  scan_id,profile_id,applicable,source_kind,evidence_reference,evidence_digest
+                ) VALUES(?,?,?,?,?,?)
+                """,
+                (
+                    (
+                        scan_id,
+                        item.profile_id,
+                        int(item.applicable),
+                        item.source_kind,
+                        item.evidence_reference,
+                        item.evidence_digest,
+                    )
+                    for item in normalized
+                ),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="control.profiles_recorded",
+                phase=phase,
+                payload={"profilesTotal": len(normalized)},
+                now=now,
+            )
+            return True
+
+    def control_profiles(self, scan_id: str) -> tuple[ControlProfileEntry, ...]:
+        with self._connection() as connection:
+            return self._control_profiles_locked(connection, scan_id)
+
+    def record_control_observations(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        entries: Sequence[ControlObservationEntry],
+        now: float,
+    ) -> bool:
+        """Persist one sanitized observation set without raw model material."""
+
+        normalized = tuple(
+            sorted(
+                (_control_observation_entry(item) for item in entries),
+                key=lambda item: item.observation_id,
+            )
+        )
+        if len({item.observation_id for item in normalized}) != len(normalized):
+            raise ValueError("control observation IDs must be unique")
+        with self._transaction(durable=True) as connection:
+            phase = self._control_holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(
+                    ScanPhase.SEMGREP,
+                    ScanPhase.DISCOVERY,
+                    ScanPhase.CANONICALIZATION,
+                ),
+            )
+            if phase is None:
+                return False
+            existing = self._control_observations_locked(connection, scan_id)
+            marker = connection.execute(
+                """
+                SELECT 1 FROM scan_events
+                WHERE scan_id=? AND event_type='control.observations_recorded' LIMIT 1
+                """,
+                (scan_id,),
+            ).fetchone()
+            if marker is not None:
+                if existing != normalized:
+                    raise RepositoryError("control observations have a conflicting retry")
+                return True
+            if existing:
+                raise RepositoryError(
+                    "control observation rows exist without an accepted snapshot"
+                )
+            for item in normalized:
+                if item.accepted:
+                    self._verify_control_observation_locations_locked(
+                        connection, scan_id=scan_id, entry=item
+                    )
+                    if item.candidate_id is not None:
+                        candidate = connection.execute(
+                            """
+                            SELECT 1 FROM candidates
+                            WHERE scan_id=? AND candidate_id=?
+                            """,
+                            (scan_id, item.candidate_id),
+                        ).fetchone()
+                        if candidate is None:
+                            raise RepositoryError(
+                                "control observation references an unknown Candidate"
+                            )
+            connection.executemany(
+                """
+                INSERT INTO control_observations(
+                  scan_id,observation_id,control_id,kind,accepted,rejection_reason,
+                  rationale,locations_json,evidence_digest,task_id,candidate_id,created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    (
+                        scan_id,
+                        item.observation_id,
+                        item.control_id,
+                        item.kind,
+                        int(item.accepted),
+                        item.rejection_reason,
+                        item.rationale,
+                        _json(
+                            tuple(
+                                _control_location_mapping(location)
+                                for location in item.locations
+                            )
+                        ),
+                        item.evidence_digest,
+                        item.task_id,
+                        item.candidate_id,
+                        now,
+                    )
+                    for item in normalized
+                ),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="control.observations_recorded",
+                phase=phase,
+                payload={
+                    "accepted": sum(item.accepted for item in normalized),
+                    "rejected": sum(not item.accepted for item in normalized),
+                },
+                now=now,
+            )
+            return True
+
+    def control_observations(self, scan_id: str) -> tuple[ControlObservationEntry, ...]:
+        with self._connection() as connection:
+            return self._control_observations_locked(connection, scan_id)
+
+    def record_control_assessments(
+        self,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        entries: Sequence[ControlAssessmentEntry],
+        automatic_complete: bool,
+        now: float,
+    ) -> bool:
+        """Persist the exact host-projected Control ID set in one transaction."""
+
+        if type(automatic_complete) is not bool:
+            raise TypeError("automatic_complete must be boolean")
+        normalized = tuple(
+            sorted(
+                (_control_assessment_entry(item) for item in entries),
+                key=lambda item: item.control_id,
+            )
+        )
+        if len({item.control_id for item in normalized}) != len(normalized):
+            raise ValueError("control assessment IDs must be unique")
+        expected_complete = not any(
+            item.disposition == "needs_follow_up"
+            and item.control_id not in _frozen_manual_control_ids()
+            for item in normalized
+        )
+        if automatic_complete != expected_complete:
+            raise ValueError("automatic_complete disagrees with projected assessments")
+        with self._transaction(durable=True) as connection:
+            phase = self._control_holder_phase(
+                connection,
+                scan_id=scan_id,
+                lease_id=lease_id,
+                generation=generation,
+                now=now,
+                allowed_phases=(ScanPhase.COVERAGE, ScanPhase.FINALIZATION),
+            )
+            if phase is None:
+                return False
+            if self._scan_has_control_catalog_locked(
+                connection, scan_id=scan_id
+            ) and {item.control_id for item in normalized} != _frozen_control_ids():
+                raise RepositoryError(
+                    "control assessment projection must contain the exact frozen catalog"
+                )
+            existing = self._control_assessments_locked(connection, scan_id)
+            progress = connection.execute(
+                """
+                SELECT control_projection_recorded FROM scan_progress WHERE scan_id=?
+                """,
+                (scan_id,),
+            ).fetchone()
+            if progress is None:
+                raise RepositoryError("scan has no progress ledger")
+            if bool(progress["control_projection_recorded"]):
+                if existing != normalized:
+                    raise RepositoryError("control assessments have a conflicting retry")
+                return True
+            if existing:
+                raise RepositoryError(
+                    "control assessment rows exist without an accepted projection"
+                )
+            self._verify_control_assessment_references_locked(
+                connection, scan_id=scan_id, entries=normalized
+            )
+            connection.executemany(
+                """
+                INSERT INTO scan_control_assessments(
+                  scan_id,control_id,disposition,observation_ids_json,
+                  candidate_ids_json,finding_ids_json,reason
+                ) VALUES(?,?,?,?,?,?,?)
+                """,
+                (
+                    (
+                        scan_id,
+                        item.control_id,
+                        item.disposition,
+                        _json(item.observation_ids),
+                        _json(item.candidate_ids),
+                        _json(item.finding_ids),
+                        item.reason,
+                    )
+                    for item in normalized
+                ),
+            )
+            assessed = sum(item.disposition != "not_assessed" for item in normalized)
+            violated = sum(item.disposition == "violated" for item in normalized)
+            follow_up = sum(
+                item.disposition == "needs_follow_up" for item in normalized
+            )
+            connection.execute(
+                """
+                UPDATE scan_progress SET
+                  controls_total=?,controls_assessed=?,controls_violated=?,
+                  controls_follow_up=?,control_projection_recorded=1,updated_at=?
+                WHERE scan_id=?
+                """,
+                (len(normalized), assessed, violated, follow_up, now, scan_id),
+            )
+            self._append_event(
+                connection,
+                scan_id=scan_id,
+                event_type="control.assessments_recorded",
+                phase=phase,
+                payload={
+                    "controlsTotal": len(normalized),
+                    "controlsAssessed": assessed,
+                    "controlsViolated": violated,
+                    "controlsFollowUp": follow_up,
+                    "automaticComplete": automatic_complete,
+                },
+                now=now,
+            )
+            return True
+
+    def control_assessments(self, scan_id: str) -> tuple[ControlAssessmentEntry, ...]:
+        with self._connection() as connection:
+            return self._control_assessments_locked(connection, scan_id)
 
     def record_inventory(
         self,
@@ -2828,6 +3357,11 @@ class SQLiteScanRepository:
             "validations_total",
             "findings_total",
             "findings_projected",
+            "controls_total",
+            "controls_assessed",
+            "controls_violated",
+            "controls_follow_up",
+            "control_projection_recorded",
             "current_pass",
             "no_new_streak",
             "consecutive_errors",
@@ -4310,6 +4844,30 @@ class SQLiteScanRepository:
         return None if row is None else ScanPhase(row["phase"])
 
     @staticmethod
+    def _control_holder_phase(
+        connection: sqlite3.Connection,
+        *,
+        scan_id: str,
+        lease_id: str,
+        generation: int,
+        now: float,
+        allowed_phases: Sequence[ScanPhase],
+    ) -> ScanPhase | None:
+        row = connection.execute(
+            "SELECT status FROM scans WHERE scan_id=?", (scan_id,)
+        ).fetchone()
+        if row is not None and ScanStatus(row["status"]).is_terminal:
+            raise RepositoryError("terminal scan control ledger is immutable")
+        return SQLiteScanRepository._holder_phase(
+            connection,
+            scan_id=scan_id,
+            lease_id=lease_id,
+            generation=generation,
+            now=now,
+            allowed_phases=allowed_phases,
+        )
+
+    @staticmethod
     def _agent_task_locked(
         connection: sqlite3.Connection, *, scan_id: str, task_id: str
     ) -> sqlite3.Row | None:
@@ -4327,6 +4885,175 @@ class SQLiteScanRepository:
             "SELECT * FROM scan_files WHERE scan_id=? ORDER BY path", (scan_id,)
         ).fetchall()
         return tuple(_inventory_file_from_row(row) for row in rows)
+
+    @staticmethod
+    def _control_profiles_locked(
+        connection: sqlite3.Connection, scan_id: str
+    ) -> tuple[ControlProfileEntry, ...]:
+        rows = connection.execute(
+            """
+            SELECT * FROM scan_control_profiles
+            WHERE scan_id=? ORDER BY profile_id
+            """,
+            (scan_id,),
+        ).fetchall()
+        return tuple(_control_profile_from_row(row) for row in rows)
+
+    @staticmethod
+    def _control_observations_locked(
+        connection: sqlite3.Connection, scan_id: str
+    ) -> tuple[ControlObservationEntry, ...]:
+        rows = connection.execute(
+            """
+            SELECT * FROM control_observations
+            WHERE scan_id=? ORDER BY observation_id
+            """,
+            (scan_id,),
+        ).fetchall()
+        return tuple(_control_observation_from_row(row) for row in rows)
+
+    @staticmethod
+    def _control_assessments_locked(
+        connection: sqlite3.Connection, scan_id: str
+    ) -> tuple[ControlAssessmentEntry, ...]:
+        rows = connection.execute(
+            """
+            SELECT * FROM scan_control_assessments
+            WHERE scan_id=? ORDER BY control_id
+            """,
+            (scan_id,),
+        ).fetchall()
+        return tuple(_control_assessment_from_row(row) for row in rows)
+
+    @staticmethod
+    def _scan_has_control_catalog_locked(
+        connection: sqlite3.Connection, *, scan_id: str
+    ) -> bool:
+        row = connection.execute(
+            "SELECT recipe_json FROM scans WHERE scan_id=?", (scan_id,)
+        ).fetchone()
+        if row is None:
+            raise RepositoryError("control projection references an unknown scan")
+        recipe = json.loads(row["recipe_json"])
+        if not isinstance(recipe, dict):
+            raise RepositoryError("persisted scan recipe is not an object")
+        resources = recipe.get("resources")
+        return isinstance(resources, dict) and "controlCatalog" in resources
+
+    @staticmethod
+    def _verify_control_assessment_references_locked(
+        connection: sqlite3.Connection,
+        *,
+        scan_id: str,
+        entries: Sequence[ControlAssessmentEntry],
+    ) -> None:
+        observation_links = {
+            str(row["observation_id"]): (
+                str(row["control_id"]),
+                None if row["candidate_id"] is None else str(row["candidate_id"]),
+            )
+            for row in connection.execute(
+                """
+                SELECT observation_id,control_id,candidate_id FROM control_observations
+                WHERE scan_id=? AND accepted=1
+                """,
+                (scan_id,),
+            ).fetchall()
+        }
+        candidate_ids = {
+            str(row["candidate_id"])
+            for row in connection.execute(
+                "SELECT candidate_id FROM candidates WHERE scan_id=?", (scan_id,)
+            ).fetchall()
+        }
+        finding_links = {
+            str(row["finding_id"]): str(row["candidate_id"])
+            for row in connection.execute(
+                """
+                SELECT finding_id,candidate_id FROM finding_occurrences
+                WHERE scan_id=? AND finding_id IS NOT NULL
+                """,
+                (scan_id,),
+            ).fetchall()
+        }
+        progress = connection.execute(
+            "SELECT findings_projected FROM scan_progress WHERE scan_id=?", (scan_id,)
+        ).fetchone()
+        findings_projected = progress is not None and bool(progress["findings_projected"])
+        for entry in entries:
+            linked_candidates = set(entry.candidate_ids)
+            if any(
+                observation_links.get(observation_id, (None, None))[0]
+                != entry.control_id
+                for observation_id in entry.observation_ids
+            ):
+                raise RepositoryError(
+                    "control assessment references an unknown or rejected observation"
+                )
+            if any(
+                observation_links[observation_id][1] is not None
+                and observation_links[observation_id][1] not in linked_candidates
+                for observation_id in entry.observation_ids
+            ):
+                raise RepositoryError(
+                    "control assessment omits an observation-linked Candidate"
+                )
+            if not linked_candidates <= candidate_ids:
+                raise RepositoryError("control assessment references an unknown Candidate")
+            if entry.finding_ids and not findings_projected:
+                raise RepositoryError(
+                    "control assessment Finding references require a canonical projection"
+                )
+            if not set(entry.finding_ids) <= set(finding_links):
+                raise RepositoryError("control assessment references an unknown Finding")
+            # Finding occurrences are deliberately provisional until seal.  At this
+            # pre-seal write boundary, findings_projected=1 is the canonicality marker;
+            # v5's terminal guard requires seal to promote every occurrence to
+            # non-provisional in the same transaction as terminal status.
+            if any(
+                finding_links[finding_id] not in linked_candidates
+                for finding_id in entry.finding_ids
+            ):
+                raise RepositoryError(
+                    "control assessment omits a Finding-linked Candidate"
+                )
+
+    @staticmethod
+    def _verify_control_observation_locations_locked(
+        connection: sqlite3.Connection,
+        *,
+        scan_id: str,
+        entry: ControlObservationEntry,
+    ) -> None:
+        for location in entry.locations:
+            row = connection.execute(
+                """
+                SELECT file.digest AS file_digest,chunk.content_digest AS chunk_digest,
+                       chunk.symbol_id AS chunk_symbol_id
+                FROM scan_files AS file
+                JOIN file_chunks AS chunk
+                  ON chunk.scan_id=file.scan_id AND chunk.path=file.path
+                WHERE file.scan_id=? AND file.path=?
+                  AND chunk.start_line<=? AND chunk.end_line>=?
+                  AND (file.digest=? OR chunk.content_digest=?)
+                  AND (? IS NULL OR chunk.symbol_id=?)
+                LIMIT 1
+                """,
+                (
+                    scan_id,
+                    location.path,
+                    location.start_line,
+                    location.end_line,
+                    location.digest,
+                    location.digest,
+                    location.symbol_id,
+                    location.symbol_id,
+                ),
+            ).fetchone()
+            if row is None:
+                raise RepositoryError(
+                    "control observation location is outside canonical inventory evidence"
+                )
 
     @staticmethod
     def _file_chunks_locked(connection: sqlite3.Connection, scan_id: str) -> tuple[ChunkEntry, ...]:
@@ -5057,6 +5784,281 @@ def _finding_occurrence_from_row(row: sqlite3.Row) -> FindingOccurrenceRecord:
     )
 
 
+def _control_profile_entry(item: ControlProfileEntry) -> ControlProfileEntry:
+    if item.profile_id not in CONTROL_PROFILES:
+        raise ValueError("unknown control profile ID")
+    if type(item.applicable) is not bool:
+        raise TypeError("control profile applicable must be boolean")
+    if item.source_kind not in {
+        "operator_enabled",
+        "operator_disabled",
+        "deterministic_signal",
+        "model_advisory",
+        "not_detected",
+    }:
+        raise ValueError("unknown control profile source kind")
+    evidence_reference = _bounded_text(
+        "control profile evidence_reference", item.evidence_reference, maximum=1024
+    )
+    evidence_digest = require_sha256(item.evidence_digest)
+    return ControlProfileEntry(
+        item.profile_id,
+        item.applicable,
+        item.source_kind,
+        evidence_reference,
+        evidence_digest,
+    )
+
+
+def _control_profile_from_row(row: sqlite3.Row) -> ControlProfileEntry:
+    return ControlProfileEntry(
+        profile_id=str(row["profile_id"]),
+        applicable=bool(row["applicable"]),
+        source_kind=str(row["source_kind"]),
+        evidence_reference=str(row["evidence_reference"]),
+        evidence_digest=str(row["evidence_digest"]),
+    )
+
+
+def _control_location_mapping(item: ControlObservationLocationEntry) -> dict[str, Any]:
+    return {
+        "path": item.path,
+        "startLine": item.start_line,
+        "endLine": item.end_line,
+        "role": item.role,
+        "digest": item.digest,
+        "symbolId": item.symbol_id,
+    }
+
+
+def _control_observation_location_entry(
+    item: ControlObservationLocationEntry,
+) -> ControlObservationLocationEntry:
+    path = canonical_relative_path(item.path)
+    _require_positive_integer("control observation start_line", item.start_line)
+    _require_positive_integer("control observation end_line", item.end_line)
+    if item.end_line < item.start_line:
+        raise ValueError("control observation end_line must not precede start_line")
+    if item.role not in _CONTROL_OBSERVATION_ROLES:
+        raise ValueError("unknown control observation role")
+    digest = require_sha256(item.digest)
+    symbol_id = _optional_identifier("control observation symbol_id", item.symbol_id)
+    return ControlObservationLocationEntry(
+        path,
+        item.start_line,
+        item.end_line,
+        item.role,
+        digest,
+        symbol_id,
+    )
+
+
+def _control_observation_entry(item: ControlObservationEntry) -> ControlObservationEntry:
+    _require_identifier("control observation_id", item.observation_id)
+    if type(item.accepted) is not bool:
+        raise TypeError("control observation accepted must be boolean")
+    if item.kind not in {"positive", "violation", "insufficient"}:
+        raise ValueError("unknown control observation kind")
+    task_id = _bounded_text("control observation task_id", item.task_id, maximum=256)
+    _require_identifier("control observation task_id", task_id)
+    evidence_digest = require_sha256(item.evidence_digest)
+    candidate_id = _optional_identifier(
+        "control observation candidate_id", item.candidate_id
+    )
+    locations = tuple(
+        sorted(
+            (_control_observation_location_entry(location) for location in item.locations),
+            key=lambda location: (
+                location.path,
+                location.start_line,
+                location.end_line,
+                location.role,
+                location.digest,
+                location.symbol_id or "",
+            ),
+        )
+    )
+    if len(set(locations)) != len(locations):
+        raise ValueError("control observation locations must be unique")
+    if item.accepted:
+        if item.control_id not in _frozen_control_ids():
+            raise ValueError("accepted observation has an unknown Control ID")
+        if item.rejection_reason is not None:
+            raise ValueError("accepted observation cannot have a rejection reason")
+        if not item.observation_id.startswith("control-observation:"):
+            raise ValueError("accepted observation has an invalid observation ID")
+        rationale = _bounded_text(
+            "control observation rationale", item.rationale, maximum=2000
+        )
+        if item.kind != "insufficient" and not locations:
+            raise ValueError("positive and violation observations require evidence")
+        expected_digest = canonical_sha256(
+            [_control_location_mapping(location) for location in locations]
+        )
+        if evidence_digest != expected_digest:
+            raise ValueError("control observation evidence digest mismatch")
+        control_id = item.control_id
+        rejection_reason = None
+    else:
+        if item.control_id is not None:
+            raise ValueError("rejected observation cannot retain a supplied Control ID")
+        if item.candidate_id is not None or locations:
+            raise ValueError("rejected observation cannot retain evidence or Candidate data")
+        if item.kind != "insufficient":
+            raise ValueError("rejected observation kind must use the audit sentinel")
+        if not item.observation_id.startswith("control-rejection:"):
+            raise ValueError("rejected observation has an invalid audit ID")
+        if (
+            item.rejection_reason is None
+            or _CONTROL_REJECTION_REASON_PATTERN.fullmatch(item.rejection_reason) is None
+        ):
+            raise ValueError("rejected observation requires a canonical reason code")
+        if item.rationale != "rejected_model_observation":
+            raise ValueError("rejected observation rationale must be redacted")
+        rationale = item.rationale
+        control_id = None
+        rejection_reason = item.rejection_reason
+    return ControlObservationEntry(
+        item.observation_id,
+        control_id,
+        item.kind,
+        item.accepted,
+        rejection_reason,
+        rationale,
+        locations,
+        evidence_digest,
+        task_id,
+        candidate_id,
+    )
+
+
+def _control_observation_from_row(row: sqlite3.Row) -> ControlObservationEntry:
+    decoded = json.loads(row["locations_json"])
+    if not isinstance(decoded, list):
+        raise RepositoryError("persisted control locations are not an array")
+    locations: list[ControlObservationLocationEntry] = []
+    for value in decoded:
+        if not isinstance(value, dict) or set(value) != {
+            "path",
+            "startLine",
+            "endLine",
+            "role",
+            "digest",
+            "symbolId",
+        }:
+            raise RepositoryError("persisted control location is invalid")
+        locations.append(
+            ControlObservationLocationEntry(
+                path=str(value["path"]),
+                start_line=int(value["startLine"]),
+                end_line=int(value["endLine"]),
+                role=str(value["role"]),
+                digest=str(value["digest"]),
+                symbol_id=(None if value["symbolId"] is None else str(value["symbolId"])),
+            )
+        )
+    return ControlObservationEntry(
+        observation_id=str(row["observation_id"]),
+        control_id=(None if row["control_id"] is None else str(row["control_id"])),
+        kind=str(row["kind"]),
+        accepted=bool(row["accepted"]),
+        rejection_reason=(
+            None if row["rejection_reason"] is None else str(row["rejection_reason"])
+        ),
+        rationale=str(row["rationale"]),
+        locations=tuple(locations),
+        evidence_digest=str(row["evidence_digest"]),
+        task_id=str(row["task_id"]),
+        candidate_id=(None if row["candidate_id"] is None else str(row["candidate_id"])),
+    )
+
+
+@cache
+def _frozen_control_ids() -> frozenset[str]:
+    raw = json.loads(
+        resource_files("code_security.resources")
+        .joinpath("controls", "security-controls-v1.json")
+        .read_text(encoding="utf-8")
+    )
+    if not isinstance(raw, dict):
+        raise RepositoryError("bundled control catalog is not an object")
+    catalog = ControlCatalog.from_mapping(raw)
+    result = frozenset(catalog.by_id)
+    if len(result) != _FROZEN_CONTROL_COUNT:
+        raise RepositoryError("bundled control catalog count changed without a migration")
+    return result
+
+
+@cache
+def _frozen_manual_control_ids() -> frozenset[str]:
+    raw = json.loads(
+        resource_files("code_security.resources")
+        .joinpath("controls", "security-controls-v1.json")
+        .read_text(encoding="utf-8")
+    )
+    if not isinstance(raw, dict):
+        raise RepositoryError("bundled control catalog is not an object")
+    catalog = ControlCatalog.from_mapping(raw)
+    result = frozenset(
+        item.control_id
+        for item in catalog.controls
+        if item.assessment_mode is ControlAssessmentMode.MANUAL_EVIDENCE
+    )
+    if result != frozenset(_FROZEN_MANUAL_CONTROL_IDS):
+        raise RepositoryError("manual control set changed without a migration")
+    return result
+
+
+def _control_assessment_entry(item: ControlAssessmentEntry) -> ControlAssessmentEntry:
+    if item.control_id not in _frozen_control_ids():
+        raise ValueError("control assessment has an unknown Control ID")
+    if item.disposition not in {
+        "met",
+        "violated",
+        "not_applicable",
+        "needs_follow_up",
+        "not_assessed",
+    }:
+        raise ValueError("unknown control assessment disposition")
+    if (
+        item.disposition == "not_assessed"
+        and item.control_id not in _frozen_manual_control_ids()
+    ):
+        raise ValueError("not_assessed is restricted to manual evidence controls")
+    references: dict[str, tuple[str, ...]] = {}
+    for name, values in (
+        ("observation_ids", item.observation_ids),
+        ("candidate_ids", item.candidate_ids),
+        ("finding_ids", item.finding_ids),
+    ):
+        normalized = _canonical_text_tuple(name, values, sorted_unique=True)
+        for value in normalized:
+            _require_identifier(name, value)
+            if len(value) > 256:
+                raise ValueError(f"{name} identifier exceeds 256 characters")
+        references[name] = normalized
+    reason = _bounded_text("control assessment reason", item.reason, maximum=2000)
+    return ControlAssessmentEntry(
+        item.control_id,
+        item.disposition,
+        references["observation_ids"],
+        references["candidate_ids"],
+        references["finding_ids"],
+        reason,
+    )
+
+
+def _control_assessment_from_row(row: sqlite3.Row) -> ControlAssessmentEntry:
+    return ControlAssessmentEntry(
+        control_id=str(row["control_id"]),
+        disposition=str(row["disposition"]),
+        observation_ids=_text_tuple_from_json(row["observation_ids_json"]),
+        candidate_ids=_text_tuple_from_json(row["candidate_ids_json"]),
+        finding_ids=_text_tuple_from_json(row["finding_ids_json"]),
+        reason=str(row["reason"]),
+    )
+
+
 def _prefixed_digest(name: str, value: str, prefix: str) -> str:
     normalized = _required_text(name, value)
     actual_prefix, separator, digest = normalized.partition(":")
@@ -5486,6 +6488,13 @@ def _required_text(name: str, value: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be non-empty text")
     return value.strip()
+
+
+def _bounded_text(name: str, value: str, *, maximum: int) -> str:
+    normalized = _required_text(name, value)
+    if len(normalized) > maximum:
+        raise ValueError(f"{name} exceeds {maximum} characters")
+    return normalized
 
 
 def _optional_text(name: str, value: str | None) -> str | None:

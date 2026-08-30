@@ -23,6 +23,7 @@ from code_security.application.control_assessment import (
     ControlEvidenceLocation,
     ControlObservation,
     ControlObservationKind,
+    ControlObservationRejection,
     build_control_packs,
     canonicalize_control_observation_set,
 )
@@ -327,6 +328,14 @@ def test_unknown_control_and_wrong_digest_are_rejected(tmp_path: Path) -> None:
         "unknown_control_id",
         "evidence_digest_mismatch",
     ]
+    forged = result.rejected[0]
+    assert forged.control_id is None
+    assert forged.task_id == "control-pack-1"
+    assert forged.audit_id.startswith("control-rejection:")
+    assert len(forged.payload_digest) == 64
+    assert "MODEL-999" not in repr(forged)
+    with pytest.raises(TypeError):
+        ControlObservationRejection(0, "unknown_control_id")  # type: ignore[call-arg]
 
 
 def test_candidate_proposal_uses_existing_identity(tmp_path: Path) -> None:
