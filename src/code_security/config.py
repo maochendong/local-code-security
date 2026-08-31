@@ -255,17 +255,10 @@ class ModelProfile:
         if self.qualification not in {"experimental", "compatible", "benchmark_qualified"}:
             raise ConfigError(f"models.{self.name}.qualification is invalid")
         if self.qualification == "benchmark_qualified":
-            self.evaluation_identity()
-            if self.qualification_bundle is None:
-                raise ConfigError(
-                    f"models.{self.name}.qualification_bundle is required for benchmark_qualified"
-                )
-            if not self.qualification_bundle.exists():
-                raise ConfigError(
-                    f"models.{self.name}.qualification_bundle does not exist: "
-                    f"{self.qualification_bundle}"
-                )
-            self.evaluation_execution_profile()
+            raise ConfigError(
+                "qualification_issuer_unavailable: v0.1 cannot authorize "
+                f"models.{self.name} as benchmark_qualified"
+            )
         elif self.qualification_bundle is not None:
             raise ConfigError(
                 f"models.{self.name}.qualification_bundle is only valid with benchmark_qualified"

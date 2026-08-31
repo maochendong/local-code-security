@@ -22,6 +22,10 @@ from .control_scorer import (
 )
 from .control_suite import load_bundled_control_qualification_suite
 from .execution_attestation import TrustedExecutionAuthority
+from .execution_evidence import (
+    DiagnosticExecutionEvidenceError,
+    verify_diagnostic_execution_evidence,
+)
 from .protocol import (
     EvalProfile,
     EvalProtocolError,
@@ -31,8 +35,10 @@ from .protocol import (
 )
 from .qualification import BaselineState, QualificationAssessment, qualify_profile
 
-QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "qualification-receipt-v1"
-AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "aggregate-qualification-receipt-v2"
+QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "diagnostic-capability-receipt-v1"
+_LEGACY_QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "qualification-receipt-v1"
+AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "diagnostic-evaluation-receipt-v1"
+_LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION: Final = "aggregate-qualification-receipt-v2"
 AGGREGATE_QUALIFICATION_TRUST_BOUNDARY: Final = "local-content-addressed-bundle-store-v1"
 _CAPABILITY_PHASES: Final = (
     "discovery",
@@ -61,6 +67,7 @@ class VerifiedQualificationReceipt:
     bundle_id: str
     path: Path
     status: QualificationStatus
+    provisional_outcome: str
     candidate_bundle_id: str
     baseline_bundle_id: str
     benchmark_protocol_id: str
@@ -143,6 +150,7 @@ class VerifiedAggregateQualificationReceipt:
     bundle_id: str
     path: Path
     status: QualificationStatus
+    provisional_outcome: str
     reasons: tuple[str, ...]
     assessment: Mapping[str, Any]
     candidate_model_profile_digest: str
@@ -163,11 +171,7 @@ class VerifiedAggregateQualificationReceipt:
 
     @property
     def grants_benchmark_qualification(self) -> bool:
-        return (
-            self.authority_verified
-            and self.status is QualificationStatus.BENCHMARK_QUALIFIED
-            and (self.expires_at is None or datetime.now(UTC) <= self.expires_at)
-        )
+        return False
 
     def matches_model_profile(self, identity: Mapping[str, object] | str) -> bool:
         if isinstance(identity, str):
@@ -276,9 +280,8 @@ def verify_aggregate_qualification_receipt(
         bundle.documents["aggregate-qualification.json"],
         "aggregate qualification receipt",
     )
-    _exact_keys(
-        document,
-        {
+    schema_version = document.get("schemaVersion")
+    document_keys = {
             "schemaVersion",
             "status",
             "assessment",
@@ -298,14 +301,21 @@ def verify_aggregate_qualification_receipt(
             "matrixDigest",
             "authorityDigest",
             "runnerApprovals",
-        },
-        "aggregate qualification receipt",
-    )
-    if document.get("schemaVersion") != AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION:
+        }
+    if schema_version == AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION:
+        document_keys.add("provisionalOutcome")
+    elif schema_version != _LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION:
         raise QualificationReceiptError(
             "aggregate qualification receipt schemaVersion is unsupported"
         )
-    status = _status(document.get("status"), "aggregate qualification status")
+    _exact_keys(document, document_keys, "aggregate qualification receipt")
+    reported_status = _status(document.get("status"), "aggregate qualification status")
+    if schema_version == AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION:
+        if reported_status is not QualificationStatus.NOT_EVALUABLE:
+            raise QualificationReceiptError("diagnostic receipt status must be not_evaluable")
+        provisional_outcome = _provisional_outcome_value(document.get("provisionalOutcome"))
+    else:
+        provisional_outcome = _provisional_outcome(reported_status)
     authority_digest = _digest(
         document.get("authorityDigest"), "aggregate qualification authority digest"
     )
@@ -374,6 +384,7 @@ def verify_aggregate_qualification_receipt(
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
         authority_digest=authority_digest,
+        legacy=schema_version == _LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION,
     )
     if _canonical(document, "aggregate qualification receipt") != _canonical(
         expected_document, "reconstructed aggregate qualification receipt"
@@ -433,16 +444,12 @@ def verify_aggregate_qualification_receipt(
         raise QualificationReceiptError(
             "aggregate qualification verification time must be timezone-aware"
         )
-    if (
-        status is QualificationStatus.BENCHMARK_QUALIFIED
-        and expires_at is not None
-        and checked_at > expires_at
-    ):
-        raise QualificationReceiptError("aggregate qualification receipt expired")
+    del checked_at
     return VerifiedAggregateQualificationReceipt(
         bundle.bundle_id,
         bundle.path,
-        status,
+        QualificationStatus.NOT_EVALUABLE,
+        provisional_outcome,
         prepared.reasons,
         assessment,
         model_digest,
@@ -604,6 +611,19 @@ def _prepare_aggregate_evidence(
         aggregate_status = QualificationStatus.PROVISIONAL
     else:
         aggregate_status = QualificationStatus.BENCHMARK_QUALIFIED
+    cleanup_uncertain = any(
+        _bundle_cleanup_uncertain(bundle)
+        for bundle in (
+            scanner,
+            *(
+                bundle
+                for candidate, reference in evidence.capability_pairs
+                for bundle in (candidate, reference)
+            ),
+        )
+    )
+    if cleanup_uncertain:
+        aggregate_status = QualificationStatus.PROVISIONAL
     reasons = tuple(
         [
             _text(reason, "Scanner E2E assessment reason")
@@ -614,6 +634,7 @@ def _prepare_aggregate_evidence(
             for cell, assessment in ordered_assessments
             for reason in assessment.reasons
         ]
+        + (["diagnostic process cleanup was uncertain"] if cleanup_uncertain else [])
     )
     assessment_document: Mapping[str, Any] = {
         "status": aggregate_status.value,
@@ -653,10 +674,17 @@ def _aggregate_document(
     evaluated_at: datetime,
     bootstrap_iterations: int,
     authority_digest: str,
+    legacy: bool = False,
 ) -> dict[str, object]:
-    return {
-        "schemaVersion": AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION,
-        "status": prepared.status.value,
+    document: dict[str, object] = {
+        "schemaVersion": (
+            _LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION
+            if legacy
+            else AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION
+        ),
+        "status": (
+            prepared.status.value if legacy else QualificationStatus.NOT_EVALUABLE.value
+        ),
         "assessment": prepared.assessment,
         "candidateModelProfileDigest": prepared.model_profile_digest,
         "referenceModelProfileDigest": prepared.reference_model_profile_digest,
@@ -678,6 +706,28 @@ def _aggregate_document(
         "authorityDigest": _digest(authority_digest, "aggregate qualification authority digest"),
         "runnerApprovals": [dict(row) for row in prepared.runner_approvals],
     }
+    if not legacy:
+        document["provisionalOutcome"] = _provisional_outcome(prepared.status)
+    return document
+
+
+def _provisional_outcome(status: QualificationStatus) -> str:
+    if status is QualificationStatus.BENCHMARK_QUALIFIED:
+        return "pass"
+    if status is QualificationStatus.NOT_QUALIFIED:
+        return "fail"
+    return "incomplete"
+
+
+def _provisional_outcome_value(value: object) -> str:
+    if not isinstance(value, str) or value not in {"pass", "fail", "incomplete"}:
+        raise QualificationReceiptError("diagnostic provisionalOutcome is invalid")
+    return value
+
+
+def _bundle_cleanup_uncertain(bundle: VerifiedEvalBundle) -> bool:
+    run_results = bundle.documents.get("run-results.json")
+    return isinstance(run_results, Mapping) and run_results.get("cleanupStatus") == "uncertain"
 
 
 def _aggregate_execution_approvals(
@@ -817,8 +867,22 @@ def _validate_required_tracks(value: object) -> tuple[str, ...]:
     return _REQUIRED_TRACK_NAMES
 
 
+def _require_diagnostic_execution_evidence(
+    bundle: VerifiedEvalBundle,
+    *,
+    context: str,
+) -> None:
+    try:
+        verify_diagnostic_execution_evidence(bundle)
+    except DiagnosticExecutionEvidenceError as exc:
+        raise QualificationReceiptError(
+            f"{context} diagnostic execution evidence is invalid: {exc}"
+        ) from exc
+
+
 def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
     results = _bundle_document(bundle, "run-results.json")
+    _require_diagnostic_execution_evidence(bundle, context="Scanner E2E")
     declared_score, declared_trial_scores = _control_metrics_evidence(
         results,
         context="Scanner E2E",
@@ -923,12 +987,6 @@ def _scanner_assessment(bundle: VerifiedEvalBundle) -> Mapping[str, Any]:
         reasons = (
             *reasons,
             "Scanner E2E control effectiveness absolute gates failed",
-        )
-    if not evidence.authorizing_provenance:
-        derived_passed = False
-        reasons = (
-            *reasons,
-            "Scanner E2E control evidence provenance is non-authorizing",
         )
     return {
         "status": (
@@ -1336,12 +1394,20 @@ def _qualify_capability_pair(
         raise QualificationReceiptError("capability qualification must disable analyzer injection")
 
     run_results = _bundle_document(candidate, "run-results.json")
+    _require_diagnostic_execution_evidence(
+        candidate,
+        context="candidate capability",
+    )
     _require_capability_task_evidence(
         candidate,
         run_results,
         context="candidate capability",
     )
     reference_run_results = _bundle_document(reference, "run-results.json")
+    _require_diagnostic_execution_evidence(
+        reference,
+        context="reference capability",
+    )
     _require_capability_task_evidence(
         reference,
         reference_run_results,
@@ -1354,7 +1420,6 @@ def _qualify_capability_pair(
     control_trial_scores: Mapping[str, ControlAggregateScore] = {}
     reference_control_score: ControlAggregateScore | None = None
     reference_control_trial_scores: Mapping[str, ControlAggregateScore] = {}
-    control_provenance_authorizing = True
     if candidate_profile.phase == "control_assessment":
         control_context = (
             f"candidate capability cell {(candidate_profile.track, candidate_profile.phase, tier)}"
@@ -1395,9 +1460,6 @@ def _qualify_capability_pair(
         reference_control_trial_scores = {
             trial.trial_id: trial.score for trial in reference_evidence.trials
         }
-        control_provenance_authorizing = (
-            candidate_evidence.authorizing_provenance and reference_evidence.authorizing_provenance
-        )
     if candidate_profile.mode == "agentic":
         _require_zero_agentic_policy(candidate)
 
@@ -1457,7 +1519,6 @@ def _qualify_capability_pair(
         absolute_gates_passed=(
             absolute_gates
             and (control_score is None or control_score.absolute_gates_pass())
-            and control_provenance_authorizing
         ),
         baseline=BaselineState(
             bundle_id=reference.bundle_id,
@@ -1474,18 +1535,14 @@ def _qualify_capability_pair(
     )
     if (
         control_score is not None
-        and (not control_score.absolute_gates_pass() or not control_provenance_authorizing)
+        and not control_score.absolute_gates_pass()
         and assessment.status is QualificationStatus.NOT_QUALIFIED
     ):
         assessment = QualificationAssessment(
             assessment.status,
             (
                 *assessment.reasons,
-                (
-                    "control assessment evidence provenance is non-authorizing"
-                    if not control_provenance_authorizing
-                    else "control assessment absolute gates failed"
-                ),
+                "control assessment absolute gates failed",
             ),
             assessment.summaries,
             assessment.comparisons,
@@ -1868,7 +1925,8 @@ def seal_qualification_receipt(
         "schemaVersion": QUALIFICATION_RECEIPT_SCHEMA_VERSION,
         "scope": "capability_cell",
         "authorizesModelProfile": False,
-        "status": assessment.status.value,
+        "status": QualificationStatus.NOT_EVALUABLE.value,
+        "provisionalOutcome": _provisional_outcome(assessment.status),
         "candidateBundleId": candidate.bundle_id,
         "baselineBundleId": baseline.bundle_id,
         "benchmarkProtocolId": protocol_id,
@@ -1899,9 +1957,8 @@ def verify_qualification_receipt(path: Path) -> VerifiedQualificationReceipt:
     if not isinstance(raw_document, Mapping):
         raise QualificationReceiptError("qualification.json must contain an object")
     document = cast(Mapping[str, Any], raw_document)
-    _exact_keys(
-        document,
-        {
+    schema_version = document.get("schemaVersion")
+    document_keys = {
             "schemaVersion",
             "scope",
             "authorizesModelProfile",
@@ -1912,11 +1969,12 @@ def verify_qualification_receipt(path: Path) -> VerifiedQualificationReceipt:
             "candidateModelProfileDigest",
             "evaluatedAt",
             "assessment",
-        },
-        "qualification receipt",
-    )
-    if document.get("schemaVersion") != QUALIFICATION_RECEIPT_SCHEMA_VERSION:
+        }
+    if schema_version == QUALIFICATION_RECEIPT_SCHEMA_VERSION:
+        document_keys.add("provisionalOutcome")
+    elif schema_version != _LEGACY_QUALIFICATION_RECEIPT_SCHEMA_VERSION:
         raise QualificationReceiptError("qualification receipt schemaVersion is unsupported")
+    _exact_keys(document, document_keys, "qualification receipt")
     if (
         document.get("scope") != "capability_cell"
         or document.get("authorizesModelProfile") is not False
@@ -1924,7 +1982,13 @@ def verify_qualification_receipt(path: Path) -> VerifiedQualificationReceipt:
         raise QualificationReceiptError(
             "single comparison receipt must be non-authorizing capability_cell evidence"
         )
-    status = _status(document.get("status"), "qualification receipt status")
+    reported_status = _status(document.get("status"), "qualification receipt status")
+    if schema_version == QUALIFICATION_RECEIPT_SCHEMA_VERSION:
+        if reported_status is not QualificationStatus.NOT_EVALUABLE:
+            raise QualificationReceiptError("diagnostic receipt status must be not_evaluable")
+        provisional_outcome = _provisional_outcome_value(document.get("provisionalOutcome"))
+    else:
+        provisional_outcome = _provisional_outcome(reported_status)
     candidate_bundle_id = _digest(document.get("candidateBundleId"), "candidate bundle ID")
     baseline_bundle_id = _digest(document.get("baselineBundleId"), "baseline bundle ID")
     protocol_id = _digest(document.get("benchmarkProtocolId"), "qualification benchmarkProtocolId")
@@ -1955,11 +2019,17 @@ def verify_qualification_receipt(path: Path) -> VerifiedQualificationReceipt:
     if not isinstance(raw_assessment, Mapping):
         raise QualificationReceiptError("qualification assessment must be an object")
     assessment = cast(Mapping[str, Any], raw_assessment)
-    _validate_assessment(assessment, status)
+    assessment_status = _status(assessment.get("status"), "assessment status")
+    _validate_assessment(assessment, assessment_status)
+    if provisional_outcome != _provisional_outcome(assessment_status):
+        raise QualificationReceiptError(
+            "diagnostic provisionalOutcome does not match its assessment"
+        )
     return VerifiedQualificationReceipt(
         bundle.bundle_id,
         bundle.path,
-        status,
+        QualificationStatus.NOT_EVALUABLE,
+        provisional_outcome,
         candidate_bundle_id,
         baseline_bundle_id,
         protocol_id,

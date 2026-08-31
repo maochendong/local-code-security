@@ -138,7 +138,8 @@ def test_sealed_qualification_receipt_matches_only_exact_model_identity(
     )
     verified = verify_qualification_receipt(receipt.path)
 
-    assert verified.status is QualificationStatus.BENCHMARK_QUALIFIED
+    assert verified.status is QualificationStatus.NOT_EVALUABLE
+    assert verified.provisional_outcome == "pass"
     assert verified.scope == "capability_cell"
     assert verified.authorizes_model_profile is False
     # A phase/tier comparison is diagnostic evidence only.  It cannot authorize
@@ -267,7 +268,7 @@ def test_receipt_detects_tamper_and_never_overwrites_same_history(
         verify_qualification_receipt(receipt.path)
 
 
-def test_complete_aggregate_receipt_is_the_only_model_authorization(
+def test_public_perfect_aggregate_is_provisional_and_never_authorizes(
     tmp_path: Path,
 ) -> None:
     identity = {
@@ -296,8 +297,11 @@ def test_complete_aggregate_receipt_is_the_only_model_authorization(
         receipt.path, trusted_authority=suite.trusted_authority
     )
 
-    assert verified.grants_benchmark_qualification is True
-    assert verified.grants_benchmark_for(identity, verified.execution_profile)
+    assert verified.status is QualificationStatus.NOT_EVALUABLE
+    assert verified.provisional_outcome == "pass"
+    assert verified.authority_verified is True  # integrity inspection only
+    assert verified.grants_benchmark_qualification is False
+    assert not verified.grants_benchmark_for(identity, verified.execution_profile)
     assert verified.required_tracks == (
         "scanner-e2e",
         "model-capability-core",
@@ -372,8 +376,8 @@ def test_perfect_fake_matrix_cannot_choose_its_own_authority_or_survive_rotation
         trusted_authority=suite.trusted_authority,
         bootstrap_iterations=100,
     )
-    assert receipt.status is QualificationStatus.NOT_QUALIFIED
-    assert any("provenance" in reason for reason in receipt.reasons)
+    assert receipt.status is QualificationStatus.NOT_EVALUABLE
+    assert receipt.provisional_outcome == "pass"
     assert receipt.grants_benchmark_qualification is False
     assert (
         verify_aggregate_qualification_receipt(receipt.path).grants_benchmark_qualification is False
@@ -422,7 +426,7 @@ def test_aggregate_rejects_one_bundle_from_a_different_local_authority(
                     32_768,
                 )
             },
-            "task evidence must not be empty",
+            "execution evidence contains an unknown task",
         ),
     ),
 )
@@ -569,7 +573,8 @@ def test_aggregate_seals_scanner_gate_failure_as_not_qualified(
     verified = verify_aggregate_qualification_receipt(
         receipt.path, trusted_authority=suite.trusted_authority
     )
-    assert verified.status is QualificationStatus.NOT_QUALIFIED
+    assert verified.status is QualificationStatus.NOT_EVALUABLE
+    assert verified.provisional_outcome == "fail"
     assert verified.grants_benchmark_qualification is False
     assert any("Scanner E2E" in reason for reason in verified.reasons)
 
@@ -605,7 +610,8 @@ def test_aggregate_recomputes_scanner_control_gate_instead_of_trusting_pass_bool
     verified = verify_aggregate_qualification_receipt(
         receipt.path, trusted_authority=suite.trusted_authority
     )
-    assert verified.status is QualificationStatus.NOT_QUALIFIED
+    assert verified.status is QualificationStatus.NOT_EVALUABLE
+    assert verified.provisional_outcome == "fail"
     assert not verified.grants_benchmark_qualification
     assert any("control" in reason.lower() for reason in verified.reasons)
 
@@ -644,7 +650,8 @@ def test_aggregate_recomputes_control_capability_absolute_gate(
     verified = verify_aggregate_qualification_receipt(
         receipt.path, trusted_authority=suite.trusted_authority
     )
-    assert verified.status is QualificationStatus.NOT_QUALIFIED
+    assert verified.status is QualificationStatus.NOT_EVALUABLE
+    assert verified.provisional_outcome == "fail"
     assert any("control" in reason.lower() for reason in verified.reasons)
 
 
@@ -741,11 +748,11 @@ def test_receipt_rejects_resealed_control_packet_digest_not_in_trust_root(
 
 
 @pytest.mark.parametrize(
-    ("suite_change", "expected_status", "reason_fragment"),
+    ("suite_change", "expected_provisional_outcome", "reason_fragment"),
     (
         (
             {"metric_failure_cell": ("model-capability-core", "validation", 49_152)},
-            QualificationStatus.NOT_QUALIFIED,
+            "fail",
             "non-inferiority margin",
         ),
         (
@@ -756,7 +763,7 @@ def test_receipt_rejects_resealed_control_packet_digest_not_in_trust_root(
                     65_536,
                 )
             },
-            QualificationStatus.PROVISIONAL,
+            "incomplete",
             "required sample size",
         ),
     ),
@@ -764,7 +771,7 @@ def test_receipt_rejects_resealed_control_packet_digest_not_in_trust_root(
 def test_aggregate_seals_capability_quality_and_power_results(
     tmp_path: Path,
     suite_change: dict[str, object],
-    expected_status: QualificationStatus,
+    expected_provisional_outcome: str,
     reason_fragment: str,
 ) -> None:
     identity = {
@@ -792,12 +799,19 @@ def test_aggregate_seals_capability_quality_and_power_results(
     verified = verify_aggregate_qualification_receipt(
         receipt.path, trusted_authority=suite.trusted_authority
     )
-    assert verified.status is expected_status
+    assert verified.status is QualificationStatus.NOT_EVALUABLE
+    assert verified.provisional_outcome == expected_provisional_outcome
     assert verified.grants_benchmark_qualification is False
     assert any(reason_fragment in reason for reason in verified.reasons)
     cell_assessments = verified.assessment["capabilityCells"]
     assert isinstance(cell_assessments, list)
-    assert any(cell["assessment"]["status"] == expected_status.value for cell in cell_assessments)
+    expected_cell_status = (
+        "not_qualified" if expected_provisional_outcome == "fail" else "provisional"
+    )
+    assert any(
+        cell["assessment"]["status"] == expected_cell_status
+        for cell in cell_assessments
+    )
 
 
 @pytest.mark.parametrize("pair_index", (0, 3, -1))
@@ -839,7 +853,7 @@ def test_aggregate_verifier_rechecks_all_local_source_bundles(
         )
 
 
-def test_aggregate_receipt_expires_against_current_time_not_evaluation_time(
+def test_diagnostic_aggregate_retains_expiry_metadata_without_ever_authorizing(
     tmp_path: Path,
 ) -> None:
     identity = {
@@ -867,14 +881,16 @@ def test_aggregate_receipt_expires_against_current_time_not_evaluation_time(
     )
 
     assert receipt.expires_at == datetime(2026, 9, 28, tzinfo=UTC)
-    assert verify_aggregate_qualification_receipt(
+    at_expiry = verify_aggregate_qualification_receipt(
         receipt.path,
         now=datetime(2026, 9, 28, tzinfo=UTC),
         trusted_authority=suite.trusted_authority,
-    ).grants_benchmark_qualification
-    with pytest.raises(QualificationReceiptError, match="expired"):
-        verify_aggregate_qualification_receipt(
-            receipt.path,
-            now=datetime(2026, 9, 28, 0, 0, 1, tzinfo=UTC),
-            trusted_authority=suite.trusted_authority,
-        )
+    )
+    after_expiry = verify_aggregate_qualification_receipt(
+        receipt.path,
+        now=datetime(2026, 9, 28, 0, 0, 1, tzinfo=UTC),
+        trusted_authority=suite.trusted_authority,
+    )
+    assert at_expiry.grants_benchmark_qualification is False
+    assert after_expiry.grants_benchmark_qualification is False
+    assert after_expiry.expires_at == datetime(2026, 9, 28, tzinfo=UTC)

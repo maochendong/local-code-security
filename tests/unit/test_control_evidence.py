@@ -129,7 +129,7 @@ def _capability_evidence() -> dict[str, object]:
 def test_control_evidence_recomputes_every_fixture_and_denominator() -> None:
     evidence = ControlEvidenceSet.from_mapping(_scanner_evidence())
 
-    assert evidence.authorizing_provenance is True
+    assert evidence.authorizing_provenance is False
     assert len(evidence.trials) == 3
     assert all(len(trial.rows) == 24 for trial in evidence.trials)
     assert evidence.score.violation_false_negatives == 0

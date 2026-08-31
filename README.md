@@ -38,12 +38,11 @@ Deep Scan 与公共 MCP：
   不是领域约束；
 - 每个 MCP session 共享一个 Coordinator，EOF/SIGTERM 会清理该 session 拥有的排队或运行任务。
 
-离线实现与 Fake-backend conformance 已具备；真实模型资格（DeepSeek-v4-flash sealed
-baseline 非劣检验）仍需要真实 endpoint、精确的模型 artifact/revision/quantization、
-tokenizer 与 chat-template digest、硬件/运行时元数据、冻结评测输入、预注册 power 证据，
-以及独立 canary 观测后批准的 reference bundle。
-未满足这些外部条件时状态必须保持 `experimental` / `compatible` / `not_evaluable`，不能标记
-`benchmark_qualified`。
+离线实现与 Fake-backend conformance 已具备。v0.1 的本地 corpus、gold、runner 和适配器都在
+同一用户信任域内，因此只能生成 sealed diagnostic evidence：receipt 固定
+`status=not_evaluable`、另列 `provisionalOutcome`，且永远不能标记
+`benchmark_qualified`。未来只有持有私有 holdout、使用独立 broker/OS keystore issuer 的外部
+资格系统才可解除该门禁；v0.1 尚未提供该 issuer。
 
 ## 快速开始
 
@@ -100,9 +99,9 @@ Finding occurrence 投影；只有二者精确一致时才返回明确标记为�
 ## 本地模型配置
 
 [`config.example.toml`](config.example.toml) 包含 Qwen3 8B 与 DeepSeek 本地 Profile。
-默认采用保守 Token 估算，因此资格状态必须保持 `experimental`。发布级 Profile 应改用显式
-`tokenizer.json + sha256`，并在固定 32K/48K/64K 预算、三个 trial 下与相同协议的
-DeepSeek-v4-flash sealed baseline 做非劣检验。只有通过该门禁才能标记
+默认采用保守 Token 估算，因此资格状态必须保持 `experimental`。显式
+`tokenizer.json + sha256`、固定 32K/48K/64K 预算和三个 trial 可产生可审计的本地质量诊断，
+但 v0.1 没有外部 qualification issuer，任何本地 DeepSeek/Qwen 结果都不能标记
 `benchmark_qualified`。
 
 模型内容和仓库内容都按不可信数据处理。扫描器不自动下载 tokenizer，不把源码、原始 Prompt、

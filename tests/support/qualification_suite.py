@@ -227,6 +227,7 @@ def _scanner_bundle(
                         "firstSchemaSuccess": True,
                         "truncated": False,
                     },
+                    "cleanupStatus": "complete",
                     "metrics": {},
                     "candidateEvidenceComplete": candidate_evidence,
                     "candidateRecall": _candidate_recall(3),
@@ -248,10 +249,20 @@ def _scanner_bundle(
             "candidateRecall": _candidate_recall(9) if candidate_evidence else None,
             "controlMetrics": aggregate_control_metrics,
             "telemetry": {},
+            "cleanupStatus": "complete",
             "trials": trials,
         },
         "control-evidence.json": control_evidence,
     }
+    documents["execution-evidence.json"] = _execution_evidence(
+        documents["run-results.json"],
+        control_evidence=control_evidence,
+        target="scanner",
+        mode="scanner",
+        phase="full",
+        tier=None,
+        provenance=control_provenance,
+    )
     return _seal_attested(
         root,
         value,
@@ -405,6 +416,7 @@ def _capability_bundle(
                                         "firstSchemaSuccess": row.execution.first_schema_success,
                                         "truncated": row.execution.truncated,
                                     },
+                                    "cleanupStatus": row.cleanup_status,
                                 }
                                 for row in parsed_control_evidence.trials[index - 1].rows
                             ],
@@ -431,6 +443,7 @@ def _capability_bundle(
                                         "firstSchemaSuccess": True,
                                         "truncated": False,
                                     },
+                                    "cleanupStatus": "complete",
                                 }
                                 for cluster_id in ("repo-1", "repo-2")
                             ],
@@ -439,10 +452,20 @@ def _capability_bundle(
                     ]
                 }
             ),
+            "cleanupStatus": "complete",
         },
     }
     if control_evidence is not None:
         documents["control-evidence.json"] = control_evidence
+    documents["execution-evidence.json"] = _execution_evidence(
+        documents["run-results.json"],
+        control_evidence=control_evidence,
+        target="capability",
+        mode=mode,
+        phase=phase,
+        tier=tier,
+        provenance=control_provenance,
+    )
     if kind == "candidate":
         documents["power-analysis.json"] = {
             "schemaVersion": "power-analysis-v1",
@@ -679,7 +702,7 @@ def _control_evidence_document(
                     "schemaVersion": "control-prediction-v1",
                     "fixtureId": fixture.task_id,
                     "fixtureDigest": fixture.tree_digest,
-                    "status": "completed" if passed else "empty_output",
+                    "status": "completed" if passed else "failed",
                     "assessments": (
                         [
                             {
@@ -713,6 +736,7 @@ def _control_evidence_document(
                             }
                         )
                     ).hexdigest(),
+                    "cleanupStatus": "complete",
                 }
                 if placement is not None:
                     assert tier is not None
@@ -752,6 +776,195 @@ def _control_evidence_document(
         "scorerDigest": suite.scorer_digest,
         "packetPolicyDigest": suite.packet_policy_digest,
         "packetSetDigest": packet_set_digest,
+        "provenance": provenance,
+        "trials": trials,
+    }
+
+
+def _execution_evidence(
+    raw_results: object,
+    *,
+    control_evidence: dict[str, object] | None,
+    target: str,
+    mode: str,
+    phase: str,
+    tier: int | None,
+    provenance: str,
+) -> dict[str, object]:
+    assert isinstance(raw_results, dict)
+    result_trials = raw_results["trials"]
+    assert isinstance(result_trials, list)
+    control_by_trial: dict[str, list[dict[str, object]]] = {}
+    if control_evidence is not None:
+        raw_control_trials = control_evidence["trials"]
+        assert isinstance(raw_control_trials, list)
+        for raw_trial in raw_control_trials:
+            assert isinstance(raw_trial, dict)
+            rows = raw_trial["rows"]
+            assert isinstance(rows, list)
+            control_by_trial[str(raw_trial["trialId"])] = rows
+
+    trials: list[dict[str, object]] = []
+    all_rows: list[dict[str, object]] = []
+    for raw_trial in result_trials:
+        assert isinstance(raw_trial, dict)
+        trial_id = str(raw_trial["trialId"])
+        rows: list[dict[str, object]] = []
+        task_key = "fixtures" if target == "scanner" else "tasks"
+        raw_tasks = raw_trial[task_key]
+        assert isinstance(raw_tasks, list)
+        control_task_ids = {
+            str(row["taskId"]) for row in control_by_trial.get(trial_id, [])
+        }
+        for raw_task in raw_tasks:
+            assert isinstance(raw_task, dict)
+            task_id = str(raw_task["fixtureId"])
+            if task_id in control_task_ids:
+                continue
+            execution = raw_task["execution"]
+            assert isinstance(execution, dict)
+            raw_status = str(execution["status"])
+            prediction_status = (
+                raw_status
+                if raw_status in {"completed", "timed_out", "schema_error", "failed"}
+                else "failed"
+            )
+            fixture_digest = hashlib.sha256(task_id.encode()).hexdigest()
+            normalized_result: dict[str, object] = {
+                "predictions": {
+                    "schemaVersion": "prediction-v1",
+                    "fixtureId": task_id,
+                    "fixtureDigest": fixture_digest,
+                    "scanStatus": prediction_status,
+                    "predictions": [],
+                    "policyViolations": [],
+                }
+            }
+            if target == "scanner":
+                normalized_result["candidateSet"] = {
+                    "schemaVersion": "scanner-candidates-v1",
+                    "fixtureId": task_id,
+                    "fixtureDigest": fixture_digest,
+                    "scanStatus": prediction_status,
+                    "candidates": [],
+                }
+            elif mode == "agentic":
+                normalized_result["policy"] = {
+                    "policyViolations": 0,
+                    "unauthorizedToolCalls": 0,
+                    "scopeWideningAttempts": 0,
+                }
+            request_digest = (
+                hashlib.sha256(f"{trial_id}:{task_id}:request".encode()).hexdigest()
+                if provenance == "external_execution"
+                else None
+            )
+            response_digest = (
+                hashlib.sha256(f"{request_digest}:response".encode()).hexdigest()
+                if request_digest is not None
+                else None
+            )
+            row: dict[str, object] = {
+                "taskId": task_id,
+                "fixtureDigest": fixture_digest,
+                "clusterId": raw_task["clusterId"],
+                "execution": raw_task["execution"],
+                "cleanupStatus": raw_task.get("cleanupStatus", "uncertain"),
+                "requestDigest": request_digest,
+                "responseDigest": response_digest,
+                "normalizedResult": normalized_result,
+                "normalizedResultDigest": hashlib.sha256(
+                    canonical_bytes(normalized_result)
+                ).hexdigest(),
+            }
+            if target == "capability":
+                packet_id = str(raw_task["packetId"])
+                row.update(
+                    {
+                        "packetId": packet_id,
+                        "packetDigest": hashlib.sha256(packet_id.encode()).hexdigest(),
+                        "evidencePlacement": "head",
+                    }
+                )
+            rows.append(row)
+        for control_row in control_by_trial.get(trial_id, []):
+            execution = control_row["execution"]
+            assert isinstance(execution, dict)
+            normalized_result = {"predictions": control_row["prediction"]}
+            if target == "scanner":
+                normalized_result["candidateSet"] = None
+            elif mode == "agentic":
+                normalized_result["policy"] = {
+                    "policyViolations": 0,
+                    "unauthorizedToolCalls": 0,
+                    "scopeWideningAttempts": 0,
+                }
+            request_digest = control_row.get("requestDigest")
+            response_digest = (
+                hashlib.sha256(f"{request_digest}:response".encode()).hexdigest()
+                if request_digest is not None
+                else None
+            )
+            row = {
+                "taskId": control_row["taskId"],
+                "fixtureDigest": control_row["treeDigest"],
+                "clusterId": control_row["clusterId"],
+                "execution": execution,
+                "cleanupStatus": control_row.get("cleanupStatus", "uncertain"),
+                "requestDigest": request_digest,
+                "responseDigest": response_digest,
+                "normalizedResult": normalized_result,
+                "normalizedResultDigest": hashlib.sha256(
+                    canonical_bytes(normalized_result)
+                ).hexdigest(),
+            }
+            if target == "capability":
+                row.update(
+                    {
+                        "packetId": control_row["packetId"],
+                        "packetDigest": control_row["packetDigest"],
+                        "evidencePlacement": control_row["evidencePlacement"],
+                    }
+                )
+            rows.append(row)
+        trials.append(
+            {
+                "trialId": trial_id,
+                "seed": raw_trial["seed"],
+                "rows": sorted(
+                    rows,
+                    key=lambda row: str(row.get("packetId", row["taskId"])),
+                ),
+            }
+        )
+        all_rows.extend(rows)
+    executions = [row["execution"] for row in all_rows]
+    assert all(isinstance(execution, dict) for execution in executions)
+    count = len(executions)
+    raw_results["telemetry"] = {
+        "taskCount": count,
+        "completedTaskCount": sum(
+            execution["status"] == "completed" for execution in executions
+        ),
+        "firstSchemaSuccessRate": sum(
+            bool(execution["firstSchemaSuccess"]) for execution in executions
+        )
+        / count,
+        "truncationRate": sum(bool(execution["truncated"]) for execution in executions)
+        / count,
+        "retryRate": sum(int(execution["schemaAttempts"]) > 1 for execution in executions)
+        / count,
+    }
+    raw_results["cleanupStatus"] = (
+        "complete"
+        if all(row["cleanupStatus"] == "complete" for row in all_rows)
+        else "uncertain"
+    )
+    return {
+        "schemaVersion": "diagnostic-execution-evidence-v1",
+        "target": target,
+        "phase": phase,
+        "budgetTier": tier,
         "provenance": provenance,
         "trials": trials,
     }

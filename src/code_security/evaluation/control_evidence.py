@@ -44,6 +44,7 @@ class ControlEvidenceRow:
     prediction: ControlPredictionSet
     execution: ExecutionTelemetry
     request_digest: str | None
+    cleanup_status: str
     packet_id: str | None = None
     packet_digest: str | None = None
     evidence_placement: str | None = None
@@ -71,6 +72,7 @@ class ControlEvidenceRow:
             },
             "prediction": self.prediction.to_mapping(),
             "requestDigest": self.request_digest,
+            "cleanupStatus": self.cleanup_status,
         }
         if self.packet_id is not None:
             value.update(
@@ -221,7 +223,7 @@ class ControlEvidenceSet:
 
     @property
     def authorizing_provenance(self) -> bool:
-        return self.provenance == _AUTHORIZING_PROVENANCE
+        return False
 
     def to_mapping(self) -> dict[str, object]:
         return {
@@ -327,7 +329,10 @@ def _parse_row(
         "evidenceOffsetTokens",
         "evidenceTokens",
     }
-    _exact_keys(row, base_keys | (packet_keys if target == "capability" else set()), context)
+    expected_keys = base_keys | (packet_keys if target == "capability" else set())
+    if "cleanupStatus" in row:
+        expected_keys.add("cleanupStatus")
+    _exact_keys(row, expected_keys, context)
     task_id = _text(row.get("taskId"), f"{context}.taskId")
     trusted = suite.by_task_id.get(task_id)
     if trusted is None:
@@ -349,6 +354,9 @@ def _parse_row(
         raise ControlEvidenceError(
             f"{context} external execution requires a request digest binding"
         )
+    cleanup_status = row.get("cleanupStatus", "uncertain")
+    if cleanup_status not in {"complete", "uncertain"}:
+        raise ControlEvidenceError(f"{context}.cleanupStatus is invalid")
     try:
         prediction = ControlPredictionSet.from_mapping(
             _mapping(row.get("prediction"), f"{context}.prediction")
@@ -384,6 +392,7 @@ def _parse_row(
             prediction,
             execution,
             request_digest,
+            cleanup_status,
         )
     packet_id = _text(row.get("packetId"), f"{context}.packetId")
     packet_digest = _digest(row.get("packetDigest"), f"{context}.packetDigest")
@@ -445,6 +454,7 @@ def _parse_row(
         prediction,
         execution,
         request_digest,
+        cleanup_status,
         packet_id,
         packet_digest,
         placement,

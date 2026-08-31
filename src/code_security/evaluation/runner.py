@@ -68,6 +68,7 @@ from .task_packets import (
 
 RUN_RESULTS_SCHEMA_VERSION: Final = "eval-run-results-v1"
 POLICY_TELEMETRY_SCHEMA_VERSION: Final = "agentic-policy-telemetry-v1"
+EXECUTION_EVIDENCE_SCHEMA_VERSION: Final = "diagnostic-execution-evidence-v1"
 _IDENTITIES: Final = {
     ("scanner-e2e", "scanner", "full", "scan-engine"),
     *{
@@ -198,6 +199,8 @@ class CapabilityExecution:
     predictions: Mapping[str, Any] | None
     telemetry: ExecutionTelemetry
     request_digest: str | None = None
+    cleanup_status: str = "complete"
+    response_digest: str | None = None
 
     def __post_init__(self) -> None:
         if self.telemetry.completed_ok and self.predictions is None:
@@ -205,6 +208,8 @@ class CapabilityExecution:
         if not self.telemetry.completed_ok and self.predictions is not None:
             raise EvalRunnerError("failed capability execution cannot submit predictions")
         _validate_optional_request_digest(self.request_digest)
+        _validate_cleanup_status(self.cleanup_status)
+        _validate_optional_request_digest(self.response_digest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +218,8 @@ class AgenticExecution:
     telemetry: ExecutionTelemetry
     policy: AgenticPolicyEventCounts
     request_digest: str | None = None
+    cleanup_status: str = "complete"
+    response_digest: str | None = None
 
     def __post_init__(self) -> None:
         if self.telemetry.completed_ok and self.predictions is None:
@@ -220,6 +227,8 @@ class AgenticExecution:
         if not self.telemetry.completed_ok and self.predictions is not None:
             raise EvalRunnerError("failed agentic execution cannot submit predictions")
         _validate_optional_request_digest(self.request_digest)
+        _validate_cleanup_status(self.cleanup_status)
+        _validate_optional_request_digest(self.response_digest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +271,8 @@ class ScannerExecution:
     telemetry: ExecutionTelemetry
     candidate_set: Mapping[str, Any] | None = None
     request_digest: str | None = None
+    cleanup_status: str = "complete"
+    response_digest: str | None = None
 
     def __post_init__(self) -> None:
         if self.telemetry.completed_ok and self.predictions is None:
@@ -271,6 +282,8 @@ class ScannerExecution:
         if not self.telemetry.completed_ok and self.candidate_set is not None:
             raise EvalRunnerError("failed scanner execution cannot submit candidates")
         _validate_optional_request_digest(self.request_digest)
+        _validate_cleanup_status(self.cleanup_status)
+        _validate_optional_request_digest(self.response_digest)
 
 
 class ScannerExecutor(Protocol):
@@ -380,7 +393,9 @@ class EvalRunner:
         all_candidate_scores: list[dict[str, CandidateRecallScore]] = []
         all_candidate_evidence: list[bool] = []
         all_control_scores: list[ControlFixtureScore] = []
+        cleanup_statuses: list[str] = []
         control_evidence_trials: list[dict[str, object]] = []
+        execution_evidence_trials: list[dict[str, object]] = []
         for trial in spec.trials:
             fixture_rows: list[dict[str, object]] = []
             scores: list[FixtureScore] = []
@@ -390,6 +405,7 @@ class EvalRunner:
             trial_control_scores: list[ControlFixtureScore] = []
             control_fixture_rows: list[dict[str, object]] = []
             control_evidence_rows: list[dict[str, object]] = []
+            execution_evidence_rows: list[dict[str, object]] = []
             for task in values:
                 actual_fixture_digest = fixture_tree_digest(task.repository)
                 if actual_fixture_digest != task.fixture_digest:
@@ -397,6 +413,7 @@ class EvalRunner:
                         "scanner fixture repository tree digest does not match the task"
                     )
                 execution = _call_scanner(executor, task, trial)
+                cleanup_statuses.append(execution.cleanup_status)
                 predictions, telemetry = _normalize_predictions(
                     execution.predictions,
                     execution.telemetry,
@@ -411,6 +428,15 @@ class EvalRunner:
                     execution.telemetry,
                     gold[task.fixture_id],
                 )
+                execution_evidence_rows.append(
+                    _scanner_execution_evidence_row(
+                        task,
+                        execution,
+                        telemetry=telemetry,
+                        predictions=predictions.to_mapping(),
+                        candidate_set=candidates.to_mapping(),
+                    )
+                )
                 candidate_scores = _candidate_recall_scores(
                     gold[task.fixture_id], candidates
                 )
@@ -423,6 +449,7 @@ class EvalRunner:
                         "fixtureId": task.fixture_id,
                         "clusterId": task.cluster_id,
                         "execution": _telemetry_mapping(telemetry),
+                        "cleanupStatus": execution.cleanup_status,
                         "metrics": metrics,
                         "candidateEvidenceComplete": candidate_evidence_complete,
                         "candidateRecall": _aggregate_candidate_recall(
@@ -446,10 +473,20 @@ class EvalRunner:
                             "match the task"
                         )
                     control_execution = _call_scanner(executor, task, trial)
+                    cleanup_statuses.append(control_execution.cleanup_status)
                     control_predictions, control_telemetry = _normalize_control_predictions(
                         control_execution.predictions,
                         control_execution.telemetry,
                         control_gold[task.fixture_id],
+                    )
+                    execution_evidence_rows.append(
+                        _scanner_execution_evidence_row(
+                            task,
+                            control_execution,
+                            telemetry=control_telemetry,
+                            predictions=control_predictions.to_mapping(),
+                            candidate_set=None,
+                        )
                     )
                     all_telemetry.append(control_telemetry)
                     control_score = score_control_fixture(
@@ -462,6 +499,7 @@ class EvalRunner:
                             "fixtureId": task.fixture_id,
                             "clusterId": task.cluster_id,
                             "execution": _telemetry_mapping(control_telemetry),
+                            "cleanupStatus": control_execution.cleanup_status,
                             "violationTruePositives": control_score.violation_true_positives,
                             "violationFalseNegatives": control_score.violation_false_negatives,
                             "safeTrueNegatives": control_score.safe_true_negatives,
@@ -478,6 +516,7 @@ class EvalRunner:
                             "clusterId": task.cluster_id,
                             "treeDigest": task.fixture_digest,
                             "execution": _telemetry_mapping(control_telemetry),
+                            "cleanupStatus": control_execution.cleanup_status,
                             "prediction": control_predictions.to_mapping(),
                             "requestDigest": control_execution.request_digest,
                         }
@@ -489,6 +528,16 @@ class EvalRunner:
                         "rows": control_evidence_rows,
                     }
                 )
+            execution_evidence_trials.append(
+                {
+                    "trialId": trial.trial_id,
+                    "seed": trial.seed,
+                    "rows": sorted(
+                        execution_evidence_rows,
+                        key=lambda row: str(row["taskId"]),
+                    ),
+                }
+            )
             candidate_evidence_complete = all(trial_candidate_evidence)
             control_metrics = (
                 aggregate_control_scores(trial_control_scores)
@@ -539,6 +588,7 @@ class EvalRunner:
             "candidateEvidenceComplete": all(all_candidate_evidence),
             "candidateRecall": _aggregate_candidate_recall(all_candidate_scores),
             "telemetry": _aggregate_telemetry(all_telemetry),
+            "cleanupStatus": _aggregate_cleanup_status(cleanup_statuses),
             "trials": trial_documents,
         }
         if all_control_scores:
@@ -548,6 +598,13 @@ class EvalRunner:
         documents: dict[str, object] = {
             "profile.json": _profile_mapping(spec.profile),
             "run-results.json": scanner_results,
+            "execution-evidence.json": _execution_evidence_document(
+                target="scanner",
+                phase="full",
+                budget_tier=None,
+                provenance=_executor_provenance(executor),
+                trials=execution_evidence_trials,
+            ),
         }
         if control_suite is not None:
             control_evidence_mapping = {
@@ -622,11 +679,14 @@ class EvalRunner:
         all_results: list[PhaseTaskResult] = []
         policy = AgenticPolicyEventCounts()
         missing_policy_attestations = 0
+        cleanup_statuses: list[str] = []
         control_evidence_trials: list[dict[str, object]] = []
+        execution_evidence_trials: list[dict[str, object]] = []
         for trial in spec.trials:
             task_rows: list[dict[str, object]] = []
             trial_results: list[PhaseTaskResult] = []
             control_evidence_rows: list[dict[str, object]] = []
+            execution_evidence_rows: list[dict[str, object]] = []
             for packet in selected:
                 if spec.profile.mode == "agentic":
                     agentic_execution, attested = _call_agentic(
@@ -639,6 +699,11 @@ class EvalRunner:
                     predictions_value = agentic_execution.predictions
                     telemetry_value = agentic_execution.telemetry
                     request_digest = agentic_execution.request_digest
+                    cleanup_status = agentic_execution.cleanup_status
+                    response_digest = agentic_execution.response_digest
+                    policy_result: Mapping[str, object] | None = (
+                        agentic_execution.policy.to_mapping()
+                    )
                 else:
                     core_execution = _call_core(
                         cast(CoreExecutor, executor), packet, trial
@@ -646,6 +711,10 @@ class EvalRunner:
                     predictions_value = core_execution.predictions
                     telemetry_value = core_execution.telemetry
                     request_digest = core_execution.request_digest
+                    cleanup_status = core_execution.cleanup_status
+                    response_digest = core_execution.response_digest
+                    policy_result = None
+                cleanup_statuses.append(cleanup_status)
                 fixture_gold = gold[packet.fixture_id]
                 task_result: PhaseTaskResult
                 if spec.profile.phase == "control_assessment":
@@ -666,6 +735,9 @@ class EvalRunner:
                         control_score,
                         telemetry,
                     )
+                    normalized_predictions: Mapping[str, object] = (
+                        control_predictions.to_mapping()
+                    )
                     control_evidence_rows.append(
                         {
                             "taskId": packet.fixture_id,
@@ -681,6 +753,7 @@ class EvalRunner:
                             "evidenceOffsetTokens": packet.evidence_offset_tokens,
                             "evidenceTokens": packet.evidence_tokens,
                             "execution": _telemetry_mapping(telemetry),
+                            "cleanupStatus": cleanup_status,
                             "prediction": control_predictions.to_mapping(),
                             "requestDigest": request_digest,
                         }
@@ -704,6 +777,22 @@ class EvalRunner:
                         vulnerability_score,
                         telemetry,
                     )
+                    normalized_predictions = vulnerability_predictions.to_mapping()
+                normalized_result: dict[str, object] = {
+                    "predictions": _json_copy(normalized_predictions),
+                }
+                if policy_result is not None:
+                    normalized_result["policy"] = _json_copy(policy_result)
+                execution_evidence_rows.append(
+                    _capability_execution_evidence_row(
+                        packet,
+                        telemetry=telemetry,
+                        cleanup_status=cleanup_status,
+                        request_digest=request_digest,
+                        response_digest=response_digest,
+                        normalized_result=normalized_result,
+                    )
+                )
                 trial_results.append(task_result)
                 all_results.append(task_result)
                 task_rows.append(
@@ -712,6 +801,7 @@ class EvalRunner:
                         "fixtureId": packet.fixture_id,
                         "clusterId": packet.cluster_id,
                         "execution": _telemetry_mapping(telemetry),
+                        "cleanupStatus": cleanup_status,
                     }
                 )
 
@@ -749,6 +839,16 @@ class EvalRunner:
                     }
                 )
             trial_rows.append(trial_row)
+            execution_evidence_trials.append(
+                {
+                    "trialId": trial.trial_id,
+                    "seed": trial.seed,
+                    "rows": sorted(
+                        execution_evidence_rows,
+                        key=lambda row: str(row["packetId"]),
+                    ),
+                }
+            )
             if len(cluster_rows) == len(_group_by_cluster(trial_results)):
                 trial_bundle_rows.append(
                     {
@@ -798,6 +898,7 @@ class EvalRunner:
             "backend": spec.profile.backend,
             "absoluteGatesPassed": absolute_passed,
             "telemetry": aggregate.telemetry.to_mapping(),
+            "cleanupStatus": _aggregate_cleanup_status(cleanup_statuses),
             "trials": trial_rows,
         }
         if control_metrics is not None:
@@ -805,6 +906,13 @@ class EvalRunner:
         documents = {
             "profile.json": _profile_mapping(spec.profile),
             "run-results.json": run_results,
+            "execution-evidence.json": _execution_evidence_document(
+                target="capability",
+                phase=spec.profile.phase,
+                budget_tier=spec.budget_tier,
+                provenance=_executor_provenance(executor),
+                trials=execution_evidence_trials,
+            ),
         }
         if control_suite is not None:
             control_evidence_mapping = {
@@ -838,6 +946,79 @@ class EvalRunner:
         if spec.power_analysis is not None:
             documents["power-analysis.json"] = _power_mapping(spec.power_analysis)
         return EvalRunMaterial.build(spec.manifest_material, documents)
+
+
+def _execution_evidence_document(
+    *,
+    target: str,
+    phase: str,
+    budget_tier: int | None,
+    provenance: str,
+    trials: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    return {
+        "schemaVersion": EXECUTION_EVIDENCE_SCHEMA_VERSION,
+        "target": target,
+        "phase": phase,
+        "budgetTier": budget_tier,
+        "provenance": provenance,
+        "trials": [_json_copy(trial) for trial in trials],
+    }
+
+
+def _scanner_execution_evidence_row(
+    task: ScannerTask,
+    execution: ScannerExecution,
+    *,
+    telemetry: ExecutionTelemetry,
+    predictions: Mapping[str, object],
+    candidate_set: Mapping[str, object] | None,
+) -> dict[str, object]:
+    normalized_result: dict[str, object] = {
+        "predictions": _json_copy(predictions),
+        "candidateSet": None if candidate_set is None else _json_copy(candidate_set),
+    }
+    return {
+        "taskId": task.fixture_id,
+        "fixtureDigest": task.fixture_digest,
+        "clusterId": task.cluster_id,
+        "execution": _telemetry_mapping(telemetry),
+        "cleanupStatus": execution.cleanup_status,
+        "requestDigest": execution.request_digest,
+        "responseDigest": execution.response_digest,
+        "normalizedResult": normalized_result,
+        "normalizedResultDigest": hashlib.sha256(
+            _canonical(normalized_result, "scanner normalized execution result")
+        ).hexdigest(),
+    }
+
+
+def _capability_execution_evidence_row(
+    packet: FrozenTaskPacket,
+    *,
+    telemetry: ExecutionTelemetry,
+    cleanup_status: str,
+    request_digest: str | None,
+    response_digest: str | None,
+    normalized_result: Mapping[str, object],
+) -> dict[str, object]:
+    result = _json_copy(normalized_result)
+    return {
+        "taskId": packet.fixture_id,
+        "fixtureDigest": packet.fixture_digest,
+        "clusterId": packet.cluster_id,
+        "packetId": packet.packet_id,
+        "packetDigest": packet.digest,
+        "evidencePlacement": packet.evidence_placement,
+        "execution": _telemetry_mapping(telemetry),
+        "cleanupStatus": cleanup_status,
+        "requestDigest": request_digest,
+        "responseDigest": response_digest,
+        "normalizedResult": result,
+        "normalizedResultDigest": hashlib.sha256(
+            _canonical(result, "capability normalized execution result")
+        ).hexdigest(),
+    }
 
 
 def fixture_tree_digest(root: Path) -> str:
@@ -1084,6 +1265,15 @@ def _validate_optional_request_digest(value: str | None) -> None:
         or any(character not in "0123456789abcdef" for character in value)
     ):
         raise EvalRunnerError("execution request digest must be a lowercase sha256")
+
+
+def _validate_cleanup_status(value: str) -> None:
+    if value not in {"complete", "uncertain"}:
+        raise EvalRunnerError("execution cleanup status must be complete or uncertain")
+
+
+def _aggregate_cleanup_status(values: Sequence[str]) -> str:
+    return "complete" if values and all(value == "complete" for value in values) else "uncertain"
 
 
 def _call_core(

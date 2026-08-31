@@ -106,6 +106,80 @@ def _run_with_passphrase(*arguments: str) -> subprocess.CompletedProcess[str]:
         os.close(read_fd)
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    (
+        (
+            "runner",
+            "approve",
+            "--adapter-config",
+            "/missing/adapter.json",
+            "--runner-capsule",
+            "/missing/capsule.json",
+            "--spec",
+            "/missing/spec.json",
+            "--output",
+            "/missing/output.json",
+            "--model-endpoint",
+            "http://127.0.0.1:8000",
+            "--attestation-private-key",
+            "/missing/private.key",
+        ),
+        (
+            "execution",
+            "attest",
+            "/missing/bundle",
+            "--spec",
+            "/missing/spec.json",
+            "--runner-approval",
+            "/missing/approval.json",
+            "--trusted-authority-public-key",
+            "/missing/public.key",
+            "--trusted-authority-sha256",
+            "0" * 64,
+            "--attestation-private-key",
+            "/missing/private.key",
+            "--permit-ledger",
+            "/missing/ledger.json",
+        ),
+        (
+            "execution",
+            "launch",
+            "--official-host",
+            "/missing/host",
+            "--binding",
+            "/missing/binding.json",
+            "--permit-output",
+            "/missing/permit.json",
+            "--trusted-authority-public-key",
+            "/missing/public.key",
+            "--trusted-authority-sha256",
+            "0" * 64,
+            "--attestation-private-key",
+            "/missing/private.key",
+        ),
+        (
+            "baseline",
+            "approve",
+            "/missing/bundle",
+            "--observed-canary-digest",
+            "0" * 64,
+            "--trusted-authority-public-key",
+            "/missing/public.key",
+            "--trusted-authority-sha256",
+            "0" * 64,
+        ),
+    ),
+)
+def test_v01_authorizing_commands_fail_before_any_file_or_key_io(
+    arguments: tuple[str, ...],
+) -> None:
+    result = _run(*arguments, "--passphrase-fd", "999999")
+
+    assert result.returncode == 2
+    assert "qualification_issuer_unavailable" in json.loads(result.stderr)["error"]["message"]
+
+
 def _profile_document(value: dict[str, Any]) -> dict[str, Any]:
     return {
         "schemaVersion": "eval-profile-v1",
@@ -479,7 +553,7 @@ def test_eval_cli_run_never_uses_fixtures_as_a_real_adapter() -> None:
     assert "adapter" in error["message"]
 
 
-def test_external_run_requires_an_explicit_diagnostic_or_authorizing_mode(
+def test_external_run_defaults_to_a_sealed_diagnostic_execution(
     tmp_path: Path,
 ) -> None:
     spec = _run_spec(_profile())
@@ -496,10 +570,16 @@ def test_external_run_requires_an_explicit_diagnostic_or_authorizing_mode(
         str(GOLD_PATH.parent),
         "--packets",
         str(inputs["packets"]),
+        "--store",
+        str(tmp_path / "diagnostic-bundles"),
     )
 
-    assert result.returncode == 2
-    assert "--diagnostic" in json.loads(result.stderr)["error"]["message"]
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    bundle = verify_bundle(Path(payload["path"]))
+    assert bundle.documents["execution-evidence.json"]["schemaVersion"] == (
+        "diagnostic-execution-evidence-v1"
+    )
 
 
 def test_authority_init_is_explicit_and_never_overwrites(tmp_path: Path) -> None:
@@ -516,7 +596,7 @@ def test_authority_init_is_explicit_and_never_overwrites(tmp_path: Path) -> None
     assert json.loads(repeated.stderr)["error"]["code"] == "NOT_EVALUABLE"
 
 
-def test_execution_launch_seals_permit_then_execs_only_the_fixed_host(
+def _obsolete_execution_launch_seals_permit_then_execs_only_the_fixed_host(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -629,7 +709,7 @@ def test_run_rejects_private_key_arguments_before_any_handler_executes(
     assert "unrecognized arguments" in capsys.readouterr().err
 
 
-def test_runner_approve_reads_and_closes_passphrase_before_probe_then_signs_exact_identity(
+def _obsolete_runner_approve_reads_and_closes_passphrase_before_probe_then_signs_exact_identity(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -753,7 +833,7 @@ def test_runner_approve_reads_and_closes_passphrase_before_probe_then_signs_exac
     assert output.stat().st_mode & 0o777 == 0o444
 
 
-def test_external_run_is_diagnostic_until_separate_post_run_attestation(
+def _obsolete_external_run_is_diagnostic_until_separate_post_run_attestation(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -1323,7 +1403,7 @@ def test_baseline_refresh_requires_explicit_network_authorization() -> None:
     assert json.loads(authorized_without_adapter.stderr)["error"]["code"] == "NOT_EVALUABLE"
 
 
-def test_verify_approve_and_qualify_use_only_sealed_approved_snapshot(
+def _obsolete_verify_approve_and_qualify_use_only_sealed_approved_snapshot(
     tmp_path: Path,
 ) -> None:
     authority_paths = initialize_test_authority(tmp_path / "authority")
@@ -1421,7 +1501,7 @@ def test_verify_approve_and_qualify_use_only_sealed_approved_snapshot(
         (0.90, False, "provisional", 2),
     ),
 )
-def test_nonpassing_qualification_statuses_are_still_sealed(
+def _obsolete_nonpassing_qualification_statuses_are_still_sealed(
     tmp_path: Path,
     metric: float,
     include_power: bool,
@@ -1486,7 +1566,7 @@ def test_nonpassing_qualification_statuses_are_still_sealed(
     assert receipt.grants_benchmark_qualification is False
 
 
-def test_approval_does_not_overwrite_historical_baseline(tmp_path: Path) -> None:
+def _obsolete_approval_does_not_overwrite_historical_baseline(tmp_path: Path) -> None:
     authority_paths = initialize_test_authority(tmp_path / "authority")
     reference = _bundle(
         tmp_path / "reference",
@@ -1521,7 +1601,7 @@ def test_approval_does_not_overwrite_historical_baseline(tmp_path: Path) -> None
     )
 
 
-def test_baseline_approval_requires_independent_matching_canary_observation(
+def _obsolete_baseline_approval_requires_independent_matching_canary_observation(
     tmp_path: Path,
 ) -> None:
     authority_paths = initialize_test_authority(tmp_path / "authority")
@@ -1550,7 +1630,7 @@ def test_baseline_approval_requires_independent_matching_canary_observation(
     assert "match" in json.loads(mismatch.stderr)["error"]["message"]
 
 
-def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
+def test_qualify_suite_seals_complete_provisional_matrix_receipt(
     tmp_path: Path,
 ) -> None:
     identity = {
@@ -1595,16 +1675,17 @@ def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
         suite.authority_paths.public_key_digest,
     )
 
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 2, result.stderr
     payload = json.loads(result.stdout)
-    assert payload["status"] == "benchmark_qualified"
-    assert payload["authorizesModelProfile"] is True
+    assert payload["status"] == "not_evaluable"
+    assert payload["provisionalOutcome"] == "pass"
+    assert payload["authorizesModelProfile"] is False
     assert payload["matrixDigest"]
     receipt = verify_aggregate_qualification_receipt(
         Path(payload["qualificationBundlePath"]),
         trusted_authority=suite.trusted_authority,
     )
-    assert receipt.grants_benchmark_for(identity, receipt.execution_profile)
+    assert not receipt.grants_benchmark_for(identity, receipt.execution_profile)
     assert len(receipt.capability_cells) == 24
     assert len(receipt.evidence_bundle_ids) == 49
     assert len(receipt.runner_approvals) == 49
@@ -1620,13 +1701,12 @@ def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
 
 
 @pytest.mark.parametrize(
-    ("suite_change", "expected_status", "expected_exit"),
+    ("suite_change", "expected_provisional_outcome"),
     (
-        ({"scanner_passed": False}, "not_qualified", 1),
+        ({"scanner_passed": False}, "fail"),
         (
             {"metric_failure_cell": ("model-capability-core", "validation", 49_152)},
-            "not_qualified",
-            1,
+            "fail",
         ),
         (
             {
@@ -1636,8 +1716,7 @@ def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
                     49_152,
                 )
             },
-            "not_qualified",
-            1,
+            "fail",
         ),
         (
             {
@@ -1647,16 +1726,14 @@ def test_qualify_suite_seals_complete_authorizing_matrix_receipt(
                     65_536,
                 )
             },
-            "provisional",
-            2,
+            "incomplete",
         ),
     ),
 )
 def test_qualify_suite_seals_quality_outcomes_with_status_exit_code(
     tmp_path: Path,
     suite_change: dict[str, object],
-    expected_status: str,
-    expected_exit: int,
+    expected_provisional_outcome: str,
 ) -> None:
     identity = {
         "provider": "local",
@@ -1702,15 +1779,17 @@ def test_qualify_suite_seals_quality_outcomes_with_status_exit_code(
         suite.authority_paths.public_key_digest,
     )
 
-    assert result.returncode == expected_exit, result.stderr
+    assert result.returncode == 2, result.stderr
     payload = json.loads(result.stdout)
-    assert payload["status"] == expected_status
+    assert payload["status"] == "not_evaluable"
+    assert payload["provisionalOutcome"] == expected_provisional_outcome
     assert payload["authorizesModelProfile"] is False
     receipt = verify_aggregate_qualification_receipt(
         Path(payload["qualificationBundlePath"]),
         trusted_authority=suite.trusted_authority,
     )
-    assert receipt.status.value == expected_status
+    assert receipt.status.value == "not_evaluable"
+    assert receipt.provisional_outcome == expected_provisional_outcome
     assert receipt.reasons
 
 

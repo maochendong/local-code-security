@@ -991,7 +991,9 @@ uv run ruff check src/code_security/evaluation tests/unit/test_control_scorer.py
 uv run mypy src/code_security/evaluation
 ```
 
-Expected: perfect conformance passes, weak/empty predictions fail the new gates, and only a verified 25-cell aggregate receipt can grant `benchmark_qualified`.
+Expected: perfect conformance produces `status=not_evaluable` with
+`provisionalOutcome=pass`; weak/empty predictions produce `fail` or `incomplete`.
+No local 25-cell aggregate receipt can grant `benchmark_qualified` in v0.1.
 
 - [ ] **Step 8: Commit Task 7**
 
@@ -1057,6 +1059,16 @@ Installed `code-security`, `code-security-agent-jsonl`, and `code-security-eval`
 Document automatic/manual profiles, explicit profile overrides, separate vulnerability/control completeness, partial exit semantics, sixth artifact, control progress fields, 25-cell/49-bundle qualification, and the fact that bundled screenshots are not distributed. Add complete TOML examples using the frozen config fields from Task 1.
 
 Update the design status with implemented migration/resource/schema versions and exact release evidence. Do not mark real DeepSeek/Qwen qualification complete without real endpoint, model artifact, approved baseline, canary, power, and hardware evidence.
+
+Freeze the v0.1 external gate explicitly: all local, external-JSONL, Fake, and
+conformance runners are diagnostic-only because public gold and same-user code
+cannot form an independent authorization boundary. Aggregate receipts must use
+`status=not_evaluable`, a separate `provisionalOutcome`, and `authorizes=false`;
+`benchmark_qualified` configuration must fail with
+`qualification_issuer_unavailable`. A future authorizing release requires a
+new receipt schema issued by a separate broker over private holdout data and a
+non-exportable OS-keystore trust key. Legacy/current local receipts are
+inspection-only and are never grandfathered.
 
 - [ ] **Step 6: Run the complete release gate**
 

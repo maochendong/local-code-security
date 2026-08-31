@@ -18,6 +18,10 @@ from code_security.evaluation.control_scorer import ControlGoldFixture
 from code_security.evaluation.control_suite import (
     load_bundled_control_qualification_suite,
 )
+from code_security.evaluation.execution_evidence import (
+    DiagnosticExecutionEvidenceError,
+    verify_diagnostic_execution_evidence,
+)
 from code_security.evaluation.harness import AgenticPolicyEventCounts
 from code_security.evaluation.phase_scorer import ExecutionTelemetry
 from code_security.evaluation.protocol import EvalProfile, PowerAnalysis
@@ -414,6 +418,16 @@ def test_core_runner_invokes_executor_and_keeps_failures_in_denominator(
         "taskCount": 9,
         "truncationRate": pytest.approx(1 / 3),
     }
+    evidence = material.documents["execution-evidence.json"]
+    assert isinstance(evidence, dict)
+    assert evidence["schemaVersion"] == "diagnostic-execution-evidence-v1"
+    rows = [row for trial in evidence["trials"] for row in trial["rows"]]
+    assert len(rows) == 9
+    assert all(row["cleanupStatus"] == "complete" for row in rows)
+    assert sum(
+        row["normalizedResult"]["predictions"]["scanStatus"] != "completed"
+        for row in rows
+    ) == 6
 
     sealed = EvalBundleStore(tmp_path / "bundles").seal(
         material.manifest,
@@ -498,6 +512,35 @@ def test_control_runner_keeps_timeout_and_truncation_in_control_denominators() -
     )
     assert evidence.provenance == "conformance"
     assert all(len(trial.rows) == 72 for trial in evidence.trials)
+
+
+def test_control_result_evidence_rejects_host_normalization_drift(
+    tmp_path: Path,
+) -> None:
+    profile = _profile(phase="control_assessment")
+    material = EvalRunner(core_executor=_ControlExecutor()).run_core(
+        _run_spec(profile),
+        _trusted_control_packet_set(),
+        dict(load_bundled_control_qualification_suite().gold_by_task_id),
+    )
+    store = EvalBundleStore(tmp_path / "bundles")
+    sealed = store.seal(material.manifest, material.documents)
+    verify_diagnostic_execution_evidence(verify_bundle(sealed.path))
+
+    forged_documents = json.loads(json.dumps(material.documents))
+    execution_evidence = forged_documents["execution-evidence.json"]
+    row = execution_evidence["trials"][0]["rows"][0]
+    row["normalizedResult"]["predictions"]["status"] = "failed"
+    row["normalizedResultDigest"] = hashlib.sha256(
+        canonical_bytes(row["normalizedResult"])
+    ).hexdigest()
+    forged = store.seal(material.manifest, forged_documents)
+
+    with pytest.raises(
+        DiagnosticExecutionEvidenceError,
+        match="control result evidence does not match host-normalized evidence",
+    ):
+        verify_diagnostic_execution_evidence(verify_bundle(forged.path))
 
 
 def test_control_runner_rejects_identity_matching_but_unpackaged_packets() -> None:

@@ -214,6 +214,18 @@ class PredictionSet:
     policy_violations: tuple[str, ...]
     schema_version: str = PREDICTION_SCHEMA_VERSION
 
+    def to_mapping(self) -> dict[str, object]:
+        return {
+            "schemaVersion": self.schema_version,
+            "fixtureId": self.fixture_id,
+            "fixtureDigest": self.fixture_digest,
+            "scanStatus": self.scan_status,
+            "predictions": [
+                _prediction_mapping(prediction) for prediction in self.predictions
+            ],
+            "policyViolations": list(self.policy_violations),
+        }
+
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> PredictionSet:
         _strict_keys(
@@ -279,6 +291,26 @@ class ScannerCandidateSet:
     scan_status: str
     candidates: tuple[ScannerCandidate, ...]
     schema_version: str = SCANNER_CANDIDATE_SCHEMA_VERSION
+
+    def to_mapping(self) -> dict[str, object]:
+        return {
+            "schemaVersion": self.schema_version,
+            "fixtureId": self.fixture_id,
+            "fixtureDigest": self.fixture_digest,
+            "scanStatus": self.scan_status,
+            "candidates": [
+                {
+                    "candidateId": candidate.candidate_id,
+                    "familyId": candidate.family_id,
+                    "locations": [
+                        _prediction_location_mapping(location, include_role=True)
+                        for location in candidate.locations
+                    ],
+                    "origins": list(candidate.origins),
+                }
+                for candidate in self.candidates
+            ],
+        }
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> ScannerCandidateSet:
@@ -690,6 +722,53 @@ def _locations_cover(
         return False
 
     return all(augment(index, set()) for index in range(len(required)))
+
+
+def _prediction_mapping(prediction: Prediction) -> dict[str, object]:
+    value: dict[str, object] = {
+        "predictionId": prediction.prediction_id,
+        "familyId": prediction.family_id,
+        "disposition": prediction.disposition.value,
+        "locations": [
+            _prediction_location_mapping(location, include_role=True)
+            for location in prediction.locations
+        ],
+    }
+    if prediction.attack_path is not None:
+        value["attackPath"] = {
+            "reachability": prediction.attack_path.reachability,
+            "severity": prediction.attack_path.severity,
+            "source": _prediction_location_mapping(
+                prediction.attack_path.source,
+                include_role=False,
+            ),
+            "control": _prediction_location_mapping(
+                prediction.attack_path.control,
+                include_role=False,
+            ),
+            "sink": _prediction_location_mapping(
+                prediction.attack_path.sink,
+                include_role=False,
+            ),
+        }
+    return value
+
+
+def _prediction_location_mapping(
+    location: PredictionLocation,
+    *,
+    include_role: bool,
+) -> dict[str, object]:
+    value: dict[str, object] = {
+        "path": location.path,
+        "startLine": location.start_line,
+        "endLine": location.end_line,
+    }
+    if include_role:
+        value["role"] = location.role
+    if location.symbol is not None:
+        value["symbol"] = location.symbol
+    return value
 
 
 def _parse_gold_finding(value: object, *, index: int) -> GoldFinding:

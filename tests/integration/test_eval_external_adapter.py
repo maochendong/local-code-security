@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -45,6 +48,7 @@ def _adapter_script(
     sleep_seconds: float = 0,
     spawn_child: bool = False,
     detached_child_marker: Path | None = None,
+    escaped_child_pid: Path | None = None,
 ) -> None:
     path.write_text(
         "\n".join(
@@ -75,6 +79,13 @@ def _adapter_script(
                     "], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
                     "stderr=subprocess.DEVNULL)"
                     if detached_child_marker is not None
+                    else ""
+                ),
+                (
+                    "child = subprocess.Popen([sys.executable, '-c', "
+                    "'import time; time.sleep(10)'], preexec_fn=os.setsid); "
+                    f"open({str(escaped_child_pid)!r}, 'w').write(str(child.pid))"
+                    if escaped_child_pid is not None
                     else ""
                 ),
                 f"time.sleep({sleep_seconds!r})",
@@ -441,10 +452,10 @@ def test_scanner_executor_rejects_mutated_staging_and_preserves_source(
 
 
 @pytest.mark.parametrize(
-    ("script_options", "config_options", "message"),
+    ("script_options", "config_options"),
     (
-        ({"extra_line": True}, {}, "exactly one"),
-        ({"stderr_bytes": 2_000}, {"maxStderrBytes": 128}, "stderr"),
+        ({"extra_line": True}, {}),
+        ({"stderr_bytes": 2_000}, {"maxStderrBytes": 128}),
     ),
 )
 def test_external_adapter_rejects_extra_stdout_lines_and_bounded_stderr(
@@ -452,14 +463,16 @@ def test_external_adapter_rejects_extra_stdout_lines_and_bounded_stderr(
     monkeypatch: pytest.MonkeyPatch,
     script_options: dict[str, object],
     config_options: dict[str, object],
-    message: str,
 ) -> None:
     script = tmp_path / "adapter.py"
     _adapter_script(script, **script_options)  # type: ignore[arg-type]
     monkeypatch.setenv("EVAL_ALLOWED_MARKER", "visible")
 
-    with pytest.raises(ExternalAdapterProtocolError, match=message):
-        _invoke(ExternalJsonAdapter(_config(tmp_path, script, **config_options)))
+    response = _invoke(ExternalJsonAdapter(_config(tmp_path, script, **config_options)))
+
+    assert response.status in {"failed", "schema_error", "truncated"}
+    assert response.predictions is None
+    assert response.cleanup_status == "complete"
 
 
 def test_external_adapter_config_cannot_embed_environment_secret_values(
@@ -560,12 +573,13 @@ def test_external_adapter_kills_immediately_when_stderr_overflows(
     monkeypatch.setenv("EVAL_ALLOWED_MARKER", "visible")
 
     started = time.monotonic()
-    with pytest.raises(ExternalAdapterProtocolError, match="stderr"):
-        _invoke(
-            ExternalJsonAdapter(_config(tmp_path, script, maxStderrBytes=128, timeoutSeconds=5))
-        )
+    response = _invoke(
+        ExternalJsonAdapter(_config(tmp_path, script, maxStderrBytes=128, timeoutSeconds=5))
+    )
 
     assert time.monotonic() - started < 1
+    assert response.status == "truncated"
+    assert response.cleanup_status == "complete"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group contract")
@@ -577,10 +591,19 @@ def test_external_adapter_timeout_kills_descendants_inheriting_pipes(
     monkeypatch.setenv("EVAL_ALLOWED_MARKER", "visible")
 
     started = time.monotonic()
-    with pytest.raises(TimeoutError, match="timed out"):
-        _invoke(ExternalJsonAdapter(_config(tmp_path, script, timeoutSeconds=0.2)))
+    adapter = ExternalJsonAdapter(_config(tmp_path, script, timeoutSeconds=0.2))
+    response = _invoke(adapter)
+    record = adapter.finalize(
+        response,
+        task_binding={"fixtureId": "fixture-1"},
+        normalized_result={"predictions": None},
+    )
 
     assert time.monotonic() - started < 2
+    assert response.status == "timed_out"
+    assert response.cleanup_status == "complete"
+    assert record.cleanup_status == "complete"
+    assert adapter.transcript.records == (record,)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group contract")
@@ -599,6 +622,32 @@ def test_external_adapter_reaps_descendants_after_clean_parent_exit(
     assert not marker.exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX escaped-session contract")
+def test_external_adapter_records_uncertain_when_descendant_escapes_process_group(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid_path = tmp_path / "escaped.pid"
+    script = tmp_path / "adapter.py"
+    _adapter_script(script, escaped_child_pid=pid_path)
+    monkeypatch.setenv("EVAL_ALLOWED_MARKER", "visible")
+    adapter = ExternalJsonAdapter(_config(tmp_path, script))
+
+    try:
+        response = _invoke(adapter)
+        record = adapter.finalize(
+            response,
+            task_binding={"fixtureId": "fixture-1"},
+            normalized_result={"predictions": response.predictions},
+        )
+        assert response.cleanup_status == "uncertain"
+        assert record.cleanup_status == "uncertain"
+    finally:
+        if pid_path.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_path.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
 def test_external_adapter_timeout_applies_while_adapter_refuses_to_read_stdin(
     tmp_path: Path,
 ) -> None:
@@ -615,17 +664,18 @@ def test_external_adapter_timeout_applies_while_adapter_refuses_to_read_stdin(
     )
 
     started = time.monotonic()
-    with pytest.raises(TimeoutError, match="timed out"):
-        adapter.invoke(
-            kind="core",
-            evaluation_target="vulnerability-assessment",
-            result_schema_version="prediction-v1",
-            run={"benchmarkProtocolId": "a" * 64},
-            task={"packet": {"payload": {"evidence": "x" * 2_000_000}}},
-            trial={"trialId": "trial-1", "seed": 101},
-        )
+    response = adapter.invoke(
+        kind="core",
+        evaluation_target="vulnerability-assessment",
+        result_schema_version="prediction-v1",
+        run={"benchmarkProtocolId": "a" * 64},
+        task={"packet": {"payload": {"evidence": "x" * 2_000_000}}},
+        trial={"trialId": "trial-1", "seed": 101},
+    )
 
     assert time.monotonic() - started < 1
+    assert response.status == "timed_out"
+    assert response.cleanup_status == "complete"
 
 
 def test_external_adapter_request_id_binds_full_protocol_identity(
@@ -789,7 +839,7 @@ def test_scanner_executor_finalizes_digest_only_strict_transcript(
     execution = executor.execute(task, trial=EvalTrialSpec("trial-1", 101))
 
     document = executor.transcript.to_mapping()
-    assert document["schemaVersion"] == "external-execution-transcript-v1"
+    assert document["schemaVersion"] == "external-execution-transcript-v2"
     records = document["records"]
     assert isinstance(records, list) and len(records) == 1
     record = records[0]
@@ -804,6 +854,7 @@ def test_scanner_executor_finalizes_digest_only_strict_transcript(
         "taskBindingDigest",
         "status",
         "telemetryDigest",
+        "cleanupStatus",
     }
     assert record["requestDigest"] == execution.request_digest
     assert record["status"] == "completed"

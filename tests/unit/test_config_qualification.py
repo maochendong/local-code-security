@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -293,46 +291,46 @@ def _direct_profile(bundle: Path | None, **changes: Any) -> ModelProfile:
     return ModelProfile(**values)
 
 
+def test_benchmark_qualified_is_unavailable_before_receipt_or_identity_validation(
+    tmp_path: Path,
+) -> None:
+    missing = tmp_path / "public-perfect-receipt"
+    profile = _direct_profile(
+        missing,
+        provider=None,
+        artifact_digest=None,
+        tokenizer_digest=None,
+    )
+
+    with pytest.raises(ConfigError, match="qualification_issuer_unavailable"):
+        profile.validate()
+
+
 def test_toml_cannot_self_report_benchmark_qualification_without_receipt(
     tmp_path: Path,
 ) -> None:
     config = _write_config(tmp_path, bundle=None)
 
-    with pytest.raises(ConfigError, match="qualification_bundle"):
+    with pytest.raises(ConfigError, match="qualification_issuer_unavailable"):
         load_config(config)
 
 
-def test_installation_authority_is_required_and_rotation_invalidates_receipt(
+def test_benchmark_qualified_does_not_open_or_parse_configured_receipt(
     tmp_path: Path,
 ) -> None:
-    receipt = _aggregate_receipt(tmp_path / "receipt")
-    missing = _write_config(
-        tmp_path / "missing",
-        bundle=receipt,
-        include_authority=False,
-    )
-    rotated_dir = tmp_path / "rotated-authority"
-    rotated_dir.parent.mkdir(parents=True, exist_ok=True)
-    initialize_test_authority(rotated_dir)
-    rotated = _write_config(
-        tmp_path / "rotated",
-        bundle=receipt,
-        authority_dir=rotated_dir,
-    )
+    missing_receipt = tmp_path / "missing-public-receipt"
+    config = _write_config(tmp_path, bundle=missing_receipt)
 
-    with pytest.raises(ConfigError, match="qualification_authority"):
-        load_config(missing)
-    with pytest.raises(ConfigError, match=r"authority|signature"):
-        load_config(rotated)
+    with pytest.raises(ConfigError, match="qualification_issuer_unavailable"):
+        load_config(config)
 
 
 def test_model_profile_cannot_select_a_self_consistent_authority(
     tmp_path: Path,
 ) -> None:
-    receipt = _aggregate_receipt(tmp_path)
     config = _write_config(
         tmp_path,
-        bundle=receipt,
+        bundle=tmp_path / "unused-receipt",
         profile_lines=f'qualification_authority_sha256 = "{"f" * 64}"',
     )
 
@@ -340,154 +338,21 @@ def test_model_profile_cannot_select_a_self_consistent_authority(
         load_config(config)
 
 
-def test_config_rejects_tampered_or_not_evaluable_receipt(tmp_path: Path) -> None:
-    tampered = _aggregate_receipt(tmp_path / "tampered")
-    document = tampered / "aggregate-qualification.json"
-    os.chmod(document, 0o644)
-    value = json.loads(document.read_text(encoding="utf-8"))
-    value["status"] = "not_evaluable"
-    document.write_text(json.dumps(value), encoding="utf-8")
-
-    with pytest.raises(ConfigError, match=r"qualification bundle|receipt"):
-        load_config(_write_config(tmp_path / "tampered", bundle=tampered))
-
-    not_evaluable = _receipt(tmp_path / "not-evaluable", status=QualificationStatus.NOT_EVALUABLE)
-    with pytest.raises(ConfigError, match=r"valid|aggregate"):
-        load_config(_write_config(tmp_path / "not-evaluable", bundle=not_evaluable))
-
-
-@pytest.mark.parametrize(
-    "suite_changes",
-    (
-        {"scanner_passed": False},
-        {
-            "insufficient_power_cell": (
-                "model-capability-agentic",
-                "attack_path",
-                65_536,
-            )
-        },
-    ),
-)
-def test_config_rejects_non_benchmark_aggregate_receipt(
-    tmp_path: Path,
-    suite_changes: dict[str, object],
-) -> None:
-    receipt = _aggregate_receipt(tmp_path, suite_changes=suite_changes)
-
-    with pytest.raises(ConfigError, match="does not grant"):
-        load_config(_write_config(tmp_path, bundle=receipt))
-
-
-def test_single_phase_receipt_cannot_authorize_model_profile(tmp_path: Path) -> None:
-    diagnostic_receipt = _receipt(tmp_path)
-
-    with pytest.raises(ConfigError, match=r"aggregate|does not grant|valid"):
-        load_config(_write_config(tmp_path, bundle=diagnostic_receipt))
-
-
-def test_config_rejects_receipt_for_different_model_identity(tmp_path: Path) -> None:
-    other_identity = {**LOCAL_IDENTITY, "artifactDigest": "d" * 64}
-    receipt = _aggregate_receipt(tmp_path, candidate_identity=other_identity)
-
-    with pytest.raises(ConfigError, match="does not grant"):
-        load_config(_write_config(tmp_path, bundle=receipt))
-
-
-def test_valid_relative_sealed_receipt_binds_exact_evaluation_identity(
-    tmp_path: Path,
-) -> None:
-    receipt = _aggregate_receipt(tmp_path)
-    config_path = _write_config(tmp_path, bundle=receipt)
-
-    profile = load_config(config_path).model
-
-    assert profile.qualification_bundle == receipt.resolve()
-    assert profile.evaluation_identity() == LOCAL_IDENTITY
-    assert profile.public_dict()["qualification_bundle"] == str(receipt.resolve())
-
-
-def test_direct_model_profile_validation_defers_receipt_trust_to_app_config(
-    tmp_path: Path,
-) -> None:
-    valid = _aggregate_receipt(tmp_path / "valid")
-    _direct_profile(valid).validate()
-
-    with pytest.raises(ConfigError, match="qualification_bundle"):
-        _direct_profile(None).validate()
-    with pytest.raises(ConfigError, match="lowercase sha256"):
-        _direct_profile(valid, artifact_digest="A" * 64).validate()
-    _direct_profile(valid, chat_template_digest="d" * 64).validate()
-
-
 def test_non_benchmark_status_rejects_qualification_bundle_to_avoid_ambiguity(
     tmp_path: Path,
 ) -> None:
-    receipt = _aggregate_receipt(tmp_path)
-
     with pytest.raises(ConfigError, match="only valid with benchmark_qualified"):
-        load_config(
-            _write_config(
-                tmp_path,
-                bundle=receipt,
-                qualification="experimental",
-            )
-        )
+        _direct_profile(
+            tmp_path / "diagnostic-receipt",
+            qualification="experimental",
+        ).validate()
 
 
 def test_receipt_location_never_changes_model_evaluation_identity(
     tmp_path: Path,
 ) -> None:
-    first = _direct_profile(_aggregate_receipt(tmp_path / "first"))
-    second = _direct_profile(_aggregate_receipt(tmp_path / "second"))
-
-    first.validate()
-    second.validate()
+    first = _direct_profile(tmp_path / "first")
+    second = _direct_profile(tmp_path / "second")
 
     assert first.qualification_bundle != second.qualification_bundle
     assert first.evaluation_identity() == second.evaluation_identity() == LOCAL_IDENTITY
-
-
-@pytest.mark.parametrize(
-    "profile_lines",
-    (
-        "context_window = 262144",
-        "working_context = 49152",
-        "max_output_tokens = 32768",
-        'structured_output = "grammar"',
-        'reasoning_mode = "enabled"',
-        "max_schema_retries = 1",
-        "reasoning_request = { chat_template_kwargs = { enable_thinking = true } }",
-    ),
-)
-def test_config_rejects_execution_profile_drift(tmp_path: Path, profile_lines: str) -> None:
-    receipt = _aggregate_receipt(tmp_path)
-
-    with pytest.raises(ConfigError, match=r"execution profile|does not grant"):
-        load_config(
-            _write_config(
-                tmp_path,
-                bundle=receipt,
-                profile_lines=profile_lines,
-            )
-        )
-
-
-def test_benchmark_qualified_requires_verified_local_file_tokenizer(
-    tmp_path: Path,
-) -> None:
-    receipt = _aggregate_receipt(tmp_path)
-
-    with pytest.raises(ConfigError, match="file tokenizer"):
-        load_config(
-            _write_config(
-                tmp_path / "conservative",
-                bundle=receipt,
-                tokenizer_kind="conservative",
-            )
-        )
-
-    config_path = _write_config(tmp_path / "tampered", bundle=receipt)
-    (config_path.parent / "tokenizer.json").write_bytes(b"tampered")
-    with pytest.raises(ConfigError, match=r"tokenizer.*digest"):
-        load_config(config_path)

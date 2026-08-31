@@ -45,7 +45,8 @@ from .task_packets import FrozenTaskPacket
 EXTERNAL_ADAPTER_PROTOCOL_VERSION: Final = "code-security-eval-adapter/v2"
 EXTERNAL_ADAPTER_CONFIG_VERSION: Final = "eval-external-adapter-config-v3"
 _LEGACY_EXTERNAL_ADAPTER_CONFIG_VERSION: Final = "eval-external-adapter-config-v2"
-EXTERNAL_EXECUTION_TRANSCRIPT_VERSION: Final = "external-execution-transcript-v1"
+EXTERNAL_EXECUTION_TRANSCRIPT_VERSION: Final = "external-execution-transcript-v2"
+_LEGACY_EXTERNAL_EXECUTION_TRANSCRIPT_VERSION: Final = "external-execution-transcript-v1"
 MAX_EXTERNAL_TRANSCRIPT_RECORDS: Final = 4_096
 _KINDS: Final = frozenset({"core", "agentic", "scanner"})
 _RESULT_SCHEMAS_BY_TARGET: Final = {
@@ -247,6 +248,17 @@ class ExternalAdapterResponse:
     process_exit_digest: str
     stage_before_digest: str
     stage_after_digest: str
+    cleanup_status: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ExternalProcessOutcome:
+    stdout: bytes
+    stderr: bytes
+    process_start_digest: str
+    process_exit_digest: str
+    status: str
+    cleanup_status: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +273,7 @@ class ExternalExecutionRecord:
     task_binding_digest: str
     status: str
     telemetry_digest: str
+    cleanup_status: str
 
     def __post_init__(self) -> None:
         if re.fullmatch(r"[0-9a-f]{64}", self.task_id) is None:
@@ -273,6 +286,10 @@ class ExternalExecutionRecord:
             )
         if self.status not in _STATUSES:
             raise ExternalAdapterProtocolError("external execution transcript status is invalid")
+        if self.cleanup_status not in {"complete", "uncertain"}:
+            raise ExternalAdapterProtocolError(
+                "external execution transcript cleanupStatus is invalid"
+            )
         for name, value in (
             ("requestDigest", self.request_digest),
             ("responseDigest", self.response_digest),
@@ -287,21 +304,26 @@ class ExternalExecutionRecord:
                 )
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> ExternalExecutionRecord:
+    def from_mapping(
+        cls, value: Mapping[str, Any], *, legacy: bool = False
+    ) -> ExternalExecutionRecord:
+        keys = {
+            "taskId",
+            "kind",
+            "evaluationTarget",
+            "requestDigest",
+            "responseDigest",
+            "normalizedResultDigest",
+            "trialDigest",
+            "taskBindingDigest",
+            "status",
+            "telemetryDigest",
+        }
+        if not legacy:
+            keys.add("cleanupStatus")
         _strict_keys(
             value,
-            {
-                "taskId",
-                "kind",
-                "evaluationTarget",
-                "requestDigest",
-                "responseDigest",
-                "normalizedResultDigest",
-                "trialDigest",
-                "taskBindingDigest",
-                "status",
-                "telemetryDigest",
-            },
+            keys,
             "external execution transcript record",
         )
         return cls(
@@ -336,6 +358,14 @@ class ExternalExecutionRecord:
                 value.get("telemetryDigest"),
                 "external execution transcript telemetryDigest",
             ),
+            (
+                "uncertain"
+                if legacy
+                else _text(
+                    value.get("cleanupStatus"),
+                    "external execution transcript cleanupStatus",
+                )
+            ),
         )
 
     def to_mapping(self) -> dict[str, str]:
@@ -350,6 +380,7 @@ class ExternalExecutionRecord:
             "taskBindingDigest": self.task_binding_digest,
             "status": self.status,
             "telemetryDigest": self.telemetry_digest,
+            "cleanupStatus": self.cleanup_status,
         }
 
 
@@ -373,7 +404,11 @@ class ExternalExecutionTranscript:
             {"schemaVersion", "records"},
             "external execution transcript",
         )
-        if value.get("schemaVersion") != EXTERNAL_EXECUTION_TRANSCRIPT_VERSION:
+        schema_version = value.get("schemaVersion")
+        if schema_version not in {
+            EXTERNAL_EXECUTION_TRANSCRIPT_VERSION,
+            _LEGACY_EXTERNAL_EXECUTION_TRANSCRIPT_VERSION,
+        }:
             raise ExternalAdapterProtocolError(
                 "external execution transcript schemaVersion is unsupported"
             )
@@ -391,7 +426,10 @@ class ExternalExecutionTranscript:
                     f"external execution transcript records[{index}] must be an object"
                 )
             records.append(
-                ExternalExecutionRecord.from_mapping(cast(Mapping[str, Any], raw_record))
+                ExternalExecutionRecord.from_mapping(
+                    cast(Mapping[str, Any], raw_record),
+                    legacy=schema_version == _LEGACY_EXTERNAL_EXECUTION_TRANSCRIPT_VERSION,
+                )
             )
         return cls(tuple(records))
 
@@ -571,27 +609,59 @@ class ExternalJsonAdapter:
         request = {**request_material, "requestId": request_id}
         payload = _canonical(request, "external adapter request") + b"\n"
         stage_before = self._verify_stage()
-        stdout, _stderr, process_start, process_exit = self._execute(payload)
+        process = self._execute(payload)
         stage_after = self._verify_stage()
-        response = _parse_response(
-            stdout,
-            request_id=request_id,
-            task_id=task_id,
-            kind=kind,
-            run_handle=run_handle,
-            anchor_id=anchor_id,
-            process_start_digest=process_start,
-            process_exit_digest=process_exit,
-            stage_before_digest=stage_before,
-            stage_after_digest=stage_after,
-        )
+        if process.status == "completed":
+            try:
+                response = _parse_response(
+                    process.stdout,
+                    request_id=request_id,
+                    task_id=task_id,
+                    kind=kind,
+                    run_handle=run_handle,
+                    anchor_id=anchor_id,
+                    process_start_digest=process.process_start_digest,
+                    process_exit_digest=process.process_exit_digest,
+                    stage_before_digest=stage_before,
+                    stage_after_digest=stage_after,
+                    cleanup_status=process.cleanup_status,
+                )
+            except ExternalAdapterProtocolError:
+                response = _failed_response(
+                    process,
+                    status="schema_error",
+                    request_id=request_id,
+                    task_id=task_id,
+                    run_handle=run_handle,
+                    anchor_id=anchor_id,
+                    stage_before=stage_before,
+                    stage_after=stage_after,
+                )
+        else:
+            response = _failed_response(
+                process,
+                status=process.status,
+                request_id=request_id,
+                task_id=task_id,
+                run_handle=run_handle,
+                anchor_id=anchor_id,
+                stage_before=stage_before,
+                stage_after=stage_after,
+            )
         if (
             response.status == "completed"
             and response.predictions is not None
             and response.predictions.get("schemaVersion") != result_schema_version
         ):
-            raise ExternalAdapterProtocolError(
-                "external adapter predictions do not match resultSchemaVersion"
+            response = _failed_response(
+                process,
+                status="schema_error",
+                request_id=request_id,
+                task_id=task_id,
+                run_handle=run_handle,
+                anchor_id=anchor_id,
+                stage_before=stage_before,
+                stage_after=stage_after,
             )
         if task_id in self._pending:
             raise ExternalAdapterProtocolError(
@@ -642,6 +712,7 @@ class ExternalJsonAdapter:
                 telemetry,
                 "external adapter telemetry",
             ),
+            cleanup_status=response.cleanup_status,
         )
         del self._pending[response.task_id]
         self._records.append(record)
@@ -675,7 +746,7 @@ class ExternalJsonAdapter:
             raise ExternalAdapterProtocolError("external runner capsule changed")
         return actual
 
-    def _execute(self, payload: bytes) -> tuple[bytes, bytes, str, str]:
+    def _execute(self, payload: bytes) -> _ExternalProcessOutcome:
         command: tuple[str, ...] | list[str] = self._config.command
         cwd = self._config.cwd
         environment = self._config.environment
@@ -746,43 +817,40 @@ class ExternalJsonAdapter:
                 break
             except subprocess.TimeoutExpired:
                 continue
-        _wait_after_termination(process)
-        _terminate_process_group(process)
-        _require_process_group_reaped(process)
-        _join_io_threads(
+        cleanup_status = _cleanup_process(
             process,
             (writer_thread, stdout_thread, stderr_thread),
         )
-        if stdout.error is not None or stderr.error is not None:
-            raise ExternalAdapterProtocolError("external adapter output capture failed")
-        if timed_out:
-            raise TimeoutError("external adapter request timed out")
         # The event may have been raised immediately before a clean process
         # exit, so inspect the bounded counters even if the monitor saw exit.
         output_overflowed = output_overflowed or stdout.overflowed or stderr.overflowed
-        if stdout.overflowed:
-            raise ExternalAdapterProtocolError("external adapter stdout exceeded maxResponseBytes")
-        if stderr.overflowed:
-            raise ExternalAdapterProtocolError("external adapter stderr exceeded maxStderrBytes")
-        if output_overflowed:
-            raise ExternalAdapterProtocolError(
-                "external adapter output exceeded its configured byte limit"
-            )
-        return_code = process.returncode
-        assert return_code is not None
-        if return_code != 0:
-            raise ExternalAdapterProtocolError(f"external adapter exited with status {return_code}")
+        return_code = process.returncode if process.returncode is not None else -999
         process_exit_digest = _digest_json(
             {
                 "schemaVersion": "external-process-exit-v1",
                 "pid": process.pid,
                 "returnCode": return_code,
                 "finishedMonotonicNs": time.monotonic_ns(),
-                "reaped": True,
+                "reaped": cleanup_status == "complete",
             },
             "external process exit",
         )
-        return bytes(stdout.data), bytes(stderr.data), process_start_digest, process_exit_digest
+        if timed_out:
+            status = "timed_out"
+        elif output_overflowed:
+            status = "truncated"
+        elif stdout.error is not None or stderr.error is not None or return_code != 0:
+            status = "failed"
+        else:
+            status = "completed"
+        return _ExternalProcessOutcome(
+            bytes(stdout.data),
+            bytes(stderr.data),
+            process_start_digest,
+            process_exit_digest,
+            status,
+            cleanup_status,
+        )
 
 
 class ExternalCoreExecutor:
@@ -822,6 +890,8 @@ class ExternalCoreExecutor:
             predictions,
             response.telemetry,
             response.request_id,
+            response.cleanup_status,
+            response.response_digest,
         )
 
 
@@ -876,6 +946,8 @@ class ExternalAgenticExecutor:
             response.telemetry,
             policy,
             response.request_id,
+            response.cleanup_status,
+            response.response_digest,
         )
 
 
@@ -971,6 +1043,8 @@ class ExternalScannerExecutor:
             response.telemetry,
             candidate_set,
             response.request_id,
+            response.cleanup_status,
+            response.response_digest,
         )
 
 
@@ -1161,6 +1235,39 @@ def _run_mapping(spec: EvalRunSpec) -> dict[str, object]:
     }
 
 
+def _failed_response(
+    process: _ExternalProcessOutcome,
+    *,
+    status: str,
+    request_id: str,
+    task_id: str,
+    run_handle: str,
+    anchor_id: str,
+    stage_before: str,
+    stage_after: str,
+) -> ExternalAdapterResponse:
+    return ExternalAdapterResponse(
+        status,
+        None,
+        None,
+        None,
+        ExecutionTelemetry.failed(
+            status,
+            schema_attempts=1 if status == "schema_error" else 0,
+        ),
+        request_id,
+        task_id,
+        hashlib.sha256(process.stdout).hexdigest(),
+        run_handle,
+        anchor_id,
+        process.process_start_digest,
+        process.process_exit_digest,
+        stage_before,
+        stage_after,
+        process.cleanup_status,
+    )
+
+
 def _parse_response(
     value: bytes,
     *,
@@ -1173,6 +1280,7 @@ def _parse_response(
     process_exit_digest: str,
     stage_before_digest: str,
     stage_after_digest: str,
+    cleanup_status: str,
 ) -> ExternalAdapterResponse:
     if value.count(b"\n") != 1 or not value.endswith(b"\n"):
         raise ExternalAdapterProtocolError(
@@ -1252,6 +1360,7 @@ def _parse_response(
         process_exit_digest,
         stage_before_digest,
         stage_after_digest,
+        cleanup_status,
     )
 
 
@@ -1277,6 +1386,27 @@ def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is None:
         with suppress(ProcessLookupError):
             process.kill()
+
+
+def _cleanup_process(
+    process: subprocess.Popen[bytes],
+    threads: tuple[threading.Thread, ...],
+) -> str:
+    """Best-effort bounded diagnostic cleanup; never claims descendant containment."""
+
+    try:
+        _wait_after_termination(process)
+        _terminate_process_group(process)
+        _require_process_group_reaped(process)
+        _join_io_threads(process, threads)
+    except (ExternalAdapterProtocolError, OSError, subprocess.SubprocessError):
+        _terminate_process_group(process)
+        with suppress(subprocess.SubprocessError):
+            process.wait(timeout=1)
+        for thread in threads:
+            thread.join(timeout=0.1)
+        return "uncertain"
+    return "complete"
 
 
 def _wait_after_termination(process: subprocess.Popen[bytes]) -> None:

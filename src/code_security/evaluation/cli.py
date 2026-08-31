@@ -38,20 +38,18 @@ from .execution_attestation import (
     ExecutionPermitLedger,
     PassphraseSource,
     TrustedExecutionAuthority,
-    consume_lifecycle_key_fd,
     exec_authorizing_host,
     initialize_authority,
     issue_execution_permit,
-    load_execution_permit,
     load_private_authority,
     load_trusted_authority,
 )
+from .execution_evidence import verify_diagnostic_execution_evidence
 from .external_adapter import (
     ExternalAgenticExecutor,
     ExternalCoreExecutor,
     ExternalExecutionTranscript,
     ExternalJsonAdapter,
-    ExternalSandboxBoundary,
     ExternalScannerExecutor,
 )
 from .protocol import (
@@ -85,7 +83,6 @@ from .runner_identity import (
     load_runner_capsule_manifest,
     materialize_runner_capsule,
     verify_embedded_runner_approval,
-    verify_runner_approval,
 )
 from .scorer import GoldFixture
 
@@ -232,6 +229,7 @@ def main(
     parser = build_parser()
     arguments = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        _reject_unavailable_authorization(arguments)
         _prepare_cli_passphrase(arguments)
         if arguments.command == "run":
             return _run(arguments, run_handler)
@@ -248,6 +246,11 @@ def main(
             trusted_authority = _optional_trusted_authority(arguments)
             verified_bundle_id = verified.bundle_id
             verified_path = verified.path
+            if (
+                verified.manifest.get("bundleKind") in {"candidate", "reference"}
+                and "execution-evidence.json" in verified.documents
+            ):
+                verify_diagnostic_execution_evidence(verified)
             if verified.manifest.get("bundleKind") == "qualification":
                 if "aggregate-qualification.json" in verified.documents:
                     receipt = verify_aggregate_qualification_receipt(
@@ -299,6 +302,42 @@ def main(
     except (AgentSandboxError, EvalBundleError, EvalProtocolError, OSError, ValueError) as exc:
         _write_error("NOT_EVALUABLE", str(exc))
         return 2
+
+
+def _reject_unavailable_authorization(arguments: argparse.Namespace) -> None:
+    disabled = (
+        arguments.command == "runner"
+        or arguments.command == "execution"
+        or (
+            arguments.command == "baseline"
+            and arguments.baseline_command == "approve"
+        )
+    )
+    if disabled:
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            "qualification_issuer_unavailable: v0.1 authorizing commands are disabled",
+        )
+    if arguments.command not in {"run", "baseline"}:
+        return
+    if arguments.command == "baseline" and arguments.baseline_command != "refresh":
+        return
+    former_authorizing_values = (
+        arguments.runner_approval,
+        arguments.runner_capsule,
+        arguments.execution_permit,
+        arguments.lifecycle_key_fd,
+        arguments.trusted_authority_public_key,
+        arguments.trusted_authority_sha256,
+        arguments.model_endpoint,
+        *arguments.denied_file,
+        *arguments.denied_directory,
+    )
+    if any(value is not None for value in former_authorizing_values):
+        raise EvalCliError(
+            "NOT_EVALUABLE",
+            "qualification_issuer_unavailable: authorizing execution inputs are disabled",
+        )
 
 
 def _run(arguments: argparse.Namespace, handler: RunHandler | None) -> int:
@@ -581,6 +620,7 @@ def _external_adapter(
     arguments: argparse.Namespace,
     spec: EvalRunSpec,
 ) -> Iterator[ExternalJsonAdapter]:
+    del spec
     original_config = load_external_adapter_config(arguments.adapter_config)
     boundary_values = (
         arguments.runner_approval,
@@ -591,133 +631,12 @@ def _external_adapter(
         arguments.trusted_authority_sha256,
         arguments.model_endpoint,
     )
-    if all(value is None for value in boundary_values):
-        if not arguments.diagnostic:
-            raise EvalCliError(
-                "NOT_EVALUABLE",
-                "external execution requires explicit --diagnostic or the complete "
-                "authorizing execution boundary",
-            )
-        yield ExternalJsonAdapter(original_config)
-        return
-    if arguments.diagnostic:
+    if any(value is not None for value in boundary_values):
         raise EvalCliError(
             "NOT_EVALUABLE",
-            "--diagnostic cannot be combined with authorizing execution inputs",
+            "qualification_issuer_unavailable: authorizing execution inputs are disabled",
         )
-    if any(value is None for value in boundary_values):
-        raise EvalCliError(
-            "NOT_EVALUABLE",
-            "authorizing execution requires capsule, permit, lifecycle fd, runner approval, "
-            "trusted authority, and model endpoint",
-        )
-    trusted = load_trusted_authority(
-        arguments.trusted_authority_public_key,
-        arguments.trusted_authority_sha256,
-    )
-    approval = load_runner_approval(arguments.runner_approval)
-    permit = load_execution_permit(arguments.execution_permit)
-    lifecycle_signer = consume_lifecycle_key_fd(
-        arguments.lifecycle_key_fd,
-        permit,
-        trusted,
-    )
-    arguments.lifecycle_key_fd = None
-    capsule_manifest = load_runner_capsule_manifest(arguments.runner_capsule)
-    denied_files, denied_directories = _execution_denied_paths(arguments)
-    with tempfile.TemporaryDirectory(prefix="cse-evaluation-") as temporary:
-        temporary_root = Path(temporary).resolve()
-        staged_runner = temporary_root / "runner"
-        work = temporary_root / "work"
-        state = temporary_root / "state"
-        try:
-            config_relative = arguments.adapter_config.expanduser().absolute().relative_to(
-                original_config.cwd.expanduser().absolute()
-            )
-        except ValueError as exc:
-            raise EvalCliError(
-                "NOT_EVALUABLE", "authorizing Adapter config must be inside the capsule source"
-            ) from exc
-        capsule = materialize_runner_capsule(
-            capsule_manifest,
-            original_config.cwd,
-            staged_runner,
-            denied_roots=(*denied_files, *denied_directories),
-        )
-        staged_config_path = staged_runner / config_relative
-        staged_config = load_external_adapter_config(staged_config_path)
-        if staged_config.cwd != staged_runner:
-            raise EvalCliError(
-                "NOT_EVALUABLE", "authorizing Adapter config cwd must be the capsule root"
-            )
-        if (staged_runner / staged_config.command[0]) != capsule.entrypoint:
-            raise EvalCliError(
-                "NOT_EVALUABLE", "authorizing Adapter command is not the capsule entrypoint"
-            )
-        work.mkdir()
-        state.mkdir()
-        sandbox_spec = SandboxSpec(
-            snapshot_root=staged_runner,
-            agent_work=work,
-            state_dir=state,
-            model_endpoint=_model_endpoint(arguments.model_endpoint),
-            denied_read_files=denied_files,
-            denied_list_directories=denied_directories,
-            require_parent_process_denial=True,
-            authorizing_evaluation=True,
-        )
-        sandbox = select_sandbox(sandbox_spec, allow_unsandboxed=False)
-        probe = sandbox.probe(sandbox_spec)
-        if probe is None or not sandbox.is_authorizing(sandbox_spec):
-            raise EvalCliError(
-                "NOT_EVALUABLE", "external runner sandbox is diagnostic only"
-            )
-        proof = SandboxProof(
-            backend=sandbox.name,
-            profile_digest=sandbox_policy_digest(sandbox, sandbox_spec),
-            probe_version_digest=SANDBOX_PROBE_VERSION_DIGEST,
-            authorizing=True,
-        )
-        identity = compute_runner_identity(
-            staged_config_path,
-            model_profile=spec.profile.model_profile,
-            execution_profile=_runner_execution_profile(spec),
-            sandbox_proof=proof,
-            capsule_digest=capsule.digest,
-        )
-        verified = verify_runner_approval(
-            approval,
-            trusted,
-            recomputed_identity=identity,
-        )
-        permit_binding = lifecycle_signer.binding
-        if (
-            permit_binding.get("runnerApprovalId") != verified.approval_id
-            or permit_binding.get("runnerApprovalDigest") != verified.approval_digest
-            or permit_binding.get("capsuleDigest") != capsule.digest
-            or permit_binding.get("profileDigest") != identity.model_profile_digest
-            or permit_binding.get("protocolDigest")
-            != spec.manifest_material["benchmarkProtocolId"]
-        ):
-            raise EvalCliError(
-                "NOT_EVALUABLE", "execution permit does not match the staged execution"
-            )
-        boundary = ExternalSandboxBoundary(
-            sandbox,
-            sandbox_spec,
-            probe,
-            verified.approval_id,
-            verified.approval_digest,
-            verified.identity_digest,
-            verified.authority_digest,
-            capsule.digest,
-            capsule.verify,
-        )
-        yield ExternalJsonAdapter(
-            staged_config,
-            sandbox_boundary=boundary,
-            lifecycle_signer=lifecycle_signer,
-        )
+    yield ExternalJsonAdapter(original_config)
 
 
 def _execution_denied_paths(
@@ -851,12 +770,9 @@ def _qualify(arguments: argparse.Namespace) -> int:
     assessment_mapping = assessment.to_mapping()
     payload = {
         **assessment_mapping,
-        "status": (
-            "component_qualified"
-            if assessment.status is QualificationStatus.BENCHMARK_QUALIFIED
-            else assessment.status.value
-        ),
-        "comparisonStatus": assessment.status.value,
+        "status": QualificationStatus.NOT_EVALUABLE.value,
+        "provisionalOutcome": receipt.provisional_outcome,
+        "comparisonStatus": QualificationStatus.NOT_EVALUABLE.value,
         "scope": "capability_cell",
         "authorizesModelProfile": False,
         "candidateBundleId": candidate.bundle_id,
@@ -865,10 +781,6 @@ def _qualify(arguments: argparse.Namespace) -> int:
         "qualificationBundlePath": str(receipt.path),
     }
     _write_json(payload)
-    if assessment.status is QualificationStatus.BENCHMARK_QUALIFIED:
-        return 0
-    if assessment.status is QualificationStatus.NOT_QUALIFIED:
-        return 1
     return 2
 
 
@@ -941,6 +853,7 @@ def _qualify_suite(arguments: argparse.Namespace) -> int:
     _write_json(
         {
             "status": receipt.status.value,
+            "provisionalOutcome": receipt.provisional_outcome,
             "authorizesModelProfile": receipt.grants_benchmark_qualification,
             "qualificationBundleId": receipt.bundle_id,
             "qualificationBundlePath": str(receipt.path),
@@ -949,10 +862,6 @@ def _qualify_suite(arguments: argparse.Namespace) -> int:
             "evidenceBundleIds": list(receipt.evidence_bundle_ids),
         }
     )
-    if receipt.status is QualificationStatus.BENCHMARK_QUALIFIED:
-        return 0
-    if receipt.status is QualificationStatus.NOT_QUALIFIED:
-        return 1
     return 2
 
 
