@@ -306,6 +306,37 @@ def test_benchmark_qualified_is_unavailable_before_receipt_or_identity_validatio
         profile.validate()
 
 
+def test_from_mapping_rejects_benchmark_before_missing_tokenizer() -> None:
+    with pytest.raises(ConfigError, match="qualification_issuer_unavailable"):
+        ModelProfile.from_mapping(
+            "local",
+            {"qualification": "benchmark_qualified"},
+        )
+
+
+def test_from_mapping_rejects_benchmark_before_bogus_tokenizer() -> None:
+    with pytest.raises(ConfigError, match="qualification_issuer_unavailable"):
+        ModelProfile.from_mapping(
+            "local",
+            {
+                "qualification": "benchmark_qualified",
+                "tokenizer": {"type": "bogus"},
+            },
+        )
+
+
+def test_from_mapping_rejects_benchmark_before_bad_context_window() -> None:
+    with pytest.raises(ConfigError, match="qualification_issuer_unavailable"):
+        ModelProfile.from_mapping(
+            "local",
+            {
+                "qualification": "benchmark_qualified",
+                "tokenizer": {"type": "conservative"},
+                "context_window": "not-an-integer",
+            },
+        )
+
+
 def test_toml_cannot_self_report_benchmark_qualification_without_receipt(
     tmp_path: Path,
 ) -> None:
@@ -334,7 +365,7 @@ def test_model_profile_cannot_select_a_self_consistent_authority(
         profile_lines=f'qualification_authority_sha256 = "{"f" * 64}"',
     )
 
-    with pytest.raises(ConfigError, match="cannot select"):
+    with pytest.raises(ConfigError, match="qualification_issuer_unavailable"):
         load_config(config)
 
 

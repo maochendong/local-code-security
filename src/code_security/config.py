@@ -172,6 +172,11 @@ class ModelProfile:
         *,
         base_dir: Path | None = None,
     ) -> ModelProfile:
+        if value.get("qualification") == "benchmark_qualified":
+            raise ConfigError(
+                "qualification_issuer_unavailable: v0.1 cannot authorize "
+                f"models.{name} as benchmark_qualified"
+            )
         forbidden_authority_fields = {
             "qualification_authority",
             "qualification_public_key",
