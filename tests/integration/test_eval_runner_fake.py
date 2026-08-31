@@ -543,6 +543,59 @@ def test_control_result_evidence_rejects_host_normalization_drift(
         verify_diagnostic_execution_evidence(verify_bundle(forged.path))
 
 
+def test_diagnostic_verifier_rejects_reordered_normalized_rows(
+    tmp_path: Path,
+) -> None:
+    material = EvalRunner(core_executor=_CoreExecutor()).run_core(
+        _run_spec(_profile()), _packet_set(), _gold()
+    )
+    documents = json.loads(json.dumps(material.documents))
+    documents["execution-evidence.json"]["trials"][0]["rows"].reverse()
+    forged = EvalBundleStore(tmp_path / "forged").seal(
+        material.manifest, documents
+    )
+
+    with pytest.raises(
+        DiagnosticExecutionEvidenceError,
+        match="canonical frozen task order",
+    ):
+        verify_diagnostic_execution_evidence(verify_bundle(forged.path))
+
+
+def test_diagnostic_verifier_rejects_reordered_frozen_inputs_and_trials(
+    tmp_path: Path,
+) -> None:
+    material = EvalRunner(core_executor=_CoreExecutor()).run_core(
+        _run_spec(_profile()), _packet_set(), _gold()
+    )
+    documents = json.loads(json.dumps(material.documents))
+    documents["diagnostic-inputs.json"]["tasks"].reverse()
+    forged_inputs = EvalBundleStore(tmp_path / "forged-inputs").seal(
+        material.manifest, documents
+    )
+
+    with pytest.raises(
+        DiagnosticExecutionEvidenceError,
+        match="frozen input tasks are not in canonical frozen order",
+    ):
+        verify_diagnostic_execution_evidence(verify_bundle(forged_inputs.path))
+
+    documents = json.loads(json.dumps(material.documents))
+    manifest = json.loads(json.dumps(material.manifest))
+    manifest["trials"].reverse()
+    documents["run-results.json"]["trials"].reverse()
+    documents["execution-evidence.json"]["trials"].reverse()
+    forged_trials = EvalBundleStore(tmp_path / "forged-trials").seal(
+        manifest, documents
+    )
+
+    with pytest.raises(
+        DiagnosticExecutionEvidenceError,
+        match="trials are not in canonical frozen order",
+    ):
+        verify_diagnostic_execution_evidence(verify_bundle(forged_trials.path))
+
+
 def test_diagnostic_verifier_rejects_deleted_failed_packet_with_recomputed_telemetry(
     tmp_path: Path,
 ) -> None:

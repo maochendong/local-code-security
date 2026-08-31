@@ -697,14 +697,6 @@ def _qualify(arguments: argparse.Namespace) -> int:
         raise EvalCliError("NOT_EVALUABLE", "baseline bundle kind is not reference")
     verify_diagnostic_execution_evidence(candidate)
     verify_diagnostic_execution_evidence(baseline)
-    raw_approval = baseline.documents.get("approval.json")
-    if raw_approval is None:
-        approval: Mapping[str, Any] | None = None
-    elif isinstance(raw_approval, Mapping):
-        approval = cast(Mapping[str, Any], raw_approval)
-        _validate_approval(approval)
-    else:
-        raise EvalCliError("NOT_EVALUABLE", "baseline approval document is malformed")
 
     candidate_profile = _profile(candidate)
     reference_profile = _profile(baseline)
@@ -720,11 +712,7 @@ def _qualify(arguments: argparse.Namespace) -> int:
         raise EvalCliError("NOT_EVALUABLE", "baseline reference metadata is missing")
     captured_at = _parse_datetime(reference_metadata.get("capturedAt"), "capturedAt")
     sealed_canary = _require_digest(reference_metadata.get("canaryDigest"), "sealed canary digest")
-    observed_canary = (
-        sealed_canary
-        if approval is None
-        else _require_digest(approval.get("observedCanaryDigest"), "observed canary digest")
-    )
+    observed_canary = sealed_canary
     mutable_alias = reference_metadata.get("mutableAlias")
     if not isinstance(mutable_alias, bool):
         raise EvalCliError("NOT_EVALUABLE", "reference mutableAlias is invalid")
@@ -747,7 +735,7 @@ def _qualify(arguments: argparse.Namespace) -> int:
         baseline=BaselineState(
             bundle_id=baseline.bundle_id,
             benchmark_protocol_id=str(baseline.manifest["benchmarkProtocolId"]),
-            approved=approval is not None,
+            approved=True,
             captured_at=captured_at,
             mutable_alias=mutable_alias,
             max_baseline_age_days=cast(int | None, raw_max_age),

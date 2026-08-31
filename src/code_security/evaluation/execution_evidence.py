@@ -55,6 +55,9 @@ _PROVENANCES: Final = frozenset(
         "external_execution",  # legacy diagnostic evidence; never authorizing
     }
 )
+_CURRENT_PROVENANCES: Final = frozenset(
+    {"local_diagnostic", "external_diagnostic", "conformance", "fake"}
+)
 
 
 class DiagnosticExecutionEvidenceError(ValueError):
@@ -84,7 +87,7 @@ class _VerifiedExecutionRow:
     source: Mapping[str, Any]
 
 
-def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> None:
+def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> str:
     """Recompute execution denominators and control outcomes from sealed rows."""
 
     evidence = _mapping(
@@ -144,6 +147,17 @@ def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> None:
         raise DiagnosticExecutionEvidenceError(
             "diagnostic execution trial identities do not match"
         )
+    if (
+        tuple(result_trials) != tuple(manifest_trials)
+        or tuple(evidence_trials) != tuple(manifest_trials)
+    ):
+        raise DiagnosticExecutionEvidenceError(
+            "diagnostic execution trials are not in canonical frozen order"
+        )
+    if tuple(manifest_trials) != tuple(sorted(manifest_trials)):
+        raise DiagnosticExecutionEvidenceError(
+            "diagnostic execution trials are not in canonical frozen order"
+        )
     for trial_id, seed in manifest_trials.items():
         if result_trials[trial_id] != seed or evidence_trials[trial_id] != seed:
             raise DiagnosticExecutionEvidenceError(
@@ -201,6 +215,7 @@ def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> None:
                 "diagnostic execution rows must not be empty"
             )
         parsed_keys: set[tuple[str, ...]] = set()
+        parsed_order: list[tuple[str, ...]] = []
         verified_rows: list[_VerifiedExecutionRow] = []
         for raw_row in raw_rows:
             row = _mapping(raw_row, "diagnostic execution row")
@@ -219,6 +234,7 @@ def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> None:
                     "diagnostic execution evidence contains duplicate tasks"
                 )
             parsed_keys.add(key)
+            parsed_order.append(key)
             result_row = result_rows.get(key)
             if result_row is None:
                 raise DiagnosticExecutionEvidenceError(
@@ -237,6 +253,10 @@ def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> None:
         if parsed_keys != set(expected_tasks) or set(result_rows) != set(expected_tasks):
             raise DiagnosticExecutionEvidenceError(
                 "diagnostic execution task set does not match the frozen denominator"
+            )
+        if tuple(parsed_order) != tuple(sorted(expected_tasks)):
+            raise DiagnosticExecutionEvidenceError(
+                "diagnostic execution rows are not in canonical frozen task order"
             )
         verified_trials[trial_id] = tuple(verified_rows)
 
@@ -267,6 +287,11 @@ def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> None:
         trials=verified_trials,
         run_results=run_results,
     )
+    normalized_provenance = (
+        "external_diagnostic" if provenance == "external_execution" else provenance
+    )
+    assert normalized_provenance in _CURRENT_PROVENANCES
+    return cast(str, normalized_provenance)
 
 
 def _diagnostic_inputs(
@@ -328,6 +353,7 @@ def _diagnostic_inputs(
             "diagnostic frozen input task denominator must not be empty"
         )
     tasks: dict[tuple[str, ...], _DiagnosticTask] = {}
+    task_order: list[tuple[str, ...]] = []
     for index, raw in enumerate(rows):
         row = _mapping(raw, f"diagnostic frozen input task {index}")
         base_keys = {"taskId", "fixtureDigest", "clusterId", "gold"}
@@ -402,6 +428,7 @@ def _diagnostic_inputs(
             raise DiagnosticExecutionEvidenceError(
                 "diagnostic frozen inputs contain duplicate tasks"
             )
+        task_order.append(key)
         tasks[key] = _DiagnosticTask(
             key,
             task_id,
@@ -411,6 +438,11 @@ def _diagnostic_inputs(
             packet_digest,
             placement,
             gold,
+        )
+
+    if tuple(task_order) != tuple(sorted(tasks)):
+        raise DiagnosticExecutionEvidenceError(
+            "diagnostic frozen input tasks are not in canonical frozen order"
         )
 
     if target == "capability" and phase == "control_assessment":

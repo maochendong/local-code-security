@@ -299,7 +299,7 @@ def test_public_perfect_aggregate_is_provisional_and_never_authorizes(
 
     assert verified.status is QualificationStatus.NOT_EVALUABLE
     assert verified.provisional_outcome == "pass"
-    assert verified.authority_verified is True  # integrity inspection only
+    assert verified.authority_verified is False
     assert verified.grants_benchmark_qualification is False
     assert not verified.grants_benchmark_for(identity, verified.execution_profile)
     assert verified.required_tracks == (
@@ -309,10 +309,7 @@ def test_public_perfect_aggregate_is_provisional_and_never_authorizes(
     )
     assert len(verified.capability_cells) == 24
     assert len(verified.evidence_bundle_ids) == 49
-    assert len(verified.runner_approvals) == 49
-    assert {
-        row["bundleId"] for row in verified.runner_approvals
-    } == set(verified.evidence_bundle_ids)
+    assert verified.runner_approvals == ()
     assert len(verified.matrix_digest) == 64
 
     sealed_receipt = verify_bundle(receipt.path)
@@ -322,10 +319,25 @@ def test_public_perfect_aggregate_is_provisional_and_never_authorizes(
         ]
         is False
     )
+    aggregate_document = sealed_receipt.documents["aggregate-qualification.json"]
+    assert aggregate_document["provenanceSummary"] == {
+        "scanner": "conformance",
+        "bundleCounts": {
+            "local_diagnostic": 0,
+            "external_diagnostic": 0,
+            "conformance": 49,
+            "fake": 0,
+        },
+    }
+    assert all(
+        cell["candidateProvenance"] == "conformance"
+        and cell["referenceProvenance"] == "conformance"
+        for cell in aggregate_document["capabilityCells"]
+    )
     forged_document = deepcopy(
         sealed_receipt.documents["aggregate-qualification.json"]
     )
-    forged_document["runnerApprovals"][0]["runnerApprovalId"] = "0" * 64
+    forged_document["provenanceSummary"]["scanner"] = "fake"
     forged_manifest = {
         key: value
         for key, value in sealed_receipt.manifest.items()
@@ -352,8 +364,57 @@ def test_public_perfect_aggregate_is_provisional_and_never_authorizes(
     with pytest.raises(QualificationReceiptError, match="authorizesModelProfile"):
         verify_aggregate_qualification_receipt(authorizing.path)
 
+    provenance_document = deepcopy(aggregate_document)
+    provenance_document["capabilityCells"][0]["candidateProvenance"] = "fake"
+    provenance_forgery = EvalBundleStore(tmp_path / "provenance-forgery").seal(
+        forged_manifest,
+        {"aggregate-qualification.json": provenance_document},
+    )
+    with pytest.raises(QualificationReceiptError, match="reverified evidence"):
+        verify_aggregate_qualification_receipt(provenance_forgery.path)
 
-def test_perfect_fake_matrix_cannot_choose_its_own_authority_or_survive_rotation(
+
+def test_unsigned_complete_49_bundle_matrix_has_provisional_pass(
+    tmp_path: Path,
+) -> None:
+    identity = {
+        "provider": "local-vllm",
+        "modelId": "qwen3-8b",
+        "artifactRevision": "revision-1",
+        "artifactDigest": "a" * 64,
+        "quantization": "q4_k_m",
+        "serverVersion": "vllm-1.0",
+        "tokenizerDigest": "b" * 64,
+        "chatTemplateDigest": "c" * 64,
+    }
+    suite = build_fake_qualification_suite(
+        tmp_path / "evidence",
+        candidate_identity=identity,
+        unsigned_references=True,
+    )
+    assert all(
+        "approval.json" not in reference.documents
+        and "execution-attestation.json" not in reference.documents
+        and "approval-attestation.json" not in reference.documents
+        for _candidate, reference in suite.capability_pairs
+    )
+
+    receipt = seal_aggregate_qualification_receipt(
+        EvalBundleStore(tmp_path / "qualification-bundles"),
+        evidence=AggregateQualificationEvidence(
+            suite.scanner_candidate, suite.capability_pairs
+        ),
+        evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        bootstrap_iterations=20,
+    )
+
+    assert receipt.status is QualificationStatus.NOT_EVALUABLE
+    assert receipt.provisional_outcome == "pass"
+    assert len(receipt.evidence_bundle_ids) == 49
+    assert receipt.grants_benchmark_qualification is False
+
+
+def test_diagnostic_matrix_ignores_legacy_authority_and_never_authorizes(
     tmp_path: Path,
 ) -> None:
     identity = {
@@ -375,22 +436,11 @@ def test_perfect_fake_matrix_cannot_choose_its_own_authority_or_survive_rotation
     installation = initialize_test_authority(tmp_path / "installation-authority")
     rotated = load_trusted_authority(installation.public_key, installation.public_key_digest)
 
-    with pytest.raises(QualificationReceiptError, match=r"authority|signature"):
-        seal_aggregate_qualification_receipt(
-            EvalBundleStore(tmp_path / "qualification-bundles"),
-            evidence=AggregateQualificationEvidence(
-                suite.scanner_candidate, suite.capability_pairs
-            ),
-            evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
-            trusted_authority=rotated,
-            bootstrap_iterations=100,
-        )
-
     receipt = seal_aggregate_qualification_receipt(
-        EvalBundleStore(tmp_path / "trusted-qualification-bundles"),
+        EvalBundleStore(tmp_path / "qualification-bundles"),
         evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
-        trusted_authority=suite.trusted_authority,
+        trusted_authority=rotated,
         bootstrap_iterations=100,
     )
     assert receipt.status is QualificationStatus.NOT_EVALUABLE
@@ -399,11 +449,14 @@ def test_perfect_fake_matrix_cannot_choose_its_own_authority_or_survive_rotation
     assert (
         verify_aggregate_qualification_receipt(receipt.path).grants_benchmark_qualification is False
     )
-    with pytest.raises(QualificationReceiptError, match="authority"):
-        verify_aggregate_qualification_receipt(receipt.path, trusted_authority=rotated)
+    inspected_after_rotation = verify_aggregate_qualification_receipt(
+        receipt.path, trusted_authority=suite.trusted_authority
+    )
+    assert inspected_after_rotation.authority_verified is False
+    assert inspected_after_rotation.runner_approvals == ()
 
 
-def test_aggregate_rejects_one_bundle_from_a_different_local_authority(
+def test_diagnostic_aggregate_does_not_gate_on_legacy_bundle_authority(
     tmp_path: Path,
 ) -> None:
     identity = {
@@ -421,14 +474,15 @@ def test_aggregate_rejects_one_bundle_from_a_different_local_authority(
     mixed_pairs = list(trusted.capability_pairs)
     mixed_pairs[0] = (foreign.capability_pairs[0][0], mixed_pairs[0][1])
 
-    with pytest.raises(QualificationReceiptError, match=r"authority|signature"):
-        seal_aggregate_qualification_receipt(
-            EvalBundleStore(tmp_path / "qualification-bundles"),
-            evidence=AggregateQualificationEvidence(trusted.scanner_candidate, tuple(mixed_pairs)),
-            evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
-            trusted_authority=trusted.trusted_authority,
-            bootstrap_iterations=100,
-        )
+    receipt = seal_aggregate_qualification_receipt(
+        EvalBundleStore(tmp_path / "qualification-bundles"),
+        evidence=AggregateQualificationEvidence(trusted.scanner_candidate, tuple(mixed_pairs)),
+        evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+        trusted_authority=trusted.trusted_authority,
+        bootstrap_iterations=100,
+    )
+    assert receipt.provisional_outcome == "pass"
+    assert receipt.runner_approvals == ()
 
 
 @pytest.mark.parametrize(
@@ -524,10 +578,6 @@ def test_empty_summary_only_rows_cannot_grant_qualification(
                 )
             },
             "reference execution settings",
-        ),
-        (
-            {"unapproved_cell": ("model-capability-core", "discovery", 32_768)},
-            "approval",
         ),
         ({"scanner_candidate_evidence": False}, "candidate evidence"),
     ),

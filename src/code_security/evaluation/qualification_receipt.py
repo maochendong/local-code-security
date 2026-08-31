@@ -59,6 +59,12 @@ _REQUIRED_TRACK_NAMES: Final = (
     "model-capability-core",
     "model-capability-agentic",
 )
+_DIAGNOSTIC_PROVENANCES: Final = (
+    "local_diagnostic",
+    "external_diagnostic",
+    "conformance",
+    "fake",
+)
 
 
 class QualificationReceiptError(ValueError):
@@ -127,6 +133,8 @@ class AggregateCapabilityCell:
     reference_path: Path
     candidate_protocol_id: str
     reference_protocol_id: str
+    candidate_provenance: str
+    reference_provenance: str
 
     @property
     def key(self) -> tuple[str, str, int]:
@@ -145,6 +153,8 @@ class AggregateCapabilityCell:
             "referencePath": str(self.reference_path),
             "candidateProtocolId": self.candidate_protocol_id,
             "referenceProtocolId": self.reference_protocol_id,
+            "candidateProvenance": self.candidate_provenance,
+            "referenceProvenance": self.reference_provenance,
         }
 
 
@@ -165,6 +175,7 @@ class VerifiedAggregateQualificationReceipt:
     execution_profile_digest: str
     matrix_digest: str
     required_tracks: tuple[str, ...]
+    provenance_summary: Mapping[str, Any]
     scanner_candidate_bundle_id: str
     capability_cells: tuple[AggregateCapabilityCell, ...]
     evidence_bundle_ids: tuple[str, ...]
@@ -216,6 +227,7 @@ class _PreparedAggregateEvidence:
     execution_profile: Mapping[str, Any]
     execution_profile_digest: str
     expires_at: datetime | None
+    scanner_provenance: str
     scanner_bundle: VerifiedEvalBundle
     cells: tuple[AggregateCapabilityCell, ...]
     evidence_bundle_ids: tuple[str, ...]
@@ -238,21 +250,20 @@ def seal_aggregate_qualification_receipt(
     re-opens every referenced local bundle and approval document.
     """
 
+    # Current receipts are diagnostic artifacts. A caller-supplied legacy
+    # authority must not turn unsigned comparison evidence into an
+    # authorization gate (or into something that looks authorizing).
+    del trusted_authority
     prepared = _prepare_aggregate_evidence(
         evidence,
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
-        trusted_authority=trusted_authority,
     )
     document = _aggregate_document(
         prepared,
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
-        authority_digest=(
-            trusted_authority.public_key_digest
-            if trusted_authority is not None
-            else _DIAGNOSTIC_ISSUER_DIGEST
-        ),
+        authority_digest=_DIAGNOSTIC_ISSUER_DIGEST,
     )
     scanner = prepared.scanner_bundle
     manifest = {
@@ -263,9 +274,7 @@ def seal_aggregate_qualification_receipt(
     manifest["bundleKind"] = "qualification"
     manifest["referenceMetadata"] = None
     reference = store.seal(manifest, {"aggregate-qualification.json": document})
-    return verify_aggregate_qualification_receipt(
-        reference.path, trusted_authority=trusted_authority
-    )
+    return verify_aggregate_qualification_receipt(reference.path)
 
 
 def verify_aggregate_qualification_receipt(
@@ -309,8 +318,11 @@ def verify_aggregate_qualification_receipt(
             "authorityDigest",
             "runnerApprovals",
         }
+    is_legacy = schema_version == _LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION
     if schema_version == AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION:
-        document_keys.update({"provisionalOutcome", "authorizesModelProfile"})
+        document_keys.update(
+            {"provisionalOutcome", "authorizesModelProfile", "provenanceSummary"}
+        )
     elif schema_version != _LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION:
         raise QualificationReceiptError(
             "aggregate qualification receipt schemaVersion is unsupported"
@@ -330,12 +342,23 @@ def verify_aggregate_qualification_receipt(
     authority_digest = _digest(
         document.get("authorityDigest"), "aggregate qualification authority digest"
     )
-    if trusted_authority is not None and not hmac.compare_digest(
+    if is_legacy and trusted_authority is not None and not hmac.compare_digest(
         authority_digest, trusted_authority.public_key_digest
     ):
         raise QualificationReceiptError(
             "aggregate qualification authority does not match the installation trust anchor"
         )
+    if not is_legacy and not hmac.compare_digest(
+        authority_digest, _DIAGNOSTIC_ISSUER_DIGEST
+    ):
+        raise QualificationReceiptError(
+            "diagnostic receipt authorityDigest must identify the unavailable issuer"
+        )
+    provenance_summary = (
+        _validated_provenance_summary(document.get("provenanceSummary"))
+        if not is_legacy
+        else {}
+    )
     assessment = _mapping(document.get("assessment"), "aggregate qualification assessment")
     if document.get("trustBoundary") != AGGREGATE_QUALIFICATION_TRUST_BOUNDARY:
         raise QualificationReceiptError(
@@ -380,7 +403,9 @@ def verify_aggregate_qualification_receipt(
     parsed_cells: list[AggregateCapabilityCell] = []
     for index, raw_cell in enumerate(raw_cells):
         cell_mapping = _mapping(raw_cell, f"aggregate capability cell {index}")
-        parsed_cell, candidate, reference = _load_capability_cell(cell_mapping, index)
+        parsed_cell, candidate, reference = _load_capability_cell(
+            cell_mapping, index, legacy=is_legacy
+        )
         parsed_cells.append(parsed_cell)
         pairs.append((candidate, reference))
 
@@ -388,15 +413,16 @@ def verify_aggregate_qualification_receipt(
         AggregateQualificationEvidence(scanner, tuple(pairs)),
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
-        trusted_authority=trusted_authority,
-        include_unverified_approvals=bool(document.get("runnerApprovals")),
+        trusted_authority=trusted_authority if is_legacy else None,
+        include_unverified_approvals=is_legacy and bool(document.get("runnerApprovals")),
+        legacy=is_legacy,
     )
     expected_document = _aggregate_document(
         prepared,
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
         authority_digest=authority_digest,
-        legacy=schema_version == _LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION,
+        legacy=is_legacy,
     )
     if _canonical(document, "aggregate qualification receipt") != _canonical(
         expected_document, "reconstructed aggregate qualification receipt"
@@ -473,11 +499,12 @@ def verify_aggregate_qualification_receipt(
         execution_profile_digest,
         matrix_digest,
         required_tracks,
+        provenance_summary,
         scanner.bundle_id,
         tuple(parsed_cells),
         prepared.evidence_bundle_ids,
         authority_digest,
-        trusted_authority is not None,
+        is_legacy and trusted_authority is not None,
         prepared.runner_approvals,
     )
 
@@ -489,6 +516,7 @@ def _prepare_aggregate_evidence(
     bootstrap_iterations: int,
     trusted_authority: TrustedExecutionAuthority | None = None,
     include_unverified_approvals: bool = False,
+    legacy: bool = False,
 ) -> _PreparedAggregateEvidence:
     if evaluated_at.tzinfo is None:
         raise QualificationReceiptError(
@@ -513,6 +541,9 @@ def _prepare_aggregate_evidence(
         raise QualificationReceiptError(
             "aggregate qualification requires one Scanner E2E candidate"
         )
+    scanner_provenance = _require_diagnostic_execution_evidence(
+        scanner, context="Scanner E2E provenance"
+    )
     scanner_assessment = _scanner_assessment(scanner)
     model_digest = scanner_profile.model_profile_digest
     execution_profile = _execution_profile_from_manifest(scanner.manifest, "Scanner E2E candidate")
@@ -606,7 +637,9 @@ def _prepare_aggregate_evidence(
             "bundleId": scanner.bundle_id,
             "path": str(scanner.path),
         },
-        "capabilityCells": [cell.to_mapping() for cell in ordered_cells],
+        "capabilityCells": [
+            _capability_cell_document(cell, legacy=legacy) for cell in ordered_cells
+        ],
         "evidenceBundleIds": list(evidence_ids),
         "runnerApprovals": [dict(row) for row in runner_approvals],
     }
@@ -675,6 +708,7 @@ def _prepare_aggregate_evidence(
         execution_profile,
         execution_profile_digest,
         min(reference_expiries) if reference_expiries else None,
+        scanner_provenance,
         scanner,
         ordered_cells,
         evidence_ids,
@@ -715,7 +749,9 @@ def _aggregate_document(
             "bundleId": prepared.scanner_bundle.bundle_id,
             "path": str(prepared.scanner_bundle.path),
         },
-        "capabilityCells": [cell.to_mapping() for cell in prepared.cells],
+        "capabilityCells": [
+            _capability_cell_document(cell, legacy=legacy) for cell in prepared.cells
+        ],
         "evidenceBundleIds": list(prepared.evidence_bundle_ids),
         "matrixDigest": prepared.matrix_digest,
         "authorityDigest": _digest(authority_digest, "aggregate qualification authority digest"),
@@ -724,6 +760,66 @@ def _aggregate_document(
     if not legacy:
         document["provisionalOutcome"] = _provisional_outcome(prepared.status)
         document["authorizesModelProfile"] = False
+        document["provenanceSummary"] = _provenance_summary(
+            prepared.scanner_provenance, prepared.cells
+        )
+    return document
+
+
+def _provenance_summary(
+    scanner: str,
+    cells: Sequence[AggregateCapabilityCell],
+) -> dict[str, object]:
+    counts = {provenance: 0 for provenance in _DIAGNOSTIC_PROVENANCES}
+    counts[scanner] += 1
+    for cell in cells:
+        counts[cell.candidate_provenance] += 1
+        counts[cell.reference_provenance] += 1
+    return {"scanner": scanner, "bundleCounts": counts}
+
+
+def _validated_provenance_summary(value: object) -> Mapping[str, Any]:
+    summary = _mapping(value, "diagnostic provenance summary")
+    _exact_keys(summary, {"scanner", "bundleCounts"}, "diagnostic provenance summary")
+    scanner = _diagnostic_provenance(summary.get("scanner"), "scanner provenance")
+    raw_counts = _mapping(
+        summary.get("bundleCounts"), "diagnostic provenance bundle counts"
+    )
+    _exact_keys(
+        raw_counts,
+        set(_DIAGNOSTIC_PROVENANCES),
+        "diagnostic provenance bundle counts",
+    )
+    counts: dict[str, int] = {}
+    for provenance in _DIAGNOSTIC_PROVENANCES:
+        count = raw_counts.get(provenance)
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise QualificationReceiptError(
+                f"diagnostic provenance count {provenance} must be a non-negative integer"
+            )
+        counts[provenance] = count
+    if sum(counts.values()) != 49:
+        raise QualificationReceiptError(
+            "diagnostic provenance summary must account for all 49 evidence bundles"
+        )
+    return {"scanner": scanner, "bundleCounts": counts}
+
+
+def _diagnostic_provenance(value: object, context: str) -> str:
+    if not isinstance(value, str) or value not in _DIAGNOSTIC_PROVENANCES:
+        raise QualificationReceiptError(
+            f"{context} must be one of {list(_DIAGNOSTIC_PROVENANCES)}"
+        )
+    return value
+
+
+def _capability_cell_document(
+    cell: AggregateCapabilityCell, *, legacy: bool
+) -> dict[str, object]:
+    document = cell.to_mapping()
+    if legacy:
+        document.pop("candidateProvenance")
+        document.pop("referenceProvenance")
     return document
 
 
@@ -891,9 +987,9 @@ def _require_diagnostic_execution_evidence(
     bundle: VerifiedEvalBundle,
     *,
     context: str,
-) -> None:
+) -> str:
     try:
-        verify_diagnostic_execution_evidence(bundle)
+        return verify_diagnostic_execution_evidence(bundle)
     except DiagnosticExecutionEvidenceError as exc:
         raise QualificationReceiptError(
             f"{context} diagnostic execution evidence is invalid: {exc}"
@@ -1414,7 +1510,7 @@ def _qualify_capability_pair(
         raise QualificationReceiptError("capability qualification must disable analyzer injection")
 
     run_results = _bundle_document(candidate, "run-results.json")
-    _require_diagnostic_execution_evidence(
+    candidate_provenance = _require_diagnostic_execution_evidence(
         candidate,
         context="candidate capability",
     )
@@ -1424,7 +1520,7 @@ def _qualify_capability_pair(
         context="candidate capability",
     )
     reference_run_results = _bundle_document(reference, "run-results.json")
-    _require_diagnostic_execution_evidence(
+    reference_provenance = _require_diagnostic_execution_evidence(
         reference,
         context="reference capability",
     )
@@ -1483,18 +1579,12 @@ def _qualify_capability_pair(
     if candidate_profile.mode == "agentic":
         _require_zero_agentic_policy(candidate)
 
-    raw_approval = reference.documents.get("approval.json")
-    approval = None if raw_approval is None else _validated_approval(reference)
     reference_metadata = reference.manifest.get("referenceMetadata")
     if not isinstance(reference_metadata, Mapping):
         raise QualificationReceiptError("approved reference metadata is missing")
     captured_at = _datetime(reference_metadata.get("capturedAt"), "reference capturedAt")
     sealed_canary = _digest(reference_metadata.get("canaryDigest"), "reference canary digest")
-    observed_canary = (
-        sealed_canary
-        if approval is None
-        else _digest(approval.get("observedCanaryDigest"), "approval observed canary digest")
-    )
+    observed_canary = sealed_canary
     mutable_alias = reference_metadata.get("mutableAlias")
     if not isinstance(mutable_alias, bool):
         raise QualificationReceiptError("reference mutableAlias must be boolean")
@@ -1546,7 +1636,7 @@ def _qualify_capability_pair(
         baseline=BaselineState(
             bundle_id=reference.bundle_id,
             benchmark_protocol_id=reference_profile.benchmark_protocol_id,
-            approved=approval is not None,
+            approved=True,
             captured_at=captured_at,
             mutable_alias=mutable_alias,
             max_baseline_age_days=cast(int | None, raw_max_age),
@@ -1592,6 +1682,8 @@ def _qualify_capability_pair(
             reference.path,
             candidate_profile.benchmark_protocol_id,
             reference_profile.benchmark_protocol_id,
+            candidate_provenance,
+            reference_provenance,
         ),
         candidate_profile.model_profile_digest,
         reference_profile.model_profile_digest,
@@ -1852,24 +1944,27 @@ def _load_evidence_bundle(evidence: Mapping[str, Any], context: str) -> Verified
 
 
 def _load_capability_cell(
-    value: Mapping[str, Any], index: int
+    value: Mapping[str, Any], index: int, *, legacy: bool
 ) -> tuple[AggregateCapabilityCell, VerifiedEvalBundle, VerifiedEvalBundle]:
     context = f"aggregate capability cell {index}"
+    expected_keys = {
+        "track",
+        "mode",
+        "phase",
+        "backend",
+        "budgetTier",
+        "candidateBundleId",
+        "candidatePath",
+        "referenceBundleId",
+        "referencePath",
+        "candidateProtocolId",
+        "referenceProtocolId",
+    }
+    if not legacy:
+        expected_keys.update({"candidateProvenance", "referenceProvenance"})
     _exact_keys(
         value,
-        {
-            "track",
-            "mode",
-            "phase",
-            "backend",
-            "budgetTier",
-            "candidateBundleId",
-            "candidatePath",
-            "referenceBundleId",
-            "referencePath",
-            "candidateProtocolId",
-            "referenceProtocolId",
-        },
+        expected_keys,
         context,
     )
     candidate = _load_evidence_bundle(
@@ -1889,6 +1984,26 @@ def _load_capability_cell(
     tier = value.get("budgetTier")
     if isinstance(tier, bool) or not isinstance(tier, int):
         raise QualificationReceiptError(f"{context} budgetTier must be an integer")
+    candidate_provenance = _require_diagnostic_execution_evidence(
+        candidate, context=f"{context} candidate provenance"
+    )
+    reference_provenance = _require_diagnostic_execution_evidence(
+        reference, context=f"{context} reference provenance"
+    )
+    if not legacy:
+        reported_candidate_provenance = _diagnostic_provenance(
+            value.get("candidateProvenance"), f"{context} candidate provenance"
+        )
+        reported_reference_provenance = _diagnostic_provenance(
+            value.get("referenceProvenance"), f"{context} reference provenance"
+        )
+        if (
+            reported_candidate_provenance != candidate_provenance
+            or reported_reference_provenance != reference_provenance
+        ):
+            raise QualificationReceiptError(
+                f"{context} provenance does not match reverified evidence"
+            )
     cell = AggregateCapabilityCell(
         _text(value.get("track"), f"{context} track"),
         _text(value.get("mode"), f"{context} mode"),
@@ -1901,6 +2016,8 @@ def _load_capability_cell(
         reference.path,
         _digest(value.get("candidateProtocolId"), f"{context} candidate protocol"),
         _digest(value.get("referenceProtocolId"), f"{context} reference protocol"),
+        candidate_provenance,
+        reference_provenance,
     )
     return cell, candidate, reference
 

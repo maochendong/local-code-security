@@ -96,6 +96,7 @@ def build_fake_qualification_suite(
     control_provenance: str = "conformance",
     empty_scanner_fixtures: bool = False,
     empty_tasks_cell: tuple[str, str, int] | None = None,
+    unsigned_references: bool = False,
 ) -> FakeQualificationSuite:
     root.mkdir(parents=True, exist_ok=True)
     authority_paths = initialize_test_authority(root / "authority")
@@ -172,6 +173,7 @@ def build_fake_qualification_suite(
                     max_baseline_age_days=reference_max_age_days,
                     control_provenance=control_provenance,
                     empty_tasks=key == empty_tasks_cell,
+                    unsigned=unsigned_references,
                     authority=private_authority,
                 )
                 pairs.append((candidate, reference))
@@ -602,6 +604,7 @@ def _capability_bundle(
     max_baseline_age_days: int | None = None,
     control_provenance: str = "conformance",
     empty_tasks: bool = False,
+    unsigned: bool = False,
     authority: PrivateExecutionAuthority,
 ) -> VerifiedEvalBundle:
     value = manifest(track=track)
@@ -838,6 +841,10 @@ def _capability_bundle(
             authority,
             purpose="candidate_execution",
         )
+    if unsigned:
+        material = EvalRunMaterial.build(value, documents)
+        sealed = EvalBundleStore(root).seal(material.manifest, material.documents)
+        return verify_bundle(sealed.path)
     source = _seal_attested(
         root / "source",
         value,
