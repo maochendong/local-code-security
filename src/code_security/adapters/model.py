@@ -110,16 +110,19 @@ class EndpointTokenCounter:
         headers: dict[str, str] = {}
         if self._config.api_key_env and (key := os.environ.get(self._config.api_key_env)):
             headers["authorization"] = f"Bearer {key}"
-        async with httpx.AsyncClient(
-            transport=self._transport,
-            timeout=self._timeout,
-            headers=headers,
-            trust_env=False,
-        ) as client, client.stream(
-            "POST",
-            self._config.url or "",
-            json={"model": self._config.model, "text": text},
-        ) as response:
+        async with (
+            httpx.AsyncClient(
+                transport=self._transport,
+                timeout=self._timeout,
+                headers=headers,
+                trust_env=False,
+            ) as client,
+            client.stream(
+                "POST",
+                self._config.url or "",
+                json={"model": self._config.model, "text": text},
+            ) as response,
+        ):
             response.raise_for_status()
             content = await _read_bounded_response(
                 response,
@@ -135,9 +138,7 @@ class EndpointTokenCounter:
         if "count" in value:
             count = value["count"]
             if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                raise ModelBackendError(
-                    "tokenizer endpoint count must be a non-negative integer"
-                )
+                raise ModelBackendError("tokenizer endpoint count must be a non-negative integer")
             return int(count)
         if isinstance(value.get("tokens"), list):
             return len(value["tokens"])
@@ -240,11 +241,7 @@ class _ExecutionUsage:
             self.request_digest = request_digest
 
     def finished(self, usage: ModelUsage) -> None:
-        if (
-            not usage.available
-            or usage.input_tokens is None
-            or usage.output_tokens is None
-        ):
+        if not usage.available or usage.input_tokens is None or usage.output_tokens is None:
             self.usage_unavailable_count += 1
             return
         self.measured_input_tokens += usage.input_tokens
@@ -355,15 +352,19 @@ class StructuredModelBackend:
                 )
 
             started = time.monotonic()
-            status, headers, response_bytes, transport_attempts, reservation = (
-                await self._post_with_retries(
-                    request_body,
-                    cancellation,
-                    observer=observer,
-                    execution_usage=execution_usage,
-                    estimated_input_tokens=estimated_input,
-                    request_digest=request_digest,
-                )
+            (
+                status,
+                headers,
+                response_bytes,
+                transport_attempts,
+                reservation,
+            ) = await self._post_with_retries(
+                request_body,
+                cancellation,
+                observer=observer,
+                execution_usage=execution_usage,
+                estimated_input_tokens=estimated_input,
+                request_digest=request_digest,
             )
             duration_ms = int((time.monotonic() - started) * 1000)
             try:
@@ -433,13 +434,9 @@ class StructuredModelBackend:
     ) -> None:
         if self.execution_observer is None:
             return
-        self.execution_observer.recorded(
-            _execution_audit(task, attempts, execution_usage, error)
-        )
+        self.execution_observer.recorded(_execution_audit(task, attempts, execution_usage, error))
 
-    def _request_body(
-        self, task: StructuredTask, messages: list[dict[str, Any]]
-    ) -> dict[str, Any]:
+    def _request_body(self, task: StructuredTask, messages: list[dict[str, Any]]) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.profile.model,
             "messages": messages,
@@ -533,12 +530,15 @@ class StructuredModelBackend:
 
         async def request() -> tuple[int, Mapping[str, str], bytes]:
             timeout = httpx.Timeout(self.timeout_seconds)
-            async with httpx.AsyncClient(
-                transport=self.transport,
-                timeout=timeout,
-                headers=headers,
-                trust_env=False,
-            ) as client, client.stream("POST", url, json=body) as response:
+            async with (
+                httpx.AsyncClient(
+                    transport=self.transport,
+                    timeout=timeout,
+                    headers=headers,
+                    trust_env=False,
+                ) as client,
+                client.stream("POST", url, json=body) as response,
+            ):
                 content = await _read_bounded_response(
                     response,
                     self.security.max_response_bytes,
@@ -605,8 +605,7 @@ def _execution_audit(
         request_digest = hashlib.sha256(canonical_bytes(task_digest)).hexdigest()
     response_digest = attempts[-1].response_digest if attempts else None
     usage_available = (
-        execution_usage.request_count > 0
-        and execution_usage.usage_unavailable_count == 0
+        execution_usage.request_count > 0 and execution_usage.usage_unavailable_count == 0
     )
     input_tokens = execution_usage.measured_input_tokens if usage_available else None
     output_tokens = execution_usage.measured_output_tokens if usage_available else None

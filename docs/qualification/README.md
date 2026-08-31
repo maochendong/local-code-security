@@ -24,6 +24,13 @@ head, middle, and tail evidence placement. Every formal run uses the three
 pre-registered trial IDs and seeds. Timeouts, schema failures, truncation, and
 other execution failures remain in the metric denominator.
 
+Security-control effectiveness adds paired vulnerable/safe control fixtures. Its
+complete local diagnostic matrix has 25 cells; suite aggregation re-opens one
+Scanner E2E bundle plus 24 candidate/reference capability pairs, for 49 sealed
+evidence bundles. Control recall, safe specificity, automated determinacy,
+core-group coverage, task tiers, trials, power, baseline and canary fields are
+recorded and recomputed, but they remain diagnostic evidence in v0.1.
+
 ## Trust and lifecycle
 
 Evaluation bundles are content-addressed directories. Their manifest and every
@@ -52,6 +59,13 @@ The diagnostic `provisionalOutcome` is one of:
 These outcomes never authorize a model. `benchmark_qualified` configuration is
 rejected with `qualification_issuer_unavailable`, including when a legacy or
 current local receipt reports passing metrics.
+
+This rule applies equally to local, external-JSONL, Fake, and conformance
+runners. Public gold and same-user code cannot supply an independent
+authorization boundary. A future authorizing release requires a new receipt
+schema from a separate broker over private holdout data and a non-exportable
+OS-keystore trust key; v0.1 receipts are inspection-only and are never
+grandfathered.
 
 ## Operational workflow
 

@@ -132,9 +132,9 @@ def test_hold_token_exhaustion_is_a_budget_error_with_diagnostics() -> None:
         hold.begin_model_call(101)
 
     assert exhausted.value.dimensions == (BudgetDimension.TOTAL_INPUT_TOKENS.value,)
-    assert exhausted.value.details["budget"]["usage"]["totalInputTokens"][
-        "requestedEstimate"
-    ] == 101
+    assert (
+        exhausted.value.details["budget"]["usage"]["totalInputTokens"]["requestedEstimate"] == 101
+    )
 
 
 def test_reservation_checks_pending_calls_and_other_holds() -> None:

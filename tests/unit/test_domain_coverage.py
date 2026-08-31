@@ -206,12 +206,15 @@ def test_not_reviewed_file_requires_machine_reason_and_last_phase() -> None:
 def test_failed_file_requires_auditable_reason_and_last_phase() -> None:
     with pytest.raises(CoverageInvariantError):
         FileCoverage("src/a.py", FileDisposition.FAILED)
-    assert FileCoverage(
-        "src/a.py",
-        FileDisposition.FAILED,
-        machine_reason="model_backend_failed",
-        last_attempt_phase=ScanPhase.DISCOVERY,
-    ).disposition is FileDisposition.FAILED
+    assert (
+        FileCoverage(
+            "src/a.py",
+            FileDisposition.FAILED,
+            machine_reason="model_backend_failed",
+            last_attempt_phase=ScanPhase.DISCOVERY,
+        ).disposition
+        is FileDisposition.FAILED
+    )
 
 
 @pytest.mark.parametrize(

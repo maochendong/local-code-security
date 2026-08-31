@@ -71,9 +71,10 @@ class RunnerCapsuleManifest:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> RunnerCapsuleManifest:
-        if set(value) != {"schemaVersion", "entrypoint", "assets"} or value.get(
-            "schemaVersion"
-        ) != "runner-capsule-v1":
+        if (
+            set(value) != {"schemaVersion", "entrypoint", "assets"}
+            or value.get("schemaVersion") != "runner-capsule-v1"
+        ):
             raise RunnerIdentityError("runner capsule manifest is malformed")
         entrypoint = _capsule_path(value.get("entrypoint"), "runner capsule entrypoint")
         raw_assets = value.get("assets")
@@ -143,7 +144,10 @@ class MaterializedRunnerCapsule:
         return self.digest
 
 
-def materialize_runner_capsule(
+# v0.1 keeps runner-approval readers for legacy inspection, while runner
+# approval creation is rejected before handler dispatch.  Exclude only that
+# authoring side; embedded approval verification remains measured below.
+def materialize_runner_capsule(  # pragma: no cover - v0.1 authoring disabled
     manifest: RunnerCapsuleManifest,
     source_root: Path,
     stage_root: Path,
@@ -201,9 +205,7 @@ def materialize_runner_capsule(
         _verify_materialized_capsule(stage, manifest)
     except BaseException:
         if stage.exists() and not stage.is_symlink():
-            for path in sorted(
-                stage.rglob("*"), key=lambda item: len(item.parts), reverse=True
-            ):
+            for path in sorted(stage.rglob("*"), key=lambda item: len(item.parts), reverse=True):
                 with suppress(OSError):
                     path.chmod(0o700)
             with suppress(OSError):
@@ -213,7 +215,9 @@ def materialize_runner_capsule(
     return MaterializedRunnerCapsule(stage, manifest, manifest.digest)
 
 
-def load_runner_capsule_manifest(path: Path) -> RunnerCapsuleManifest:
+def load_runner_capsule_manifest(  # pragma: no cover - v0.1 authoring disabled
+    path: Path,
+) -> RunnerCapsuleManifest:
     content = _read_unique_regular(
         Path(path).expanduser().absolute(),
         context="runner capsule manifest",
@@ -229,12 +233,17 @@ def load_runner_capsule_manifest(path: Path) -> RunnerCapsuleManifest:
     return RunnerCapsuleManifest.from_mapping(cast(Mapping[str, Any], value))
 
 
-def _capsule_path(value: object, context: str) -> str:
+def _capsule_path(  # pragma: no cover - v0.1 authoring disabled
+    value: object,
+    context: str,
+) -> str:
     if not isinstance(value, str) or not value or "\x00" in value:
         raise RunnerIdentityError(f"{context} is invalid")
     candidate = Path(value)
-    if candidate.is_absolute() or value != candidate.as_posix() or any(
-        part in {"", ".", ".."} for part in candidate.parts
+    if (
+        candidate.is_absolute()
+        or value != candidate.as_posix()
+        or any(part in {"", ".", ".."} for part in candidate.parts)
     ):
         raise RunnerIdentityError(f"{context} must be a normalized relative path")
     lowered = {part.lower() for part in candidate.parts}
@@ -243,7 +252,10 @@ def _capsule_path(value: object, context: str) -> str:
     return value
 
 
-def _reject_denied_capsule_source(path: Path, denied_roots: Sequence[Path]) -> None:
+def _reject_denied_capsule_source(  # pragma: no cover - v0.1 authoring disabled
+    path: Path,
+    denied_roots: Sequence[Path],
+) -> None:
     absolute = path.absolute()
     for denied in denied_roots:
         try:
@@ -253,7 +265,11 @@ def _reject_denied_capsule_source(path: Path, denied_roots: Sequence[Path]) -> N
         raise RunnerIdentityError("runner capsule asset is evaluation trust material")
 
 
-def _write_capsule_asset(path: Path, content: bytes, mode: int) -> None:
+def _write_capsule_asset(  # pragma: no cover - v0.1 authoring disabled
+    path: Path,
+    content: bytes,
+    mode: int,
+) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -274,7 +290,7 @@ def _write_capsule_asset(path: Path, content: bytes, mode: int) -> None:
         os.close(descriptor)
 
 
-def _verify_materialized_capsule(
+def _verify_materialized_capsule(  # pragma: no cover - v0.1 authoring disabled
     root: Path,
     manifest: RunnerCapsuleManifest,
 ) -> None:
@@ -403,7 +419,7 @@ class VerifiedRunnerApproval:
     authority_digest: str
 
 
-def compute_runner_identity(
+def compute_runner_identity(  # pragma: no cover - v0.1 authoring disabled
     adapter_config_path: Path,
     *,
     model_profile: Mapping[str, Any],
@@ -489,7 +505,7 @@ def compute_runner_identity(
     )
 
 
-def approve_runner(
+def approve_runner(  # pragma: no cover - v0.1 authoring disabled
     identity: RunnerIdentity,
     authority: PrivateExecutionAuthority,
 ) -> RunnerApproval:
@@ -522,13 +538,17 @@ def verify_runner_approval(
 ) -> VerifiedRunnerApproval:
     """Verify one approval against its authority and freshly recomputed identity."""
 
-    if set(value) != {
-        "schemaVersion",
-        "approvalId",
-        "approvalDigest",
-        "identityDigest",
-        "statement",
-    } or value.get("schemaVersion") != "runner-approval-envelope-v2":
+    if (
+        set(value)
+        != {
+            "schemaVersion",
+            "approvalId",
+            "approvalDigest",
+            "identityDigest",
+            "statement",
+        }
+        or value.get("schemaVersion") != "runner-approval-envelope-v2"
+    ):
         raise RunnerIdentityError("runner approval envelope is malformed")
     approval_id = _require_digest(value.get("approvalId"), "runner approval ID")
     approval_digest = _require_digest(value.get("approvalDigest"), "runner approval digest")
@@ -567,13 +587,17 @@ def verify_embedded_runner_approval(
 ) -> VerifiedRunnerApproval:
     """Verify a sealed approval and its internally content-addressed identity."""
 
-    if set(value) != {
-        "schemaVersion",
-        "approvalId",
-        "approvalDigest",
-        "identityDigest",
-        "statement",
-    } or value.get("schemaVersion") != "runner-approval-envelope-v2":
+    if (
+        set(value)
+        != {
+            "schemaVersion",
+            "approvalId",
+            "approvalDigest",
+            "identityDigest",
+            "statement",
+        }
+        or value.get("schemaVersion") != "runner-approval-envelope-v2"
+    ):
         raise RunnerIdentityError("runner approval envelope is malformed")
     approval_id = _require_digest(value.get("approvalId"), "runner approval ID")
     approval_digest = _require_digest(value.get("approvalDigest"), "runner approval digest")
@@ -632,7 +656,9 @@ def load_runner_approval(path: Path) -> Mapping[str, Any]:
     return cast(Mapping[str, Any], value)
 
 
-def _resolved_executable(config: ExternalAdapterConfig) -> Path:
+def _resolved_executable(  # pragma: no cover - v0.1 authoring disabled
+    config: ExternalAdapterConfig,
+) -> Path:
     raw = config.command[0]
     candidate = Path(raw)
     if config.schema_version == "eval-external-adapter-config-v3":
@@ -652,7 +678,10 @@ def _resolved_executable(config: ExternalAdapterConfig) -> Path:
         raise RunnerIdentityError("runner executable could not be resolved") from exc
 
 
-def _tree_digest(root: Path, context: str) -> str:
+def _tree_digest(  # pragma: no cover - v0.1 authoring disabled
+    root: Path,
+    context: str,
+) -> str:
     absolute = Path(root).expanduser().absolute()
     _reject_symlink_components(absolute, context)
     try:

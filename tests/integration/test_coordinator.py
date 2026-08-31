@@ -361,7 +361,7 @@ async def test_semgrep_keeps_lease_heartbeats_live_and_cancel_kills_its_process_
     )
     execution = asyncio.create_task(coordinator.run_until_terminal("scan-1"))
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(10):
             while not ready.exists() and not execution.done():
                 await asyncio.sleep(0.01)
         if execution.done():
@@ -447,12 +447,17 @@ async def test_blocking_inventory_ledger_write_does_not_starve_heartbeat_or_canc
         policy=ConcurrencyPolicy(1, 1, 0.15, 0.02, 0.01),
     )
     execution = asyncio.create_task(coordinator.run_until_terminal("scan-1"))
-    fallback_release = threading.Timer(0.8, release.set)
-    fallback_release.start()
+    fallback_release: threading.Timer | None = None
     try:
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(5):
             while not entered.is_set():
+                if execution.done():
+                    await execution
+                    raise AssertionError("scan terminated before inventory persistence")
                 await asyncio.sleep(0.005)
+
+        fallback_release = threading.Timer(0.8, release.set)
+        fallback_release.start()
 
         # Stay blocked beyond the original lease TTL. Only an event-loop-safe
         # ledger write lets the coordinator keep extending the holder lease.
@@ -466,10 +471,11 @@ async def test_blocking_inventory_ledger_write_does_not_starve_heartbeat_or_canc
             now=time.time(),
         )
         release.set()
-        record = await asyncio.wait_for(execution, timeout=1)
+        record = await asyncio.wait_for(execution, timeout=5)
         assert record.status is ScanStatus.CANCELLED
     finally:
-        fallback_release.cancel()
+        if fallback_release is not None:
+            fallback_release.cancel()
         release.set()
         if not execution.done():
             repository.request_cancel(

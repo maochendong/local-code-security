@@ -154,8 +154,7 @@ class CandidateRecord:
         return {
             "findingId": f"finding_{fingerprint.rsplit(':', 1)[-1][:24]}",
             "occurrenceId": (
-                "occurrence_"
-                f"{digest_components('occurrence-v1', scan_id, self.candidate_id)[:24]}"
+                f"occurrence_{digest_components('occurrence-v1', scan_id, self.candidate_id)[:24]}"
             ),
             "fingerprint": fingerprint,
             "title": self.title,
@@ -452,8 +451,7 @@ def _canonical_candidate(
     candidate_id = f"candidate_{digest_components('candidate-id-v1', identity_key)[:24]}"
     cwe_value = raw.get("cwe")
     if not isinstance(cwe_value, list) or any(
-        not isinstance(item, str) or not re.fullmatch(r"CWE-[0-9]+", item)
-        for item in cwe_value
+        not isinstance(item, str) or not re.fullmatch(r"CWE-[0-9]+", item) for item in cwe_value
     ):
         raise CandidateError("cwe must be an array of CWE identifiers")
     candidate = CandidateRecord(

@@ -139,9 +139,9 @@ class ArtifactStore:
                 "scan-manifest.json": canonical_bytes(manifest),
                 "findings.json": canonical_bytes(findings),
                 "coverage.json": canonical_bytes(coverage),
-                "report.md": render_markdown(
-                    manifest, findings, coverage, control_coverage
-                ).encode("utf-8"),
+                "report.md": render_markdown(manifest, findings, coverage, control_coverage).encode(
+                    "utf-8"
+                ),
                 "exports/results.sarif": canonical_bytes(
                     render_sarif(manifest, findings, coverage, control_coverage)
                 ),
@@ -254,9 +254,7 @@ class ArtifactStore:
         if max_bytes is not None and reference.size_bytes > max_bytes:
             raise ArtifactError("artifact exceeds the configured read limit")
         effective_max_bytes = (
-            reference.size_bytes
-            if max_bytes is None
-            else min(reference.size_bytes, max_bytes)
+            reference.size_bytes if max_bytes is None else min(reference.size_bytes, max_bytes)
         )
         path = self._artifact_path(reference.relative_path)
         _require_no_symlink_components(path, self._root)

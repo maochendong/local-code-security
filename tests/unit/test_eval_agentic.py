@@ -66,9 +66,7 @@ def _suite_result(*, passed: bool, failed: list[str] | None = None) -> dict[str,
 def test_agentic_profile_constructs_with_stable_protocol_id() -> None:
     raw = _profile()
     reordered = deepcopy(raw)
-    reordered["protocolInputs"] = dict(
-        reversed(list(reordered["protocolInputs"].items()))
-    )
+    reordered["protocolInputs"] = dict(reversed(list(reordered["protocolInputs"].items())))
 
     profile = EvalProfile.from_mapping(raw)
     same = EvalProfile.from_mapping(reordered)
@@ -92,9 +90,7 @@ def test_agentic_mode_requires_concrete_agent_toolset_and_adapter(
     ("track", "mode"),
     (("scanner-e2e", "scanner"), ("model-capability-core", "core")),
 )
-def test_scanner_and_core_modes_still_allow_null_agent_fields(
-    track: str, mode: str
-) -> None:
+def test_scanner_and_core_modes_still_allow_null_agent_fields(track: str, mode: str) -> None:
     raw = _profile(track=track, mode=mode, agent=None, toolset=None)
     profile = EvalProfile.from_mapping(raw)
     assert profile.track == track

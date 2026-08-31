@@ -189,9 +189,7 @@ def advance_to_finalization(repository: SQLiteScanRepository, lease: Lease) -> N
         )
         current = ScanPhase.SEMANTIC_CHUNKS
     start = STANDARD_PHASE_ORDER.index(current)
-    for index, (expected, requested) in enumerate(
-        pairwise(STANDARD_PHASE_ORDER[start:]), start=1
-    ):
+    for index, (expected, requested) in enumerate(pairwise(STANDARD_PHASE_ORDER[start:]), start=1):
         assert repository.promote_phase(
             scan_id=lease.scan_id,
             lease_id=lease.lease_id,
@@ -926,9 +924,7 @@ def test_formal_contract_rejects_an_unrecorded_inventory_snapshot(
         lease_ttl_seconds=100.0,
     )
     assert lease is not None
-    for index, (expected, requested) in enumerate(
-        pairwise(STANDARD_PHASE_ORDER[1:]), start=1
-    ):
+    for index, (expected, requested) in enumerate(pairwise(STANDARD_PHASE_ORDER[1:]), start=1):
         assert repository.promote_phase(
             scan_id=lease.scan_id,
             lease_id=lease.lease_id,

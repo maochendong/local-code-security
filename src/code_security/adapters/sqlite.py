@@ -37,17 +37,11 @@ from code_security.domain.states import (
 )
 
 MIGRATION_VERSION: Final = 8
-REQUIRED_ARTIFACT_KINDS: Final = frozenset(
-    {"manifest", "findings", "coverage", "report", "sarif"}
-)
-CONTROL_REQUIRED_ARTIFACT_KINDS: Final = frozenset(
-    {*REQUIRED_ARTIFACT_KINDS, "control_coverage"}
-)
+REQUIRED_ARTIFACT_KINDS: Final = frozenset({"manifest", "findings", "coverage", "report", "sarif"})
+CONTROL_REQUIRED_ARTIFACT_KINDS: Final = frozenset({*REQUIRED_ARTIFACT_KINDS, "control_coverage"})
 ALLOWED_ARTIFACT_KINDS: Final = CONTROL_REQUIRED_ARTIFACT_KINDS
 _CONTROL_REJECTION_REASON_PATTERN: Final = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
-_CONTROL_OBSERVATION_ID_PATTERN: Final = re.compile(
-    r"^control-observation:[0-9a-f]{64}$"
-)
+_CONTROL_OBSERVATION_ID_PATTERN: Final = re.compile(r"^control-observation:[0-9a-f]{64}$")
 _CONTROL_REJECTION_ID_PATTERN: Final = re.compile(r"^control-rejection:[0-9a-f]{64}$")
 _CONTROL_OBSERVATION_ROLES: Final = frozenset(
     {"entrypoint", "source", "root_control", "sink", "evidence"}
@@ -1745,9 +1739,7 @@ class SQLiteScanRepository:
                     raise RepositoryError("control observations have a conflicting retry")
                 return True
             if existing:
-                raise RepositoryError(
-                    "control observation rows exist without an accepted snapshot"
-                )
+                raise RepositoryError("control observation rows exist without an accepted snapshot")
             for item in normalized:
                 if item.accepted:
                     self._verify_control_observation_locations_locked(
@@ -1783,8 +1775,7 @@ class SQLiteScanRepository:
                         item.rationale,
                         _json(
                             tuple(
-                                _control_location_mapping(location)
-                                for location in item.locations
+                                _control_location_mapping(location) for location in item.locations
                             )
                         ),
                         item.evidence_digest,
@@ -1852,9 +1843,10 @@ class SQLiteScanRepository:
             )
             if phase is None:
                 return False
-            if self._scan_has_control_catalog_locked(
-                connection, scan_id=scan_id
-            ) and {item.control_id for item in normalized} != _frozen_control_ids():
+            if (
+                self._scan_has_control_catalog_locked(connection, scan_id=scan_id)
+                and {item.control_id for item in normalized} != _frozen_control_ids()
+            ):
                 raise RepositoryError(
                     "control assessment projection must contain the exact frozen catalog"
                 )
@@ -1900,9 +1892,7 @@ class SQLiteScanRepository:
             )
             assessed = sum(item.disposition != "not_assessed" for item in normalized)
             violated = sum(item.disposition == "violated" for item in normalized)
-            follow_up = sum(
-                item.disposition == "needs_follow_up" for item in normalized
-            )
+            follow_up = sum(item.disposition == "needs_follow_up" for item in normalized)
             connection.execute(
                 """
                 UPDATE scan_progress SET
@@ -3115,9 +3105,7 @@ class SQLiteScanRepository:
             if existing:
                 raise RepositoryError("uncommitted finding occurrences already exist")
 
-            expected = self._expected_finding_projections_locked(
-                connection, scan_id=scan_id
-            )
+            expected = self._expected_finding_projections_locked(connection, scan_id=scan_id)
             if projected != expected:
                 raise RepositoryError(
                     "finding projection does not match the canonical reportable candidate set"
@@ -3155,8 +3143,7 @@ class SQLiteScanRepository:
                         or persisted.fingerprint != item.fingerprint
                         or persisted.rule_id != item.rule_id
                         or persisted.identity_anchor != item.identity_anchor
-                        or persisted.instance_discriminator
-                        != item.instance_discriminator
+                        or persisted.instance_discriminator != item.instance_discriminator
                     ):
                         raise RepositoryError(
                             "finding fingerprint already has conflicting canonical identity"
@@ -3287,9 +3274,7 @@ class SQLiteScanRepository:
             (scan_id,),
         ).fetchall()
         return tuple(
-            _canonical_projection_from_candidate_row(
-                connection, scan_id=scan_id, row=row
-            )
+            _canonical_projection_from_candidate_row(connection, scan_id=scan_id, row=row)
             for row in rows
         )
 
@@ -4936,9 +4921,7 @@ class SQLiteScanRepository:
         now: float,
         allowed_phases: Sequence[ScanPhase],
     ) -> ScanPhase | None:
-        row = connection.execute(
-            "SELECT status FROM scans WHERE scan_id=?", (scan_id,)
-        ).fetchone()
+        row = connection.execute("SELECT status FROM scans WHERE scan_id=?", (scan_id,)).fetchone()
         if row is not None and ScanStatus(row["status"]).is_terminal:
             raise RepositoryError("terminal scan control ledger is immutable")
         return SQLiteScanRepository._holder_phase(
@@ -5009,9 +4992,7 @@ class SQLiteScanRepository:
         return tuple(_control_assessment_from_row(row) for row in rows)
 
     @staticmethod
-    def _scan_has_control_catalog_locked(
-        connection: sqlite3.Connection, *, scan_id: str
-    ) -> bool:
+    def _scan_has_control_catalog_locked(connection: sqlite3.Connection, *, scan_id: str) -> bool:
         row = connection.execute(
             "SELECT recipe_json FROM scans WHERE scan_id=?", (scan_id,)
         ).fetchone()
@@ -5064,13 +5045,10 @@ class SQLiteScanRepository:
         ).fetchone()
         findings_projected = progress is not None and bool(progress["findings_projected"])
         if not findings_projected:
-            raise RepositoryError(
-                "control assessments require an explicit canonical projection"
-            )
+            raise RepositoryError("control assessments require an explicit canonical projection")
         for entry in entries:
             if any(
-                observation_links.get(observation_id, (None, None))[0]
-                != entry.control_id
+                observation_links.get(observation_id, (None, None))[0] != entry.control_id
                 for observation_id in entry.observation_ids
             ):
                 raise RepositoryError(
@@ -5081,10 +5059,7 @@ class SQLiteScanRepository:
                     {
                         candidate_id
                         for observation_id in entry.observation_ids
-                        if (
-                            candidate_id := observation_links[observation_id][1]
-                        )
-                        is not None
+                        if (candidate_id := observation_links[observation_id][1]) is not None
                     }
                 )
             )
@@ -5107,9 +5082,7 @@ class SQLiteScanRepository:
                 )
             )
             if entry.finding_ids != expected_finding_ids:
-                raise RepositoryError(
-                    "control assessment must use the exact projected Finding set"
-                )
+                raise RepositoryError("control assessment must use the exact projected Finding set")
 
     @staticmethod
     def _verify_control_observation_locations_locked(
@@ -5431,9 +5404,7 @@ class SQLiteScanRepository:
         payload: Mapping[str, Any],
         now: float,
     ) -> int | None:
-        row = connection.execute(
-            "SELECT status FROM scans WHERE scan_id=?", (scan_id,)
-        ).fetchone()
+        row = connection.execute("SELECT status FROM scans WHERE scan_id=?", (scan_id,)).fetchone()
         if row is None:
             raise RepositoryError("event references an unknown scan")
         if ScanStatus(row["status"]).is_terminal:
@@ -5754,8 +5725,7 @@ def _finding_projection_entry(
     _require_identifier("finding candidate_id", candidate_id)
     occurrence_id = _required_text("finding occurrence_id", item.occurrence_id)
     expected_occurrence_id = (
-        "occurrence_"
-        f"{digest_components('occurrence-v1', scan_id, candidate_id)[:24]}"
+        f"occurrence_{digest_components('occurrence-v1', scan_id, candidate_id)[:24]}"
     )
     if occurrence_id != expected_occurrence_id:
         raise ValueError("occurrence_id does not match its scan candidate")
@@ -5824,8 +5794,7 @@ def _canonical_projection_from_candidate_row(
         identity_anchor=str(row["stable_key"]),
         instance_discriminator=str(row["instance_discriminator"]),
         occurrence_id=(
-            "occurrence_"
-            f"{digest_components('occurrence-v1', scan_id, candidate_id)[:24]}"
+            f"occurrence_{digest_components('occurrence-v1', scan_id, candidate_id)[:24]}"
         ),
         candidate_id=candidate_id,
         title=str(row["title"]),
@@ -5955,9 +5924,7 @@ def _control_observation_entry(item: ControlObservationEntry) -> ControlObservat
     task_id = _bounded_text("control observation task_id", item.task_id, maximum=256)
     _require_identifier("control observation task_id", task_id)
     evidence_digest = require_sha256(item.evidence_digest)
-    candidate_id = _optional_identifier(
-        "control observation candidate_id", item.candidate_id
-    )
+    candidate_id = _optional_identifier("control observation candidate_id", item.candidate_id)
     locations = tuple(
         sorted(
             (_control_observation_location_entry(location) for location in item.locations),
@@ -5980,9 +5947,7 @@ def _control_observation_entry(item: ControlObservationEntry) -> ControlObservat
             raise ValueError("accepted observation cannot have a rejection reason")
         if _CONTROL_OBSERVATION_ID_PATTERN.fullmatch(item.observation_id) is None:
             raise ValueError("accepted observation has an invalid observation ID")
-        rationale = _bounded_text(
-            "control observation rationale", item.rationale, maximum=2000
-        )
+        rationale = _bounded_text("control observation rationale", item.rationale, maximum=2000)
         if item.kind != "insufficient" and not locations:
             raise ValueError("positive and violation observations require evidence")
         expected_digest = canonical_sha256(
@@ -6113,10 +6078,7 @@ def _control_assessment_entry(item: ControlAssessmentEntry) -> ControlAssessment
         "not_assessed",
     }:
         raise ValueError("unknown control assessment disposition")
-    if (
-        item.disposition == "not_assessed"
-        and item.control_id not in _frozen_manual_control_ids()
-    ):
+    if item.disposition == "not_assessed" and item.control_id not in _frozen_manual_control_ids():
         raise ValueError("not_assessed is restricted to manual evidence controls")
     references: dict[str, tuple[str, ...]] = {}
     for name, values in (
@@ -6133,9 +6095,7 @@ def _control_assessment_entry(item: ControlAssessmentEntry) -> ControlAssessment
     reason = _bounded_text("control assessment reason", item.reason, maximum=2000)
     has_findings = bool(references["finding_ids"])
     if (item.disposition == "violated") != has_findings:
-        raise ValueError(
-            "violated disposition must exactly match non-empty Finding references"
-        )
+        raise ValueError("violated disposition must exactly match non-empty Finding references")
     return ControlAssessmentEntry(
         item.control_id,
         item.disposition,
@@ -6333,9 +6293,7 @@ def _model_call_entry(item: ModelCallEntry) -> ModelCallEntry:
     _require_nonnegative_integer("request_count", item.request_count)
     _require_nonnegative_integer("measured_input_tokens", item.measured_input_tokens)
     _require_nonnegative_integer("measured_output_tokens", item.measured_output_tokens)
-    _require_nonnegative_integer(
-        "usage_unavailable_count", item.usage_unavailable_count
-    )
+    _require_nonnegative_integer("usage_unavailable_count", item.usage_unavailable_count)
     if item.usage_unavailable_count > item.request_count:
         raise ValueError("usage_unavailable_count cannot exceed request_count")
     if item.request_count == 0 and (

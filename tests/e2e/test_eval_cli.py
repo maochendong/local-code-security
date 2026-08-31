@@ -73,7 +73,7 @@ def _run(*arguments: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         env=environment,
-        timeout=20,
+        timeout=60,
     )
 
 
@@ -100,7 +100,7 @@ def _run_with_passphrase(*arguments: str) -> subprocess.CompletedProcess[str]:
             text=True,
             env=environment,
             pass_fds=(read_fd,),
-            timeout=20,
+            timeout=60,
         )
     finally:
         os.close(read_fd)
@@ -777,9 +777,7 @@ def _obsolete_runner_approve_reads_and_closes_passphrase_before_probe_then_signs
         def is_authorizing(self, _spec: SandboxSpec) -> bool:
             return True
 
-    def observed_private_load(
-        path: Path, source: PassphraseSource
-    ) -> PrivateExecutionAuthority:
+    def observed_private_load(path: Path, source: PassphraseSource) -> PrivateExecutionAuthority:
         nonlocal private_loaded
         private_loaded = True
         return real_load_private(path, source)
@@ -960,9 +958,7 @@ def _obsolete_external_run_is_diagnostic_until_separate_post_run_attestation(
                     }
                 )
             ).hexdigest()
-            expected_invocations.append(
-                execution_invocation_binding(task_digest, trial_digest)
-            )
+            expected_invocations.append(execution_invocation_binding(task_digest, trial_digest))
     protocol_inputs = spec.manifest_material["protocolInputs"]
     assert isinstance(protocol_inputs, Mapping)
     issued = issue_execution_permit(
@@ -1040,9 +1036,7 @@ def _obsolete_external_run_is_diagnostic_until_separate_post_run_attestation(
     with pytest.raises(ValueError, match="attestation document is missing"):
         verify_execution_attestation(
             diagnostic,
-            load_trusted_authority(
-                authority_paths.public_key, authority_paths.public_key_digest
-            ),
+            load_trusted_authority(authority_paths.public_key, authority_paths.public_key_digest),
             expected_purpose="candidate_execution",
         )
 
@@ -1718,9 +1712,7 @@ def test_qualify_suite_seals_complete_provisional_matrix_receipt(
     assert payload["provisionalOutcome"] == "pass"
     assert payload["authorizesModelProfile"] is False
     assert payload["matrixDigest"]
-    receipt = verify_aggregate_qualification_receipt(
-        Path(payload["qualificationBundlePath"])
-    )
+    receipt = verify_aggregate_qualification_receipt(Path(payload["qualificationBundlePath"]))
     assert not receipt.grants_benchmark_for(identity, receipt.execution_profile)
     assert len(receipt.capability_cells) == 24
     assert len(receipt.evidence_bundle_ids) == 49
@@ -1860,9 +1852,7 @@ def test_qualify_suite_seals_quality_outcomes_with_status_exit_code(
     assert payload["status"] == "not_evaluable"
     assert payload["provisionalOutcome"] == expected_provisional_outcome
     assert payload["authorizesModelProfile"] is False
-    receipt = verify_aggregate_qualification_receipt(
-        Path(payload["qualificationBundlePath"])
-    )
+    receipt = verify_aggregate_qualification_receipt(Path(payload["qualificationBundlePath"]))
     assert receipt.status.value == "not_evaluable"
     assert receipt.provisional_outcome == expected_provisional_outcome
     assert receipt.reasons

@@ -201,7 +201,7 @@ class TestSeatbeltProfile:
         spec = _spec(tmp_path)
         profile = MacOSSeatbeltSandbox().render_profile(spec)
         work = str(spec.agent_work.resolve())
-        assert f"(allow file-write*\n  (subpath \"{work}\")\n  (literal \"/dev/null\"))" in profile
+        assert f'(allow file-write*\n  (subpath "{work}")\n  (literal "/dev/null"))' in profile
         assert profile.count("allow file-write*") == 1
 
     def test_extra_readonly_paths_included(self, tmp_path: Path) -> None:
@@ -261,9 +261,7 @@ class TestLinuxBwrapSandbox:
 
         assert LinuxBwrapSandbox().is_authorizing(spec) is False
 
-    def test_wrap_argv_shape(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_wrap_argv_shape(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bwrap")
         spec = _spec(tmp_path)
         sandbox = LinuxBwrapSandbox()
@@ -279,9 +277,7 @@ class TestLinuxBwrapSandbox:
         assert state not in wrapped
         assert wrapped[-2:] == ["/usr/bin/python3", "agent.py"]
 
-    def test_endpoint_shares_network(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_endpoint_shares_network(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bwrap")
         spec = _spec(tmp_path, endpoint=("203.0.113.10", 443))
         wrapped = LinuxBwrapSandbox().wrap_argv(["/bin/true"], spec)
@@ -352,9 +348,7 @@ class TestSelectSandbox:
         assert isinstance(selected, UnsandboxedAgent)
         assert selected.degraded is True
 
-    def test_unsupported_platform(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_unsupported_platform(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(agent_sandbox.platform, "system", lambda: "FreeBSD")
         with pytest.raises(AgentSandboxUnavailable, match="unsupported platform"):
             select_sandbox(_spec(tmp_path), allow_unsandboxed=False)

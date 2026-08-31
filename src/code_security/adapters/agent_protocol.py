@@ -191,9 +191,7 @@ def parse_agent_line(
     report a version-mismatch error explicitly.
     """
     if len(line) > MAX_LINE_BYTES:
-        raise AgentProtocolError(
-            f"line length {len(line)} exceeds {MAX_LINE_BYTES} bytes"
-        )
+        raise AgentProtocolError(f"line length {len(line)} exceeds {MAX_LINE_BYTES} bytes")
     try:
         text = line.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -261,9 +259,7 @@ def parse_host_line(line: bytes) -> HostTaskStart | HostToolResult | HostTaskCan
     reading host messages from stdin.
     """
     if len(line) > MAX_LINE_BYTES:
-        raise AgentProtocolError(
-            f"line length {len(line)} exceeds {MAX_LINE_BYTES} bytes"
-        )
+        raise AgentProtocolError(f"line length {len(line)} exceeds {MAX_LINE_BYTES} bytes")
     try:
         text = line.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -426,9 +422,7 @@ def _parse_task_start(value: dict[str, Any]) -> HostTaskStart:
     )
     context_budget = value["contextBudget"]
     if not isinstance(context_budget, int) or isinstance(context_budget, bool):
-        raise AgentProtocolError(
-            f"{TASK_START_TYPE}: field 'contextBudget' must be an integer"
-        )
+        raise AgentProtocolError(f"{TASK_START_TYPE}: field 'contextBudget' must be an integer")
     input_value = value.get("input", {})
     if not isinstance(input_value, dict):
         raise AgentProtocolError(f"{TASK_START_TYPE}: field 'input' must be an object")
@@ -479,14 +473,10 @@ def _parse_tool_result(value: dict[str, Any]) -> HostToolResult:
         raise AgentProtocolError(f"{TOOL_RESULT_TYPE}: field 'ok' must be a boolean")
     result = value.get("result")
     if result is not None and not isinstance(result, dict):
-        raise AgentProtocolError(
-            f"{TOOL_RESULT_TYPE}: field 'result' must be an object or null"
-        )
+        raise AgentProtocolError(f"{TOOL_RESULT_TYPE}: field 'result' must be an object or null")
     error = value.get("error")
     if error is not None and not isinstance(error, str):
-        raise AgentProtocolError(
-            f"{TOOL_RESULT_TYPE}: field 'error' must be a string or null"
-        )
+        raise AgentProtocolError(f"{TOOL_RESULT_TYPE}: field 'error' must be a string or null")
     return HostToolResult(
         call_id=_require_str(value, "callId", TOOL_RESULT_TYPE),
         ok=ok,

@@ -35,9 +35,7 @@ CONTROL_EVIDENCE_PROVENANCES: Final = frozenset(
         "external_execution",  # legacy diagnostic evidence; never authorizing
     }
 )
-_REQUEST_DIGEST_PROVENANCES: Final = frozenset(
-    {"external_diagnostic", "external_execution"}
-)
+_REQUEST_DIGEST_PROVENANCES: Final = frozenset({"external_diagnostic", "external_execution"})
 
 
 class ControlEvidenceError(ValueError):
@@ -161,24 +159,16 @@ class ControlEvidenceSet:
                 raise ControlEvidenceError("scanner control evidence budgetTier must be null")
             budget_tier: int | None = None
             if value.get("packetSetDigest") is not None:
-                raise ControlEvidenceError(
-                    "scanner control evidence packetSetDigest must be null"
-                )
+                raise ControlEvidenceError("scanner control evidence packetSetDigest must be null")
             packet_set_digest: str | None = None
         else:
-            phase = _choice(
-                value.get("phase"), ("control_assessment",), "phase"
-            )
+            phase = _choice(value.get("phase"), ("control_assessment",), "phase")
             budget_tier = _integer(value.get("budgetTier"), "budgetTier")
             if budget_tier not in CONTEXT_BUDGET_TIERS:
                 raise ControlEvidenceError("capability control evidence tier is not frozen")
-            packet_set_digest = _digest(
-                value.get("packetSetDigest"), "packetSetDigest"
-            )
+            packet_set_digest = _digest(value.get("packetSetDigest"), "packetSetDigest")
             if packet_set_digest != suite.trusted_packet_set_digest:
-                raise ControlEvidenceError(
-                    "capability control evidence packet set is not trusted"
-                )
+                raise ControlEvidenceError("capability control evidence packet set is not trusted")
         provenance = _choice(
             value.get("provenance"),
             tuple(sorted(CONTROL_EVIDENCE_PROVENANCES)),
@@ -186,9 +176,7 @@ class ControlEvidenceSet:
         )
         raw_trials = value.get("trials")
         if not isinstance(raw_trials, list) or len(raw_trials) != 3:
-            raise ControlEvidenceError(
-                "control evidence requires exactly three trials"
-            )
+            raise ControlEvidenceError("control evidence requires exactly three trials")
         trials = tuple(
             _parse_trial(
                 item,
@@ -207,9 +195,7 @@ class ControlEvidenceSet:
             )
         aggregate = aggregate_control_scores(
             tuple(
-                score_control_fixture(
-                    suite.by_task_id[row.task_id].gold, row.prediction
-                )
+                score_control_fixture(suite.by_task_id[row.task_id].gold, row.prediction)
                 for trial in trials
                 for row in trial.rows
             )
@@ -297,12 +283,10 @@ def _parse_trial(
     unknown = sorted(set(keys) - expected_keys)
     if missing or unknown:
         raise ControlEvidenceError(
-            f"{context} has unknown or missing trusted tasks: "
-            f"missing={missing}, unknown={unknown}"
+            f"{context} has unknown or missing trusted tasks: missing={missing}, unknown={unknown}"
         )
     scores = tuple(
-        score_control_fixture(suite.by_task_id[row.task_id].gold, row.prediction)
-        for row in rows
+        score_control_fixture(suite.by_task_id[row.task_id].gold, row.prediction) for row in rows
     )
     return ControlEvidenceTrial(trial_id, seed, rows, aggregate_control_scores(scores))
 
@@ -369,29 +353,16 @@ def _parse_row(
         prediction = ControlPredictionSet.from_mapping(
             _mapping(row.get("prediction"), f"{context}.prediction")
         )
-        if (
-            prediction.fixture_id != task_id
-            or prediction.fixture_digest != tree_digest
-        ):
-            raise ControlEvidenceError(
-                f"{context} prediction identity or digest mismatch"
-            )
-        expected_ids = {
-            assessment.control_id for assessment in trusted.gold.expected_assessments
-        }
-        predicted_ids = {
-            assessment.control_id for assessment in prediction.assessments
-        }
+        if prediction.fixture_id != task_id or prediction.fixture_digest != tree_digest:
+            raise ControlEvidenceError(f"{context} prediction identity or digest mismatch")
+        expected_ids = {assessment.control_id for assessment in trusted.gold.expected_assessments}
+        predicted_ids = {assessment.control_id for assessment in prediction.assessments}
         if not predicted_ids <= expected_ids:
-            raise ControlEvidenceError(
-                f"{context} prediction contains an unknown control"
-            )
+            raise ControlEvidenceError(f"{context} prediction contains an unknown control")
     except ControlEvalDataError as exc:
         raise ControlEvidenceError(f"{context} prediction is invalid: {exc}") from exc
     if execution.completed_ok != (prediction.status == "completed"):
-        raise ControlEvidenceError(
-            f"{context} execution and prediction status are inconsistent"
-        )
+        raise ControlEvidenceError(f"{context} execution and prediction status are inconsistent")
     if target == "scanner":
         return ControlEvidenceRow(
             task_id,
@@ -404,12 +375,8 @@ def _parse_row(
         )
     packet_id = _text(row.get("packetId"), f"{context}.packetId")
     packet_digest = _digest(row.get("packetDigest"), f"{context}.packetDigest")
-    placement = _choice(
-        row.get("evidencePlacement"), EVIDENCE_PLACEMENTS, f"{context}.placement"
-    )
-    estimated = _integer(
-        row.get("estimatedInputTokens"), f"{context}.estimatedInputTokens"
-    )
+    placement = _choice(row.get("evidencePlacement"), EVIDENCE_PLACEMENTS, f"{context}.placement")
+    estimated = _integer(row.get("estimatedInputTokens"), f"{context}.estimatedInputTokens")
     if row.get("tokenEstimatorId") != TOKEN_ESTIMATOR_ID:
         raise ControlEvidenceError(f"{context} token estimator identity mismatch")
     if row.get("tokenEstimatorDigest") != TOKEN_ESTIMATOR_DIGEST:
@@ -420,9 +387,7 @@ def _parse_row(
         f"{context}.evidenceOffsetTokens",
         allow_zero=True,
     )
-    evidence_tokens = _integer(
-        row.get("evidenceTokens"), f"{context}.evidenceTokens"
-    )
+    evidence_tokens = _integer(row.get("evidenceTokens"), f"{context}.evidenceTokens")
     assert budget_tier is not None
     usable = budget_tier - MIN_RESERVED_COMPLETION_TOKENS
     minimum = (usable * MIN_NEAR_TIER_PERCENT + 99) // 100
@@ -432,12 +397,11 @@ def _parse_row(
         raise ControlEvidenceError(f"{context} evidence token offset is outside context")
     midpoint_times_ten = (evidence_offset * 2 + evidence_tokens) * 5
     placement_matches = (
-        placement == "head" and midpoint_times_ten <= context_tokens * 2
-    ) or (
-        placement == "middle"
-        and context_tokens * 4 <= midpoint_times_ten <= context_tokens * 6
-    ) or (
-        placement == "tail" and midpoint_times_ten >= context_tokens * 8
+        (placement == "head" and midpoint_times_ten <= context_tokens * 2)
+        or (
+            placement == "middle" and context_tokens * 4 <= midpoint_times_ten <= context_tokens * 6
+        )
+        or (placement == "tail" and midpoint_times_ten >= context_tokens * 8)
     )
     if not placement_matches:
         raise ControlEvidenceError(f"{context} evidence placement is mislabeled")
@@ -452,9 +416,7 @@ def _parse_row(
         or evidence_offset != trusted_packet.evidence_offset_tokens
         or evidence_tokens != trusted_packet.evidence_tokens
     ):
-        raise ControlEvidenceError(
-            f"{context} does not match the trusted packet manifest"
-        )
+        raise ControlEvidenceError(f"{context} does not match the trusted packet manifest")
     return ControlEvidenceRow(
         task_id,
         cluster_id,
@@ -473,9 +435,7 @@ def _parse_row(
     )
 
 
-def _require_trust_digests(
-    value: Mapping[str, Any], suite: ControlQualificationSuite
-) -> None:
+def _require_trust_digests(value: Mapping[str, Any], suite: ControlQualificationSuite) -> None:
     expected = {
         "suiteDigest": suite.suite_digest,
         "corpusDigest": suite.corpus_digest,

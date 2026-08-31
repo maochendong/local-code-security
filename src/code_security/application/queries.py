@@ -211,9 +211,7 @@ class ScanQueryService:
         except (KeyError, RepositoryError, TypeError, ValueError) as exc:
             raise self._unavailable(record, "sealed artifact ledger is unavailable") from exc
         control_catalog_scan = _recipe_has_control_catalog(context.recipe)
-        expected_kinds = (
-            _CONTROL_ARTIFACT_KINDS if control_catalog_scan else _LEGACY_ARTIFACT_KINDS
-        )
+        expected_kinds = _CONTROL_ARTIFACT_KINDS if control_catalog_scan else _LEGACY_ARTIFACT_KINDS
         kinds = tuple(item.kind for item in references)
         if len(kinds) != len(set(kinds)) or set(kinds) != expected_kinds:
             label = "sealed control artifact set" if control_catalog_scan else "sealed artifact set"
@@ -321,19 +319,15 @@ class ScanQueryService:
                 or manifest.get("terminalReason") != record.terminal_reason
             ):
                 raise ContractError("sealed contract disagrees with the terminal scan ledger")
-            if _recipe_control_catalog_value(
-                context.recipe
-            ) != _recipe_control_catalog_value(manifest.get("recipe")):
-                raise ContractError(
-                    "sealed control catalog marker disagrees with the scan ledger"
-                )
+            if _recipe_control_catalog_value(context.recipe) != _recipe_control_catalog_value(
+                manifest.get("recipe")
+            ):
+                raise ContractError("sealed control catalog marker disagrees with the scan ledger")
             findings = payloads["findings"].get("findings")
             if not isinstance(findings, list):
                 raise ContractError("sealed findings contract is not an array")
             self._require_authoritative_occurrences(record, tuple(findings))
-            self._require_authoritative_control_ledger(
-                record, payloads["control_coverage"]
-            )
+            self._require_authoritative_control_ledger(record, payloads["control_coverage"])
             expected_report = render_markdown(
                 payloads["manifest"],
                 payloads["findings"],
@@ -460,9 +454,7 @@ class ScanQueryService:
                 scan_root=output_root,
                 schema_registry=self._schemas,
             )
-            payload = json.loads(
-                store.read_verified(artifact, max_bytes=self._max_artifact_bytes)
-            )
+            payload = json.loads(store.read_verified(artifact, max_bytes=self._max_artifact_bytes))
             self._schemas.validate("findings-v1", payload)
             findings = payload["findings"]
         except (

@@ -173,15 +173,11 @@ def _task_start_line() -> bytes:
 
 
 def _tool_ok_line(call_id: str, result: Mapping[str, Any]) -> bytes:
-    return host_message_bytes(
-        HostToolResult(call_id=call_id, ok=True, result=result, error=None)
-    )
+    return host_message_bytes(HostToolResult(call_id=call_id, ok=True, result=result, error=None))
 
 
 def _tool_err_line(call_id: str, error: str) -> bytes:
-    return host_message_bytes(
-        HostToolResult(call_id=call_id, ok=False, result=None, error=error)
-    )
+    return host_message_bytes(HostToolResult(call_id=call_id, ok=False, result=None, error=error))
 
 
 def _submit_ack_line(call_id: str) -> bytes:
@@ -322,9 +318,7 @@ def test_run_corrects_invalid_action_then_completes(
         host_lines=[_task_start_line(), _submit_ack_line("call_1")],
         responses=[
             _model_response(bad_content, usage={"prompt_tokens": 50, "completion_tokens": 5}),
-            _model_response(
-                _SUBMIT_CONTENT, usage={"prompt_tokens": 150, "completion_tokens": 15}
-            ),
+            _model_response(_SUBMIT_CONTENT, usage={"prompt_tokens": 150, "completion_tokens": 15}),
         ],
     )
     assert outcome.exit_code == EXIT_OK
@@ -399,9 +393,7 @@ def test_run_exits_4_after_two_submit_corrections(monkeypatch: pytest.MonkeyPatc
     )
     assert outcome.exit_code == EXIT_SUBMIT_REJECTED
     assert "rejected after corrections" in outcome.stderr
-    assert [type(message) for message in outcome.messages] == [AgentHello] + [
-        AgentToolCall
-    ] * 3
+    assert [type(message) for message in outcome.messages] == [AgentHello] + [AgentToolCall] * 3
     assert len(outcome.requests) == 3
 
 

@@ -90,9 +90,7 @@ async def test_foreground_scan_exit_code_priority_matrix(
     )
 
     assert result == expected
-    assert submitted["kwargs"]["fail_on_severity"] == (
-        Severity(threshold) if threshold else None
-    )
+    assert submitted["kwargs"]["fail_on_severity"] == (Severity(threshold) if threshold else None)
     output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert output[0] == {"scanId": "scan-1", "status": "queued"}
     assert output[1]["status"] == status.value

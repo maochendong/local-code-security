@@ -11,9 +11,7 @@ GOLD_ROOT = FIXTURES_ROOT / "gold"
 PERFECT_PREDICTIONS_ROOT = FIXTURES_ROOT / "predictions" / "perfect"
 EXPECTED_FIXTURE_COUNT = 23
 EXPECTED_REPORTABLE_GOLD = 20
-EXPECTED_CANONICAL_SHA256 = (
-    "3edc94c5f3d2280b30ed34ce69bde0dbfdae6bc27d966f9bfc7a024df64ca794"
-)
+EXPECTED_CANONICAL_SHA256 = "3edc94c5f3d2280b30ed34ce69bde0dbfdae6bc27d966f9bfc7a024df64ca794"
 
 
 def test_frozen_perfect_prediction_suite_passes_effectiveness_gates() -> None:

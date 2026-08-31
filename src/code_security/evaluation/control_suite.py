@@ -20,13 +20,9 @@ from .control_scorer import (
     ControlGoldFixture,
 )
 
-CONTROL_QUALIFICATION_SUITE_SCHEMA_VERSION: Final = (
-    "control-qualification-suite-v1"
-)
+CONTROL_QUALIFICATION_SUITE_SCHEMA_VERSION: Final = "control-qualification-suite-v1"
 CONTROL_QUALIFICATION_SUITE_ID: Final = "paired-control-corpus-v1"
-CONTROL_QUALIFICATION_SUITE_RESOURCE: Final = (
-    "control-qualification-suite-v1.json"
-)
+CONTROL_QUALIFICATION_SUITE_RESOURCE: Final = "control-qualification-suite-v1.json"
 CONTROL_PACKET_POLICY_SCHEMA_VERSION: Final = "control-task-packet-policy-v1"
 CONTROL_SCORER_CONTRACT_SCHEMA_VERSION: Final = "control-scorer-contract-v1"
 _OPAQUE_TASK_ID = re.compile(r"control-case-[0-9]{3}\Z")
@@ -88,9 +84,7 @@ class ControlQualificationSuite:
     schema_version: str = CONTROL_QUALIFICATION_SUITE_SCHEMA_VERSION
 
     @classmethod
-    def from_mapping(
-        cls, value: Mapping[str, Any]
-    ) -> ControlQualificationSuite:
+    def from_mapping(cls, value: Mapping[str, Any]) -> ControlQualificationSuite:
         expected_keys = {
             "schemaVersion",
             "suiteId",
@@ -117,9 +111,7 @@ class ControlQualificationSuite:
         corpus_digest = _digest(value.get("corpusDigest"), "corpusDigest")
         gold_digest = _digest(value.get("goldDigest"), "goldDigest")
         scorer_digest = _digest(value.get("scorerDigest"), "scorerDigest")
-        packet_policy_digest = _digest(
-            value.get("packetPolicyDigest"), "packetPolicyDigest"
-        )
+        packet_policy_digest = _digest(value.get("packetPolicyDigest"), "packetPolicyDigest")
         scorer_contract = _mapping(value.get("scorerContract"), "scorerContract")
         _validate_scorer_contract(scorer_contract)
         if _sha256(scorer_contract) != scorer_digest:
@@ -134,12 +126,8 @@ class ControlQualificationSuite:
             raise ControlQualificationSuiteError(
                 "control qualification suite must contain exactly 24 fixtures"
             )
-        fixtures = tuple(
-            _parse_fixture(item, index) for index, item in enumerate(raw_fixtures)
-        )
-        expected_task_ids = tuple(
-            f"control-case-{index:03d}" for index in range(1, 25)
-        )
+        fixtures = tuple(_parse_fixture(item, index) for index, item in enumerate(raw_fixtures))
+        expected_task_ids = tuple(f"control-case-{index:03d}" for index in range(1, 25))
         if tuple(item.task_id for item in fixtures) != expected_task_ids:
             raise ControlQualificationSuiteError(
                 "control qualification fixture identities must be exact, sorted, and opaque"
@@ -157,9 +145,7 @@ class ControlQualificationSuite:
                 raise ControlQualificationSuiteError(
                     "each control qualification pair must contain vulnerable and safe gold"
                 )
-        vulnerable_groups = {
-            item.gold.group for item in fixtures if not item.gold.safe
-        }
+        vulnerable_groups = {item.gold.group for item in fixtures if not item.gold.safe}
         if vulnerable_groups != set(CONTROL_REQUIRED_GROUPS):
             raise ControlQualificationSuiteError(
                 "control qualification suite does not cover every required group"
@@ -273,13 +259,9 @@ def _parse_fixture(value: object, index: int) -> TrustedControlFixture:
     gold_mapping = _mapping(fixture.get("gold"), f"{context}.gold")
     gold = ControlGoldFixture.from_mapping(gold_mapping)
     if gold.fixture_id != task_id:
-        raise ControlQualificationSuiteError(
-            f"{context} task identity does not match trusted gold"
-        )
+        raise ControlQualificationSuiteError(f"{context} task identity does not match trusted gold")
     if gold.fixture_digest != tree_digest:
-        raise ControlQualificationSuiteError(
-            f"{context} tree digest does not match trusted gold"
-        )
+        raise ControlQualificationSuiteError(f"{context} tree digest does not match trusted gold")
     return TrustedControlFixture(
         task_id,
         cluster_id,
@@ -300,9 +282,7 @@ def _validate_scorer_contract(value: Mapping[str, Any]) -> None:
         "minimumAutomatedDeterminacy": expected["minimumAutomatedDeterminacy"],
         "requiredGroups": expected["requiredGroups"],
     }
-    if _canonical(value, "scorerContract") != _canonical(
-        contract, "frozen scorer contract"
-    ):
+    if _canonical(value, "scorerContract") != _canonical(contract, "frozen scorer contract"):
         raise ControlQualificationSuiteError("scorerContract is not the frozen contract")
 
 
@@ -349,9 +329,7 @@ def _validate_packet_policy(value: Mapping[str, Any]) -> None:
     )
     if estimator != {
         "estimatorId": "conservative-token-estimator-v1",
-        "estimatorDigest": (
-            "d555621ebab24f1d1e559e2d1c2375b475c60ed3c5d9991e9c2cd3cab52d88b8"
-        ),
+        "estimatorDigest": ("d555621ebab24f1d1e559e2d1c2375b475c60ed3c5d9991e9c2cd3cab52d88b8"),
         "charsPerToken": 3.0,
         "safetyMargin": 0.25,
         "minimumUtilization": 0.9,
@@ -376,9 +354,7 @@ def _parse_trusted_packet_manifest(
         "trustedPacketManifest",
     )
     if manifest.get("schemaVersion") != "trusted-control-packet-manifest-v1":
-        raise ControlQualificationSuiteError(
-            "trustedPacketManifest schemaVersion is unsupported"
-        )
+        raise ControlQualificationSuiteError("trustedPacketManifest schemaVersion is unsupported")
     if manifest.get("packetSetId") != "trusted-control-capability-v1":
         raise ControlQualificationSuiteError("trustedPacketManifest packetSetId mismatch")
     packet_set_digest = _digest(
@@ -391,14 +367,11 @@ def _parse_trusted_packet_manifest(
             "trustedPacketManifest must contain exactly 864 packet metadata rows"
         )
     packet_metadata = tuple(
-        _parse_trusted_packet_metadata(item, index)
-        for index, item in enumerate(raw_metadata)
+        _parse_trusted_packet_metadata(item, index) for index, item in enumerate(raw_metadata)
     )
     packet_digests = tuple(item[0] for item in packet_metadata)
     if len(set(packet_digests)) != expected_count:
-        raise ControlQualificationSuiteError(
-            "trustedPacketManifest packet digests must be unique"
-        )
+        raise ControlQualificationSuiteError("trustedPacketManifest packet digests must be unique")
     phases = ("discovery", "control_assessment", "validation", "attack_path")
     tiers = (32_768, 49_152, 65_536)
     placements = ("head", "middle", "tail")
@@ -492,9 +465,7 @@ def _canonical(value: object, context: str) -> bytes:
     try:
         return canonical_bytes(value)
     except CanonicalizationError as exc:
-        raise ControlQualificationSuiteError(
-            f"{context} is not canonicalizable: {exc}"
-        ) from exc
+        raise ControlQualificationSuiteError(f"{context} is not canonicalizable: {exc}") from exc
 
 
 def _sha256(value: object) -> str:

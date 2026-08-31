@@ -12,8 +12,9 @@
 ### 实施记录（2026-08-30）
 
 - [x] Task 1–10 的功能与专项验收已落地。
-- [x] Task 11 的最终全量 lint、类型、测试、coverage 与 distribution 门禁已复核：
-  `1327 passed`、branch coverage `85.85%`，Ruff、mypy、wheel/sdist 与安装态入口均通过。
+- [x] Task 11 的最终全量 lint、类型、测试、coverage 与 distribution 门禁已复核；
+  2026-08-31 最新发布证据为 `1761 passed`、branch-aware coverage `85.17%`，Ruff、
+  mypy、wheel/sdist 与安装态入口均通过。
 - [ ] 真实 `DeepSeek-v4-flash` reference 与本地 Profile 的 endpoint、baseline、canary、
   power 和人工批准仍属外部资格门禁，不得用 Fake conformance 代替。
 
@@ -93,6 +94,7 @@ class ScanLedgerSink(Protocol):
     def sync_candidates(self, ledger: CandidateLedger) -> None: ...
     def record_file_coverage(self, coverage: FileCoverageSnapshot) -> None: ...
 
+
 class RepositoryScanLedgerSink:
     # 所有方法绑定 scan_id + lease_id + generation；0 行写入抛 StaleExecutor。
     ...
@@ -132,6 +134,7 @@ class DeepScanPolicy:
     max_discovery_passes: int = 12
     stop_after_consecutive_errors: int = 2
 
+
 class DeepPassController:
     def next_focus(self, evidence: AdaptiveEvidence) -> DeepFocus | None: ...
     def accept_success(self, *, new_candidates: int) -> DeepPassState: ...
@@ -169,9 +172,11 @@ class DiscoveryBatchResult:
     duplicate_candidates: int
     rejected_candidates: int
 
+
 class DiscoveryStrategy(Protocol):
-    async def run(self, context: DiscoveryContext, cancellation: CancellationToken) \
-            -> DiscoverySummary: ...
+    async def run(
+        self, context: DiscoveryContext, cancellation: CancellationToken
+    ) -> DiscoverySummary: ...
 ```
 
 - `StructuredPhaseRunner.discover` 接受 `pass_id/pass_index/focus/surface_ids/origin_kind`，返回

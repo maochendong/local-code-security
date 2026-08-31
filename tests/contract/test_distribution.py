@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import configparser
+import re
 import shutil
 import subprocess
 import tarfile
@@ -15,6 +16,32 @@ import pytest
 pytestmark = pytest.mark.integration
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+EXPECTED_RESOURCE_MEMBERS = frozenset(
+    {
+        "code_security/resources/controls/security-controls-v1.json",
+        "code_security/resources/evaluation/control-qualification-suite-v1.json",
+        "code_security/resources/policies/agent_system.md",
+        "code_security/resources/prompts/attack_path.md",
+        "code_security/resources/prompts/control_assessment.md",
+        "code_security/resources/prompts/discovery.md",
+        "code_security/resources/prompts/system.md",
+        "code_security/resources/prompts/threat_model.md",
+        "code_security/resources/prompts/validation.md",
+        "code_security/resources/schemas/attack-path-set-v1.schema.json",
+        "code_security/resources/schemas/candidate-set-v1.schema.json",
+        "code_security/resources/schemas/control-coverage-v1.schema.json",
+        "code_security/resources/schemas/control-observation-set-v1.schema.json",
+        "code_security/resources/schemas/coverage-v1.schema.json",
+        "code_security/resources/schemas/eval-manifest-v1.schema.json",
+        "code_security/resources/schemas/eval-manifest-v2.schema.json",
+        "code_security/resources/schemas/findings-v1.schema.json",
+        "code_security/resources/schemas/scan-manifest-v1.schema.json",
+        "code_security/resources/schemas/threat-model-v1.schema.json",
+        "code_security/resources/schemas/validation-set-v1.schema.json",
+        "code_security/resources/semgrep/python-security.yml",
+        "code_security/resources/taxonomy/v1.json",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,11 +102,70 @@ def _sdist_member(path: Path, suffix: str) -> bytes:
         return extracted.read()
 
 
+def _is_forbidden_release_member(member: str) -> bool:
+    """Reject runtime captures without excluding the bundled prompt cards."""
+
+    path = PurePosixPath(member)
+    parts = tuple(part.lower() for part in path.parts)
+    stem_tokens = tuple(token for token in re.split(r"[^a-z0-9]+", path.stem.lower()) if token)
+    stem_words = set(stem_tokens)
+    compact_stem = "".join(stem_tokens)
+    suffix = path.suffix.lower()
+
+    if "cache" in parts or "cache" in stem_words:
+        return True
+    if {"model", "response"} <= stem_words:
+        return True
+    if {"captured", "prompt"} <= stem_words or {"runtime", "prompt"} <= stem_words:
+        return True
+    if "transcript" in stem_words or "capture" in stem_words:
+        return True
+    return suffix in {".jpg", ".jpeg", ".png"} and "screenshot" in compact_stem
+
+
+def _expected_package_members() -> set[str]:
+    package_root = PROJECT_ROOT / "src" / "code_security"
+    source_modules = {
+        path.relative_to(PROJECT_ROOT / "src").as_posix()
+        for path in package_root.rglob("*.py")
+        if path.is_file()
+    }
+    return source_modules | set(EXPECTED_RESOURCE_MEMBERS)
+
+
+@pytest.mark.parametrize(
+    "member",
+    (
+        "code_security/runtime/model_response.json",
+        "code_security/runtime/captured_prompt.md",
+        "code_security/runtime/runtime-cache.json",
+        "code_security/generic-cache.json",
+        "code_security/runtime/screenshot.png",
+        "code_security/runtime/session-screenshot.jpg",
+        "code_security/runtime/session_screenshot.jpeg",
+    ),
+)
+def test_release_contract_rejects_runtime_capture_and_screenshot_names(member: str) -> None:
+    assert _is_forbidden_release_member(member)
+
+
+def test_release_contract_allows_bundled_static_prompt_resources() -> None:
+    assert not _is_forbidden_release_member("code_security/resources/prompts/control_assessment.md")
+
+
 def test_built_archives_contain_every_runtime_module_and_resource(
     built_distribution: BuiltDistribution,
 ) -> None:
     wheel = _wheel_members(built_distribution.wheel)
     sdist = _sdist_members(built_distribution.sdist)
+    expected_package = _expected_package_members()
+    wheel_package = {name for name in wheel if name.startswith("code_security/")}
+    sdist_package = {
+        name.removeprefix("src/") for name in sdist if name.startswith("src/code_security/")
+    }
+    assert wheel_package == expected_package
+    assert sdist_package == expected_package
+
     required_modules = {
         "code_security/mcp/__init__.py",
         "code_security/mcp/contracts.py",
@@ -89,12 +175,7 @@ def test_built_archives_contain_every_runtime_module_and_resource(
         "code_security/domain/deep.py",
         "code_security/evaluation/qualification_receipt.py",
     }
-    source_resources = PROJECT_ROOT / "src" / "code_security" / "resources"
-    required_resources = {
-        path.relative_to(PROJECT_ROOT / "src").as_posix()
-        for path in source_resources.rglob("*")
-        if path.is_file()
-    }
+    required_resources = set(EXPECTED_RESOURCE_MEMBERS)
 
     assert required_modules | required_resources <= wheel
     assert {f"src/{path}" for path in required_modules | required_resources} <= sdist
@@ -102,6 +183,14 @@ def test_built_archives_contain_every_runtime_module_and_resource(
     assert any(path.startswith("code_security/resources/prompts/") for path in wheel)
     assert "code_security/resources/taxonomy/v1.json" in wheel
     assert "code_security/resources/semgrep/python-security.yml" in wheel
+    control_resources = {
+        "code_security/resources/controls/security-controls-v1.json",
+        "code_security/resources/prompts/control_assessment.md",
+        "code_security/resources/schemas/control-observation-set-v1.schema.json",
+        "code_security/resources/schemas/control-coverage-v1.schema.json",
+    }
+    assert control_resources <= wheel
+    assert {f"src/{path}" for path in control_resources} <= sdist
 
 
 def test_wheel_metadata_freezes_dependency_and_console_script_contracts(
@@ -146,6 +235,7 @@ def test_release_archives_exclude_test_state_cache_and_secret_files(
         assert lowered_name not in {".env", "id_rsa", "id_ed25519", "credentials.json"}
         assert not lowered_name.endswith((".pem", ".key", ".p12"))
         assert "secret" not in lowered_name
+        assert not _is_forbidden_release_member(name)
 
 
 def test_distribution_metadata_passes_twine_or_equivalent_offline_checks(

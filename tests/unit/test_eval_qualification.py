@@ -114,12 +114,8 @@ def test_qualification_reports_each_trial_median_worst_and_bootstrap() -> None:
     now = datetime(2026, 8, 29, tzinfo=UTC)
     candidate_profile = _profile("candidate")
     reference_profile = _profile("reference")
-    candidate = _trials(
-        candidate_profile.benchmark_protocol_id, (0.88, 0.86, 0.87)
-    )
-    reference = _trials(
-        reference_profile.benchmark_protocol_id, (0.90, 0.90, 0.90)
-    )
+    candidate = _trials(candidate_profile.benchmark_protocol_id, (0.88, 0.86, 0.87))
+    reference = _trials(reference_profile.benchmark_protocol_id, (0.90, 0.90, 0.90))
 
     result = qualify_profile(
         candidate_profile,
@@ -201,9 +197,7 @@ def test_missing_unapproved_expired_or_drifted_baseline_is_not_evaluable() -> No
     )
 
     missing = qualify_profile(**common, baseline=None)
-    unapproved_state = replace(
-        _baseline(reference_profile, captured_at=now), approved=False
-    )
+    unapproved_state = replace(_baseline(reference_profile, captured_at=now), approved=False)
     unapproved = qualify_profile(**common, baseline=unapproved_state)
     expired = qualify_profile(
         **common,
@@ -250,12 +244,8 @@ def test_insufficient_power_remains_provisional() -> None:
 
 def test_illegal_track_mode_backend_cannot_be_qualified() -> None:
     now = datetime(2026, 8, 29, tzinfo=UTC)
-    candidate_profile = _profile(
-        "candidate", backend="local-agent-jsonl"
-    )
-    reference_profile = _profile(
-        "reference", backend="local-agent-jsonl"
-    )
+    candidate_profile = _profile("candidate", backend="local-agent-jsonl")
+    reference_profile = _profile("reference", backend="local-agent-jsonl")
 
     result = qualify_profile(
         candidate_profile,

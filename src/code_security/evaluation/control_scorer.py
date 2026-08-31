@@ -10,9 +10,7 @@ from code_security.domain.models import require_sha256
 
 CONTROL_GOLD_SCHEMA_VERSION: Final = "control-gold-v1"
 CONTROL_PREDICTION_SCHEMA_VERSION: Final = "control-prediction-v1"
-CONTROL_ABSOLUTE_THRESHOLDS_SCHEMA_VERSION: Final = (
-    "control-absolute-thresholds-v1"
-)
+CONTROL_ABSOLUTE_THRESHOLDS_SCHEMA_VERSION: Final = "control-absolute-thresholds-v1"
 CONTROL_REQUIRED_GROUPS: Final = (
     "authorization",
     "session-jwt",
@@ -21,9 +19,7 @@ CONTROL_REQUIRED_GROUPS: Final = (
     "sensitive-data",
     "tls",
 )
-CONTROL_ASSESSMENT_MODES: Final = frozenset(
-    {"static", "model", "hybrid", "manual_evidence"}
-)
+CONTROL_ASSESSMENT_MODES: Final = frozenset({"static", "model", "hybrid", "manual_evidence"})
 CONTROL_DISPOSITIONS: Final = frozenset(
     {"met", "violated", "not_applicable", "needs_follow_up", "not_assessed"}
 )
@@ -40,9 +36,7 @@ CONTROL_PREDICTION_STATUSES: Final = frozenset(
     }
 )
 _COMPLETED_STATUSES: Final = frozenset({"completed"})
-_DETERMINATE_DISPOSITIONS: Final = frozenset(
-    {"met", "violated", "not_applicable"}
-)
+_DETERMINATE_DISPOSITIONS: Final = frozenset({"met", "violated", "not_applicable"})
 _CONTROL_ID = re.compile(r"(?:AC|SE|API|TX|DP|FS|TR|MB)-[0-9]{3}\Z")
 
 
@@ -90,27 +84,20 @@ class ControlGoldFixture:
         )
         if value.get("schemaVersion") != CONTROL_GOLD_SCHEMA_VERSION:
             raise ControlEvalDataError(
-                "control gold fixture schemaVersion must be "
-                f"{CONTROL_GOLD_SCHEMA_VERSION!r}"
+                f"control gold fixture schemaVersion must be {CONTROL_GOLD_SCHEMA_VERSION!r}"
             )
         fixture_id = _text(value.get("fixtureId"), "control gold fixture.fixtureId")
-        fixture_digest = _digest(
-            value.get("fixtureDigest"), "control gold fixture.fixtureDigest"
-        )
+        fixture_digest = _digest(value.get("fixtureDigest"), "control gold fixture.fixtureDigest")
         safe = value.get("safe")
         if not isinstance(safe, bool):
             raise ControlEvalDataError("control gold fixture.safe must be a boolean")
-        group = _choice(
-            value.get("group"), CONTROL_REQUIRED_GROUPS, "control gold fixture.group"
-        )
+        group = _choice(value.get("group"), CONTROL_REQUIRED_GROUPS, "control gold fixture.group")
         raw_expected = _array(
             value.get("expectedAssessments"),
             "control gold fixture.expectedAssessments",
         )
         if not raw_expected:
-            raise ControlEvalDataError(
-                "control gold fixture.expectedAssessments must not be empty"
-            )
+            raise ControlEvalDataError("control gold fixture.expectedAssessments must not be empty")
         expected = tuple(
             _expected_assessment(item, index) for index, item in enumerate(raw_expected)
         )
@@ -139,9 +126,7 @@ class ControlGoldFixture:
                 "expectedAssessments"
             )
         if safe and violated:
-            raise ControlEvalDataError(
-                "safe control gold fixture cannot expect violated controls"
-            )
+            raise ControlEvalDataError("safe control gold fixture cannot expect violated controls")
         return cls(
             fixture_id,
             fixture_digest,
@@ -206,32 +191,23 @@ class ControlPredictionSet:
                 "control prediction set schemaVersion must be "
                 f"{CONTROL_PREDICTION_SCHEMA_VERSION!r}"
             )
-        fixture_id = _text(
-            value.get("fixtureId"), "control prediction set.fixtureId"
-        )
-        fixture_digest = _digest(
-            value.get("fixtureDigest"), "control prediction set.fixtureDigest"
-        )
+        fixture_id = _text(value.get("fixtureId"), "control prediction set.fixtureId")
+        fixture_digest = _digest(value.get("fixtureDigest"), "control prediction set.fixtureDigest")
         status = _choice(
             value.get("status"),
             tuple(sorted(CONTROL_PREDICTION_STATUSES)),
             "control prediction set.status",
         )
-        raw_assessments = _array(
-            value.get("assessments"), "control prediction set.assessments"
-        )
+        raw_assessments = _array(value.get("assessments"), "control prediction set.assessments")
         assessments = tuple(
-            _predicted_assessment(item, index)
-            for index, item in enumerate(raw_assessments)
+            _predicted_assessment(item, index) for index, item in enumerate(raw_assessments)
         )
         _require_sorted_unique(
             tuple(item.control_id for item in assessments),
             "control prediction set assessments",
         )
         if status not in _COMPLETED_STATUSES and assessments:
-            raise ControlEvalDataError(
-                "failed control prediction set cannot contain assessments"
-            )
+            raise ControlEvalDataError("failed control prediction set cannot contain assessments")
         return cls(fixture_id, fixture_digest, status, assessments)
 
     def to_mapping(self) -> dict[str, object]:
@@ -331,9 +307,7 @@ class ControlAggregateScore:
             else None
         )
 
-    def absolute_gates_pass(
-        self, thresholds: ControlAbsoluteThresholds | None = None
-    ) -> bool:
+    def absolute_gates_pass(self, thresholds: ControlAbsoluteThresholds | None = None) -> bool:
         gates = ControlAbsoluteThresholds() if thresholds is None else thresholds
         return (
             self.violation_recall is not None
@@ -371,17 +345,13 @@ def score_control_fixture(
         gold.fixture_id != predictions.fixture_id
         or gold.fixture_digest != predictions.fixture_digest
     ):
-        raise ControlEvalDataError(
-            "control gold and prediction fixture identity/digest differ"
-        )
+        raise ControlEvalDataError("control gold and prediction fixture identity/digest differ")
     execution_complete = predictions.status in _COMPLETED_STATUSES
     predicted = {item.control_id: item.disposition for item in predictions.assessments}
     expected_ids = {item.control_id for item in gold.expected_assessments}
     expected_violated = set(gold.expected_violated_controls)
     predicted_violated = {
-        control_id
-        for control_id, disposition in predicted.items()
-        if disposition == "violated"
+        control_id for control_id, disposition in predicted.items() if disposition == "violated"
     }
     violation_tp = len(expected_violated & predicted_violated) if execution_complete else 0
     violation_fn = len(expected_violated) - violation_tp
@@ -397,8 +367,7 @@ def score_control_fixture(
     manual_legal = not (set(predicted) - expected_ids)
     if manual_legal:
         manual_legal = all(
-            predicted.get(item.control_id) == "not_assessed"
-            for item in gold.manual_assessments
+            predicted.get(item.control_id) == "not_assessed" for item in gold.manual_assessments
         ) and all(
             predicted.get(item.control_id) != "not_assessed"
             for item in gold.automatic_assessments
@@ -459,13 +428,9 @@ def _expected_assessment(value: object, index: int) -> ExpectedControlAssessment
         f"{context}.disposition",
     )
     if mode == "manual_evidence" and disposition != "not_assessed":
-        raise ControlEvalDataError(
-            f"{context} manual_evidence disposition must be not_assessed"
-        )
+        raise ControlEvalDataError(f"{context} manual_evidence disposition must be not_assessed")
     if mode != "manual_evidence" and disposition == "not_assessed":
-        raise ControlEvalDataError(
-            f"{context} automatic disposition cannot be not_assessed"
-        )
+        raise ControlEvalDataError(f"{context} automatic disposition cannot be not_assessed")
     return ExpectedControlAssessment(control_id, mode, disposition)
 
 
@@ -501,8 +466,7 @@ def _strict_keys(value: Mapping[str, Any], required: set[str], context: str) -> 
     unknown = keys - required
     if missing or unknown:
         raise ControlEvalDataError(
-            f"{context} has invalid fields: missing={sorted(missing)}, "
-            f"unknown={sorted(unknown)}"
+            f"{context} has invalid fields: missing={sorted(missing)}, unknown={sorted(unknown)}"
         )
 
 

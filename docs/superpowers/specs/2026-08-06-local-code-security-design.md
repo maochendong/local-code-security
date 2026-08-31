@@ -1,7 +1,7 @@
 # Local Code Security 设计规格
 
 - 日期：2026-08-06
-- 状态：已确认；M1–M3/v0.1 功能已落地，最终离线发布门禁收口中，真实模型资格待外部证据
+- 状态：已确认；M1–M3/v0.1 功能与 security-controls-v1 已落地，最终离线发布门禁收口中，真实模型资格待外部证据
 - 命令名：`code-security`
 - 参考项目：[`openai/codex-security`](https://github.com/openai/codex-security/tree/442e5936a217978272fe4b5ff03468e821af4908)
 
@@ -673,6 +673,7 @@ max_total_input_tokens = 16000000
 scan-manifest.json
 findings.json
 coverage.json
+control-coverage.json（带 controlCatalog recipe marker 的新扫描）
 report.md
 exports/results.sarif
 ```

@@ -25,9 +25,7 @@ def test_deep_partial_contract_preserves_follow_up_surfaces_and_mode(
     repo.mkdir()
     (repo / "app.py").write_text("print('hello')\n", encoding="utf-8")
     inventory = build_inventory(repo)
-    file_coverage = FileCoverageSnapshot(
-        (FileCoverage("app.py", FileDisposition.REVIEWED),)
-    )
+    file_coverage = FileCoverageSnapshot((FileCoverage("app.py", FileDisposition.REVIEWED),))
     surface_coverage = CoverageSnapshot(
         tuple(
             SurfaceCoverage(
@@ -57,6 +55,6 @@ def test_deep_partial_contract_preserves_follow_up_surfaces_and_mode(
     verify_contract_bundle(bundle)
     assert bundle.manifest.payload["mode"] == "deep"
     assert bundle.manifest.payload["coverageComplete"] is False
-    assert {
-        item["disposition"] for item in bundle.coverage.payload["surfaces"]
-    } == {"needs_follow_up"}
+    assert {item["disposition"] for item in bundle.coverage.payload["surfaces"]} == {
+        "needs_follow_up"
+    }

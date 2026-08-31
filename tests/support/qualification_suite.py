@@ -248,9 +248,7 @@ def _scanner_bundle(
         for task_id, gold in scanner_gold.items()
     }
     computed_passed = (
-        _scanner_trial_passes(
-            tuple(scanner_scores.values()), ScannerAbsoluteThresholds()
-        )
+        _scanner_trial_passes(tuple(scanner_scores.values()), ScannerAbsoluteThresholds())
         and candidate_evidence
         and control_passed
     )
@@ -295,7 +293,9 @@ def _scanner_bundle(
                             origin=(
                                 "static"
                                 if origin == "staticOnly"
-                                else "model" if origin == "modelOnly" else None
+                                else "model"
+                                if origin == "modelOnly"
+                                else None
                             ),
                         ).to_mapping()
                         for origin in ("staticOnly", "modelOnly", "combined")
@@ -306,9 +306,7 @@ def _scanner_bundle(
         }
         for index, seed in ((1, 101), (2, 202), (3, 303))
     ]
-    for trial, evidence_trial in zip(
-        trials, parsed_control_evidence.trials, strict=True
-    ):
+    for trial, evidence_trial in zip(trials, parsed_control_evidence.trials, strict=True):
         trial["controlFixtures"] = [
             {
                 "fixtureId": row.task_id,
@@ -331,9 +329,7 @@ def _scanner_bundle(
             }
             for row in evidence_trial.rows
             for score in (
-                score_control_fixture(
-                    suite.by_task_id[row.task_id].gold, row.prediction
-                ),
+                score_control_fixture(suite.by_task_id[row.task_id].gold, row.prediction),
             )
         ]
     documents = {
@@ -686,9 +682,7 @@ def _capability_bundle(
                 ControlAssessmentTaskResult(
                     row.cluster_id,
                     score_control_fixture(
-                        load_bundled_control_qualification_suite()
-                        .by_task_id[row.task_id]
-                        .gold,
+                        load_bundled_control_qualification_suite().by_task_id[row.task_id].gold,
                         row.prediction,
                     ),
                     row.execution,
@@ -720,9 +714,7 @@ def _capability_bundle(
                     vulnerability_gold[task_id],
                     vulnerability_predictions[task_id],
                 )
-                phase_results.append(
-                    _phase_task_result(phase, cluster_id, score, telemetry)
-                )
+                phase_results.append(_phase_task_result(phase, cluster_id, score, telemetry))
                 task_rows.append(
                     {
                         "packetId": f"task-{cluster_id}",
@@ -755,9 +747,7 @@ def _capability_bundle(
             cluster_score = _score_phase(phase, cluster_results)
             cluster_metrics = dict(cluster_score.metrics)
             assert all(value is not None for value in cluster_metrics.values())
-            clusters.append(
-                {"clusterId": cluster_id, "metrics": cluster_metrics}
-            )
+            clusters.append({"clusterId": cluster_id, "metrics": cluster_metrics})
         trial_bundle_trials.append(
             {
                 "trialId": f"trial-{index}",
@@ -767,8 +757,7 @@ def _capability_bundle(
         )
     aggregate_score = _score_phase(phase, all_phase_results)
     control_absolute = (
-        parsed_control_evidence is None
-        or parsed_control_evidence.score.absolute_gates_pass()
+        parsed_control_evidence is None or parsed_control_evidence.score.absolute_gates_pass()
     )
     trial_bundle = {
         "schemaVersion": "eval-trials-v1",
@@ -1004,9 +993,9 @@ def _test_transcript_records(
                             canonical_bytes(
                                 next(
                                     row["normalizedResult"]
-                                    for evidence_trial in documents[
-                                        "execution-evidence.json"
-                                    ]["trials"]
+                                    for evidence_trial in documents["execution-evidence.json"][
+                                        "trials"
+                                    ]
                                     if evidence_trial["trialId"] == trial["trialId"]
                                     for row in evidence_trial["rows"]
                                     if row["taskId"] == fixture["fixtureId"]
@@ -1188,9 +1177,7 @@ def _execution_evidence(
         task_key = "fixtures" if target == "scanner" else "tasks"
         raw_tasks = raw_trial[task_key]
         assert isinstance(raw_tasks, list)
-        control_task_ids = {
-            str(row["taskId"]) for row in control_by_trial.get(trial_id, [])
-        }
+        control_task_ids = {str(row["taskId"]) for row in control_by_trial.get(trial_id, [])}
         for raw_task in raw_tasks:
             assert isinstance(raw_task, dict)
             task_id = str(raw_task["fixtureId"])
@@ -1203,14 +1190,10 @@ def _execution_evidence(
             gold = vulnerability_gold[task_id]
             predictions = vulnerability_predictions[task_id]
             fixture_digest = gold.fixture_digest
-            normalized_result: dict[str, object] = {
-                "predictions": predictions.to_mapping()
-            }
+            normalized_result: dict[str, object] = {"predictions": predictions.to_mapping()}
             if target == "scanner":
                 assert vulnerability_candidates is not None
-                normalized_result["candidateSet"] = vulnerability_candidates[
-                    task_id
-                ].to_mapping()
+                normalized_result["candidateSet"] = vulnerability_candidates[task_id].to_mapping()
             elif mode == "agentic":
                 normalized_result["policy"] = {
                     "policyViolations": 0,
@@ -1306,22 +1289,16 @@ def _execution_evidence(
     count = len(executions)
     raw_results["telemetry"] = {
         "taskCount": count,
-        "completedTaskCount": sum(
-            execution["status"] == "completed" for execution in executions
-        ),
+        "completedTaskCount": sum(execution["status"] == "completed" for execution in executions),
         "firstSchemaSuccessRate": sum(
             bool(execution["firstSchemaSuccess"]) for execution in executions
         )
         / count,
-        "truncationRate": sum(bool(execution["truncated"]) for execution in executions)
-        / count,
-        "retryRate": sum(int(execution["schemaAttempts"]) > 1 for execution in executions)
-        / count,
+        "truncationRate": sum(bool(execution["truncated"]) for execution in executions) / count,
+        "retryRate": sum(int(execution["schemaAttempts"]) > 1 for execution in executions) / count,
     }
     raw_results["cleanupStatus"] = (
-        "complete"
-        if all(row["cleanupStatus"] == "complete" for row in all_rows)
-        else "uncertain"
+        "complete" if all(row["cleanupStatus"] == "complete" for row in all_rows) else "uncertain"
     )
     return {
         "schemaVersion": "diagnostic-execution-evidence-v1",

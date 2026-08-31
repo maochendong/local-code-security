@@ -57,9 +57,7 @@ def _applicability(
                 profile_id=profile_id,
                 applicable=profile_id in applicable_profiles,
                 source=(
-                    "operator_enabled"
-                    if profile_id in applicable_profiles
-                    else "operator_disabled"
+                    "operator_enabled" if profile_id in applicable_profiles else "operator_disabled"
                 ),
                 evidence_reference=f"test:{profile_id}",
                 evidence_digest="a" * 64,
@@ -86,10 +84,7 @@ def _contract_arguments(tmp_path: Path) -> dict[str, Any]:
         "completed_at": now,
         "ledger": CandidateLedger("scan-1"),
         "file_coverage": FileCoverageSnapshot(
-            tuple(
-                FileCoverage(item.path, FileDisposition.REVIEWED)
-                for item in inventory.files
-            )
+            tuple(FileCoverage(item.path, FileDisposition.REVIEWED) for item in inventory.files)
         ),
         "surface_coverage": CoverageSnapshot(
             tuple(
@@ -215,9 +210,7 @@ def test_new_bundle_contains_strict_control_identity_and_exact_counts(
     assert payload["catalogDigest"] == _catalog().digest
     assert len(payload["applicabilityDigest"]) == 64
     assert payload["controlCoverageComplete"] is True
-    assert [item["profileId"] for item in payload["profiles"]] == list(
-        CONTROL_PROFILES
-    )
+    assert [item["profileId"] for item in payload["profiles"]] == list(CONTROL_PROFILES)
     assert len(payload["assessments"]) == 110
     assert payload["assessments"][0]["controlId"] == "AC-001"
     assert payload["counts"] == {
@@ -245,9 +238,7 @@ def test_new_bundle_contains_strict_control_identity_and_exact_counts(
             {"assessmentMode": "model", "total": 56},
         ],
     }
-    assert tuple(document.name for document in bundle.documents)[-1] == (
-        "control-coverage.json"
-    )
+    assert tuple(document.name for document in bundle.documents)[-1] == ("control-coverage.json")
 
 
 def test_complete_scan_rejects_incomplete_automatic_control_coverage(
@@ -256,9 +247,7 @@ def test_complete_scan_rejects_incomplete_automatic_control_coverage(
     with pytest.raises(ContractError, match="automatic control coverage"):
         build_contract_bundle(
             **_contract_arguments(tmp_path),
-            control_coverage=_control_snapshot(
-                applicable_profiles=frozenset({"access-control"})
-            ),
+            control_coverage=_control_snapshot(applicable_profiles=frozenset({"access-control"})),
         )
 
 
@@ -393,9 +382,7 @@ def test_external_verifier_rejects_unknown_control_finding_reference(
     bundle = _valid_control_bundle(tmp_path)
     assert bundle.control_coverage is not None
     payload = deepcopy(bundle.control_coverage.payload)
-    assessment = next(
-        item for item in payload["assessments"] if item["controlId"] == "AC-004"
-    )
+    assessment = next(item for item in payload["assessments"] if item["controlId"] == "AC-004")
     assessment["disposition"] = "violated"
     assessment["reason"] = "reportable_finding_cross_references_control"
     assessment["findingIds"] = ["finding_" + "f" * 24]
@@ -417,9 +404,7 @@ def test_external_verifier_restricts_not_assessed_to_manual_controls(
     bundle = _valid_control_bundle(tmp_path)
     assert bundle.control_coverage is not None
     payload = deepcopy(bundle.control_coverage.payload)
-    assessment = next(
-        item for item in payload["assessments"] if item["controlId"] == "AC-001"
-    )
+    assessment = next(item for item in payload["assessments"] if item["controlId"] == "AC-001")
     assessment["disposition"] = "not_assessed"
     assessment["reason"] = "manual_evidence_required"
     payload["counts"]["byDisposition"]["notApplicable"] -= 1
@@ -446,9 +431,7 @@ def test_external_verifier_rejects_control_metadata_drift(
     bundle = _valid_control_bundle(tmp_path)
     assert bundle.control_coverage is not None
     payload = deepcopy(bundle.control_coverage.payload)
-    assessment = next(
-        item for item in payload["assessments"] if item["controlId"] == "AC-001"
-    )
+    assessment = next(item for item in payload["assessments"] if item["controlId"] == "AC-001")
     assessment[field] = value
 
     with pytest.raises(ContractError, match="metadata disagrees"):
@@ -473,9 +456,7 @@ def test_external_verifier_allows_shared_and_unrelated_findings(tmp_path: Path) 
     control_payload = deepcopy(bundle.control_coverage.payload)
     for control_id in ("AC-001", "AC-002"):
         assessment = next(
-            item
-            for item in control_payload["assessments"]
-            if item["controlId"] == control_id
+            item for item in control_payload["assessments"] if item["controlId"] == control_id
         )
         assessment["disposition"] = "violated"
         assessment["reason"] = "reportable_finding_cross_references_control"

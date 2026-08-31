@@ -36,10 +36,7 @@ class DeepScanPolicy:
             or not isinstance(self.max_discovery_passes, int)
             or self.max_discovery_passes < len(FIXED_DEEP_FOCUSES)
         ):
-            raise ValueError(
-                "max_discovery_passes must be at least "
-                f"{len(FIXED_DEEP_FOCUSES)}"
-            )
+            raise ValueError(f"max_discovery_passes must be at least {len(FIXED_DEEP_FOCUSES)}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,11 +157,7 @@ class DeepPassController:
             focus = FIXED_DEEP_FOCUSES[self._passes_attempted]
         else:
             incomplete_fixed = next(
-                (
-                    item
-                    for item in FIXED_DEEP_FOCUSES
-                    if item.focus_id not in self._completed_fixed
-                ),
+                (item for item in FIXED_DEEP_FOCUSES if item.focus_id not in self._completed_fixed),
                 None,
             )
             focus = incomplete_fixed or self._adaptive_focus(
@@ -177,9 +170,7 @@ class DeepPassController:
         self._active = DeepPassDirective(self._passes_attempted, focus)
         return self._active
 
-    def complete(
-        self, directive: DeepPassDirective, *, new_candidates: int
-    ) -> DeepPassResult:
+    def complete(self, directive: DeepPassDirective, *, new_candidates: int) -> DeepPassResult:
         if (
             isinstance(new_candidates, bool)
             or not isinstance(new_candidates, int)

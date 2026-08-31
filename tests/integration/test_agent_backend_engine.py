@@ -432,9 +432,7 @@ async def test_discovery_phase_routed_to_real_agent_end_to_end(tmp_path: Path) -
         now=lambda: datetime(2026, 8, 7, tzinfo=UTC),
         phase_observer=_PhasePromoter(repository, "scan-1", lease),
         agent_context=context,
-        staged_submission_count=lambda: (
-            repository.count_unabandoned_staged_submissions("scan-1")
-        ),
+        staged_submission_count=lambda: repository.count_unabandoned_staged_submissions("scan-1"),
     )
 
     outcome = await engine.run(
@@ -453,12 +451,8 @@ async def test_discovery_phase_routed_to_real_agent_end_to_end(tmp_path: Path) -
     connection = sqlite3.connect(state_dir / "ledger.sqlite3")
     connection.row_factory = sqlite3.Row
     try:
-        task_rows = connection.execute(
-            "SELECT status, agent_name FROM agent_tasks"
-        ).fetchall()
-        submission_rows = connection.execute(
-            "SELECT status FROM agent_submissions"
-        ).fetchall()
+        task_rows = connection.execute("SELECT status, agent_name FROM agent_tasks").fetchall()
+        submission_rows = connection.execute("SELECT status FROM agent_submissions").fetchall()
         call_rows = connection.execute(
             "SELECT phase, provider, status, input_tokens FROM model_calls"
         ).fetchall()
@@ -469,6 +463,5 @@ async def test_discovery_phase_routed_to_real_agent_end_to_end(tmp_path: Path) -
     assert [row["status"] for row in submission_rows] == ["promoted"]
     assert call_rows == [] or all(row["phase"] == "discovery" for row in call_rows)
     assert any(
-        row["provider"] == "local_agent" and row["status"] == "completed"
-        for row in call_rows
+        row["provider"] == "local_agent" and row["status"] == "completed" for row in call_rows
     )

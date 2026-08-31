@@ -530,10 +530,7 @@ def _canonical_finding(
     )
     fingerprint = finding_fingerprint(identity)
     candidate_id = "candidate-mcp-finding"
-    occurrence_id = (
-        "occurrence_"
-        f"{digest_components('occurrence-v1', scan_id, candidate_id)[:24]}"
-    )
+    occurrence_id = f"occurrence_{digest_components('occurrence-v1', scan_id, candidate_id)[:24]}"
     candidate = CandidateEntry(
         candidate_id=candidate_id,
         stable_key=identity.stable_key,
@@ -677,9 +674,7 @@ def _seal_formal_scan(
                             token_count=12,
                             summary="reads a request-controlled path",
                             risk_tags=("file-path",),
-                            cache_key_digest=sha256_text(
-                                "\0".join((file_digest, *versions))
-                            ),
+                            cache_key_digest=sha256_text("\0".join((file_digest, *versions))),
                         ),
                     )
                 ),
@@ -729,11 +724,7 @@ def _seal_formal_scan(
                 scan_id=lease.scan_id,
                 lease_id=lease.lease_id,
                 generation=lease.generation,
-                files=(
-                    ()
-                    if candidate is None
-                    else (FileDispositionEntry("app.py", "reviewed"),)
-                ),
+                files=(() if candidate is None else (FileDispositionEntry("app.py", "reviewed"),)),
                 now=now,
             )
 
@@ -746,9 +737,7 @@ def _seal_formal_scan(
             generation=lease.generation,
             taxonomy_id=surface.value,
             disposition=(
-                "needs_follow_up"
-                if partial_surface
-                else "reported" if reported else "reviewed"
+                "needs_follow_up" if partial_surface else "reported" if reported else "reviewed"
             ),
             reason="budget exhausted" if partial_surface else None,
             candidate_refs=(candidate.candidate_id,) if reported else (),

@@ -45,10 +45,7 @@ def test_submission_preserves_target_identity_and_session_ownership(tmp_path: Pa
     assert record.submission_session_id == "mcp-session-1"
     assert record.executor_affinity_digest == NeverExecutor.executor_affinity_digest
     context = repository.get_scan_context(handle.scan_id)
-    assert (
-        context.recipe["executorAffinityDigest"]
-        == NeverExecutor.executor_affinity_digest
-    )
+    assert context.recipe["executorAffinityDigest"] == NeverExecutor.executor_affinity_digest
 
 
 def test_deep_submission_uses_deep_mode_and_its_independent_budget(tmp_path: Path) -> None:

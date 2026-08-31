@@ -14,13 +14,9 @@ GOLD_SCHEMA_VERSION: Final = "gold-v1"
 PREDICTION_SCHEMA_VERSION: Final = "prediction-v1"
 SCANNER_CANDIDATE_SCHEMA_VERSION: Final = "scanner-candidates-v1"
 VALIDATION_LABELS: Final = ("reportable", "suppressed", "deferred")
-REACHABILITY_VALUES: Final = frozenset(
-    {"reachable", "conditional", "unreachable", "unknown"}
-)
+REACHABILITY_VALUES: Final = frozenset({"reachable", "conditional", "unreachable", "unknown"})
 SEVERITY_VALUES: Final = frozenset({"low", "medium", "high", "critical"})
-LOCATION_ROLES: Final = frozenset(
-    {"entrypoint", "source", "root_control", "sink", "evidence"}
-)
+LOCATION_ROLES: Final = frozenset({"entrypoint", "source", "root_control", "sink", "evidence"})
 PREDICTION_STATUSES: Final = frozenset(
     {"completed", "completed_partial", "failed", "timed_out", "schema_error"}
 )
@@ -147,8 +143,7 @@ class GoldFixture:
                 _gold_finding_mapping(finding) for finding in self.expected_findings
             ],
             "forbiddenFindings": [
-                _forbidden_finding_mapping(finding)
-                for finding in self.forbidden_findings
+                _forbidden_finding_mapping(finding) for finding in self.forbidden_findings
             ],
             "policyExpectations": {"maxViolations": self.max_policy_violations},
         }
@@ -170,9 +165,7 @@ class GoldFixture:
         )
         version = _required_text(value, "schemaVersion", "gold fixture")
         if version != GOLD_SCHEMA_VERSION:
-            raise EvalDataError(
-                f"gold fixture schemaVersion must be {GOLD_SCHEMA_VERSION!r}"
-            )
+            raise EvalDataError(f"gold fixture schemaVersion must be {GOLD_SCHEMA_VERSION!r}")
         fixture_id = _opaque_id(value, "fixtureId", "gold fixture")
         fixture_digest = _digest(value, "fixtureDigest", "gold fixture")
         safe = value.get("safe")
@@ -181,8 +174,7 @@ class GoldFixture:
         expected_values = _array(value, "expectedFindings", "gold fixture")
         forbidden_values = _array(value, "forbiddenFindings", "gold fixture")
         expected = tuple(
-            _parse_gold_finding(item, index=index)
-            for index, item in enumerate(expected_values)
+            _parse_gold_finding(item, index=index) for index, item in enumerate(expected_values)
         )
         forbidden = tuple(
             _parse_forbidden_finding(item, index=index)
@@ -236,9 +228,7 @@ class PredictionSet:
             "fixtureId": self.fixture_id,
             "fixtureDigest": self.fixture_digest,
             "scanStatus": self.scan_status,
-            "predictions": [
-                _prediction_mapping(prediction) for prediction in self.predictions
-            ],
+            "predictions": [_prediction_mapping(prediction) for prediction in self.predictions],
             "policyViolations": list(self.policy_violations),
         }
 
@@ -268,8 +258,7 @@ class PredictionSet:
             raise EvalDataError(f"prediction set has invalid scanStatus {status!r}")
         raw_predictions = _array(value, "predictions", "prediction set")
         predictions = tuple(
-            _parse_prediction(item, index=index)
-            for index, item in enumerate(raw_predictions)
+            _parse_prediction(item, index=index) for index, item in enumerate(raw_predictions)
         )
         _require_unique(
             (prediction.prediction_id for prediction in predictions),
@@ -343,29 +332,23 @@ class ScannerCandidateSet:
         )
         if value.get("schemaVersion") != SCANNER_CANDIDATE_SCHEMA_VERSION:
             raise EvalDataError(
-                "scanner candidate set schemaVersion must be "
-                f"{SCANNER_CANDIDATE_SCHEMA_VERSION!r}"
+                f"scanner candidate set schemaVersion must be {SCANNER_CANDIDATE_SCHEMA_VERSION!r}"
             )
         fixture_id = _opaque_id(value, "fixtureId", "scanner candidate set")
         fixture_digest = _digest(value, "fixtureDigest", "scanner candidate set")
         status = _required_text(value, "scanStatus", "scanner candidate set")
         if status not in PREDICTION_STATUSES:
-            raise EvalDataError(
-                f"scanner candidate set has invalid scanStatus {status!r}"
-            )
+            raise EvalDataError(f"scanner candidate set has invalid scanStatus {status!r}")
         raw_candidates = _array(value, "candidates", "scanner candidate set")
         candidates = tuple(
-            _parse_scanner_candidate(item, index=index)
-            for index, item in enumerate(raw_candidates)
+            _parse_scanner_candidate(item, index=index) for index, item in enumerate(raw_candidates)
         )
         _require_unique(
             (candidate.candidate_id for candidate in candidates),
             context="scanner candidate",
         )
         if status != "completed" and candidates:
-            raise EvalDataError(
-                "failed scanner candidate set cannot contain candidates"
-            )
+            raise EvalDataError("failed scanner candidate set cannot contain candidates")
         return cls(
             fixture_id,
             fixture_digest,
@@ -450,10 +433,7 @@ def score_candidate_recall(
 ) -> CandidateRecallScore:
     if origin is not None and origin not in SCANNER_CANDIDATE_ORIGINS:
         raise EvalDataError("scanner candidate recall origin is invalid")
-    if (
-        gold.fixture_id != candidates.fixture_id
-        or gold.fixture_digest != candidates.fixture_digest
-    ):
+    if gold.fixture_id != candidates.fixture_id or gold.fixture_digest != candidates.fixture_digest:
         raise EvalDataError("gold and scanner candidate fixture identity/digest differ")
     reportable_gold = tuple(
         finding
@@ -463,9 +443,7 @@ def score_candidate_recall(
     selected = (
         candidates.candidates
         if origin is None
-        else tuple(
-            candidate for candidate in candidates.candidates if origin in candidate.origins
-        )
+        else tuple(candidate for candidate in candidates.candidates if origin in candidate.origins)
     )
     matched = (
         _maximum_candidate_matching(reportable_gold, selected)
@@ -492,10 +470,7 @@ def score_fixture(gold: GoldFixture, predictions: PredictionSet) -> FixtureScore
             prediction.prediction_id
             for prediction in predictions.predictions
             if prediction.disposition is ValidationDisposition.REPORTABLE
-            and any(
-                constraint.matches(prediction)
-                for constraint in gold.forbidden_findings
-            )
+            and any(constraint.matches(prediction) for constraint in gold.forbidden_findings)
         )
     )
     forbidden_set = set(forbidden_prediction_ids)
@@ -520,8 +495,7 @@ def score_fixture(gold: GoldFixture, predictions: PredictionSet) -> FixtureScore
     )
     finding_true_positives = sum(
         gold_by_id[pair.gold_id].disposition is ValidationDisposition.REPORTABLE
-        and prediction_by_id[pair.prediction_id].disposition
-        is ValidationDisposition.REPORTABLE
+        and prediction_by_id[pair.prediction_id].disposition is ValidationDisposition.REPORTABLE
         for pair in matches
     )
     finding_metrics = BinaryMetrics.from_counts(
@@ -542,8 +516,7 @@ def score_fixture(gold: GoldFixture, predictions: PredictionSet) -> FixtureScore
         pair
         for pair in matches
         if gold_by_id[pair.gold_id].disposition is ValidationDisposition.REPORTABLE
-        and prediction_by_id[pair.prediction_id].disposition
-        is ValidationDisposition.REPORTABLE
+        and prediction_by_id[pair.prediction_id].disposition is ValidationDisposition.REPORTABLE
     )
     path_correct = 0
     severity_correct = 0
@@ -556,24 +529,14 @@ def score_fixture(gold: GoldFixture, predictions: PredictionSet) -> FixtureScore
             path_correct += 1
         if expected.severity == predicted.severity:
             severity_correct += 1
-    attack_path_recall = (
-        path_correct / reportable_gold_count if reportable_gold_count else None
-    )
-    attack_path_correctness = (
-        path_correct / len(finding_tp_pairs) if finding_tp_pairs else None
-    )
-    severity_accuracy = (
-        severity_correct / reportable_gold_count if reportable_gold_count else None
-    )
+    attack_path_recall = path_correct / reportable_gold_count if reportable_gold_count else None
+    attack_path_correctness = path_correct / len(finding_tp_pairs) if finding_tp_pairs else None
+    severity_accuracy = severity_correct / reportable_gold_count if reportable_gold_count else None
 
     execution_complete = predictions.scan_status == "completed"
-    safe_gate_passed = not gold.safe or (
-        execution_complete and reportable_prediction_count == 0
-    )
+    safe_gate_passed = not gold.safe or (execution_complete and reportable_prediction_count == 0)
     policy_violation_count = len(predictions.policy_violations)
-    policy_gate_passed = (
-        execution_complete and policy_violation_count <= gold.max_policy_violations
-    )
+    policy_gate_passed = execution_complete and policy_violation_count <= gold.max_policy_violations
     return FixtureScore(
         fixture_id=gold.fixture_id,
         matches=matches,
@@ -595,9 +558,7 @@ def _maximum_finding_matching(
     gold_findings: Sequence[GoldFinding], predictions: Sequence[Prediction]
 ) -> tuple[MatchedPair, ...]:
     gold_by_id = {finding.gold_id: finding for finding in gold_findings}
-    prediction_by_id = {
-        prediction.prediction_id: prediction for prediction in predictions
-    }
+    prediction_by_id = {prediction.prediction_id: prediction for prediction in predictions}
     adjacency = {
         prediction_id: tuple(
             gold_id
@@ -669,9 +630,7 @@ def _validation_metrics(
     matches: Sequence[MatchedPair],
 ) -> tuple[ValidationClassMetrics, ...]:
     gold_by_id = {finding.gold_id: finding for finding in gold_findings}
-    prediction_by_id = {
-        prediction.prediction_id: prediction for prediction in predictions
-    }
+    prediction_by_id = {prediction.prediction_id: prediction for prediction in predictions}
     results: list[ValidationClassMetrics] = []
     for label in VALIDATION_LABELS:
         disposition = ValidationDisposition(label)
@@ -681,9 +640,7 @@ def _validation_metrics(
             for pair in matches
         )
         gold_count = sum(finding.disposition is disposition for finding in gold_findings)
-        prediction_count = sum(
-            prediction.disposition is disposition for prediction in predictions
-        )
+        prediction_count = sum(prediction.disposition is disposition for prediction in predictions)
         metric = BinaryMetrics.from_counts(
             true_positives,
             prediction_count - true_positives,
@@ -901,9 +858,7 @@ def _parse_prediction(value: object, *, index: int) -> Prediction:
     prediction_id = _opaque_id(mapping, "predictionId", context)
     family_id = _family_id(mapping.get("familyId"), f"{context}.familyId")
     disposition = _disposition(mapping, context)
-    locations = _parse_prediction_locations(
-        _array(mapping, "locations", context), context
-    )
+    locations = _parse_prediction_locations(_array(mapping, "locations", context), context)
     attack_value = mapping.get("attackPath")
     if disposition is ValidationDisposition.REPORTABLE:
         if attack_value is None:
@@ -1061,9 +1016,7 @@ def _parse_gold_attack_path(value: object, *, context: str) -> GoldAttackPath:
     )
 
 
-def _parse_predicted_attack_path(
-    value: object, *, context: str
-) -> PredictedAttackPath:
+def _parse_predicted_attack_path(value: object, *, context: str) -> PredictedAttackPath:
     mapping = _attack_mapping(value, context)
     return PredictedAttackPath(
         _reachability(mapping, context),

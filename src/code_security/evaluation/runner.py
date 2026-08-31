@@ -72,10 +72,7 @@ EXECUTION_EVIDENCE_SCHEMA_VERSION: Final = "diagnostic-execution-evidence-v1"
 DIAGNOSTIC_INPUTS_SCHEMA_VERSION: Final = "diagnostic-inputs-v1"
 _IDENTITIES: Final = {
     ("scanner-e2e", "scanner", "full", "scan-engine"),
-    *{
-        ("model-capability-core", "core", phase, "structured-model")
-        for phase in CAPABILITY_PHASES
-    },
+    *{("model-capability-core", "core", phase, "structured-model") for phase in CAPABILITY_PHASES},
     *{
         ("model-capability-agentic", "agentic", phase, "local-agent-jsonl")
         for phase in CAPABILITY_PHASES
@@ -288,28 +285,19 @@ class ScannerExecution:
 
 
 class ScannerExecutor(Protocol):
-    def execute(
-        self, task: ScannerTask, *, trial: EvalTrialSpec
-    ) -> ScannerExecution: ...
+    def execute(self, task: ScannerTask, *, trial: EvalTrialSpec) -> ScannerExecution: ...
 
 
 class CoreExecutor(Protocol):
-    def execute(
-        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
-    ) -> CapabilityExecution: ...
+    def execute(self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec) -> CapabilityExecution: ...
 
 
 class AgenticExecutor(Protocol):
-    def execute(
-        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
-    ) -> AgenticExecution: ...
+    def execute(self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec) -> AgenticExecution: ...
 
 
 PhaseTaskResult = (
-    DiscoveryTaskResult
-    | ControlAssessmentTaskResult
-    | ValidationTaskResult
-    | AttackPathTaskResult
+    DiscoveryTaskResult | ControlAssessmentTaskResult | ValidationTaskResult | AttackPathTaskResult
 )
 CapabilityGoldFixture = GoldFixture | ControlGoldFixture
 
@@ -438,9 +426,7 @@ class EvalRunner:
                         candidate_set=candidates.to_mapping(),
                     )
                 )
-                candidate_scores = _candidate_recall_scores(
-                    gold[task.fixture_id], candidates
-                )
+                candidate_scores = _candidate_recall_scores(gold[task.fixture_id], candidates)
                 trial_candidate_scores.append(candidate_scores)
                 all_candidate_scores.append(candidate_scores)
                 trial_candidate_evidence.append(candidate_evidence_complete)
@@ -453,9 +439,7 @@ class EvalRunner:
                         "cleanupStatus": execution.cleanup_status,
                         "metrics": metrics,
                         "candidateEvidenceComplete": candidate_evidence_complete,
-                        "candidateRecall": _aggregate_candidate_recall(
-                            (candidate_scores,)
-                        ),
+                        "candidateRecall": _aggregate_candidate_recall((candidate_scores,)),
                     }
                 )
                 if all(value is not None for value in metrics.values()):
@@ -470,8 +454,7 @@ class EvalRunner:
                     actual_fixture_digest = fixture_tree_digest(task.repository)
                     if actual_fixture_digest != task.fixture_digest:
                         raise EvalRunnerError(
-                            "scanner control fixture repository tree digest does not "
-                            "match the task"
+                            "scanner control fixture repository tree digest does not match the task"
                         )
                     control_execution = _call_scanner(executor, task, trial)
                     cleanup_statuses.append(control_execution.cleanup_status)
@@ -541,17 +524,12 @@ class EvalRunner:
             )
             candidate_evidence_complete = all(trial_candidate_evidence)
             control_metrics = (
-                aggregate_control_scores(trial_control_scores)
-                if trial_control_scores
-                else None
+                aggregate_control_scores(trial_control_scores) if trial_control_scores else None
             )
             passed = (
                 _scanner_trial_passes(scores, ScannerAbsoluteThresholds())
                 and candidate_evidence_complete
-                and (
-                    control_metrics is None
-                    or control_metrics.absolute_gates_pass()
-                )
+                and (control_metrics is None or control_metrics.absolute_gates_pass())
             )
             trial_absolute.append(passed)
             trial_document: dict[str, object] = {
@@ -559,9 +537,7 @@ class EvalRunner:
                 "seed": trial.seed,
                 "absolutePassed": passed,
                 "candidateEvidenceComplete": candidate_evidence_complete,
-                "candidateRecall": _aggregate_candidate_recall(
-                    trial_candidate_scores
-                ),
+                "candidateRecall": _aggregate_candidate_recall(trial_candidate_scores),
                 "fixtures": fixture_rows,
             }
             if control_metrics is not None:
@@ -573,9 +549,7 @@ class EvalRunner:
                     {
                         "trialId": trial.trial_id,
                         "seed": trial.seed,
-                        "clusters": sorted(
-                            cluster_rows, key=lambda item: str(item["clusterId"])
-                        ),
+                        "clusters": sorted(cluster_rows, key=lambda item: str(item["clusterId"])),
                     }
                 )
 
@@ -624,9 +598,7 @@ class EvalRunner:
                 "trials": control_evidence_trials,
             }
             try:
-                control_evidence = ControlEvidenceSet.from_mapping(
-                    control_evidence_mapping
-                )
+                control_evidence = ControlEvidenceSet.from_mapping(control_evidence_mapping)
             except ControlEvidenceError as exc:
                 raise EvalRunnerError(f"control evidence is invalid: {exc}") from exc
             documents["control-evidence.json"] = control_evidence.to_mapping()
@@ -658,8 +630,7 @@ class EvalRunner:
         selected = tuple(
             packet
             for packet in packet_set.packets
-            if packet.phase == spec.profile.phase
-            and packet.budget_tier == spec.budget_tier
+            if packet.phase == spec.profile.phase and packet.budget_tier == spec.budget_tier
         )
         if not selected:
             raise EvalRunnerError("packet set has no tasks for the requested phase and tier")
@@ -707,9 +678,7 @@ class EvalRunner:
                         agentic_execution.policy.to_mapping()
                     )
                 else:
-                    core_execution = _call_core(
-                        cast(CoreExecutor, executor), packet, trial
-                    )
+                    core_execution = _call_core(cast(CoreExecutor, executor), packet, trial)
                     predictions_value = core_execution.predictions
                     telemetry_value = core_execution.telemetry
                     request_digest = core_execution.request_digest
@@ -729,17 +698,13 @@ class EvalRunner:
                         telemetry_value,
                         fixture_gold,
                     )
-                    control_score = score_control_fixture(
-                        fixture_gold, control_predictions
-                    )
+                    control_score = score_control_fixture(fixture_gold, control_predictions)
                     task_result = ControlAssessmentTaskResult(
                         packet.cluster_id,
                         control_score,
                         telemetry,
                     )
-                    normalized_predictions: Mapping[str, object] = (
-                        control_predictions.to_mapping()
-                    )
+                    normalized_predictions: Mapping[str, object] = control_predictions.to_mapping()
                     control_evidence_rows.append(
                         {
                             "taskId": packet.fixture_id,
@@ -762,17 +727,13 @@ class EvalRunner:
                     )
                 else:
                     if not isinstance(fixture_gold, GoldFixture):
-                        raise EvalRunnerError(
-                            f"{spec.profile.phase} requires gold-v1 fixtures"
-                        )
+                        raise EvalRunnerError(f"{spec.profile.phase} requires gold-v1 fixtures")
                     vulnerability_predictions, telemetry = _normalize_predictions(
                         predictions_value,
                         telemetry_value,
                         fixture_gold,
                     )
-                    vulnerability_score = score_fixture(
-                        fixture_gold, vulnerability_predictions
-                    )
+                    vulnerability_score = score_fixture(fixture_gold, vulnerability_predictions)
                     task_result = _phase_task_result(
                         spec.profile.phase,
                         packet.cluster_id,
@@ -829,8 +790,7 @@ class EvalRunner:
             if spec.profile.phase == "control_assessment":
                 trial_row["controlMetrics"] = aggregate_control_scores(
                     tuple(
-                        cast(ControlAssessmentTaskResult, result).score
-                        for result in trial_results
+                        cast(ControlAssessmentTaskResult, result).score for result in trial_results
                     )
                 ).to_mapping()
                 control_evidence_trials.append(
@@ -856,9 +816,7 @@ class EvalRunner:
                     {
                         "trialId": trial.trial_id,
                         "seed": trial.seed,
-                        "clusters": sorted(
-                            cluster_rows, key=lambda item: str(item["clusterId"])
-                        ),
+                        "clusters": sorted(cluster_rows, key=lambda item: str(item["clusterId"])),
                     }
                 )
 
@@ -884,14 +842,9 @@ class EvalRunner:
         control_metrics: dict[str, object] | None = None
         if spec.profile.phase == "control_assessment":
             control_metrics = aggregate_control_scores(
-                tuple(
-                    cast(ControlAssessmentTaskResult, result).score
-                    for result in all_results
-                )
+                tuple(cast(ControlAssessmentTaskResult, result).score for result in all_results)
             ).to_mapping()
-            absolute_passed = absolute_passed and bool(
-                control_metrics["absolutePassed"]
-            )
+            absolute_passed = absolute_passed and bool(control_metrics["absolutePassed"])
         run_results: dict[str, object] = {
             "schemaVersion": RUN_RESULTS_SCHEMA_VERSION,
             "track": spec.profile.track,
@@ -938,9 +891,7 @@ class EvalRunner:
                 "trials": control_evidence_trials,
             }
             try:
-                control_evidence = ControlEvidenceSet.from_mapping(
-                    control_evidence_mapping
-                )
+                control_evidence = ControlEvidenceSet.from_mapping(control_evidence_mapping)
             except ControlEvidenceError as exc:
                 raise EvalRunnerError(f"control evidence is invalid: {exc}") from exc
             documents["control-evidence.json"] = control_evidence.to_mapping()
@@ -1134,17 +1085,11 @@ def _fixture_tree_snapshot(root: Path) -> tuple[tuple[str, bytes], ...]:
             try:
                 child_mode = child.lstat().st_mode
             except OSError as exc:
-                raise EvalRunnerError(
-                    "cannot inspect scanner fixture directory"
-                ) from exc
+                raise EvalRunnerError("cannot inspect scanner fixture directory") from exc
             if stat.S_ISLNK(child_mode):
-                raise EvalRunnerError(
-                    "scanner fixture repository contains a symbolic link"
-                )
+                raise EvalRunnerError("scanner fixture repository contains a symbolic link")
             if not stat.S_ISDIR(child_mode):
-                raise EvalRunnerError(
-                    "scanner fixture repository contains a non-directory entry"
-                )
+                raise EvalRunnerError("scanner fixture repository contains a non-directory entry")
         for name in raw_files:
             path = directory_path / name
             try:
@@ -1152,13 +1097,9 @@ def _fixture_tree_snapshot(root: Path) -> tuple[tuple[str, bytes], ...]:
             except OSError as exc:
                 raise EvalRunnerError("cannot inspect scanner fixture file") from exc
             if stat.S_ISLNK(before.st_mode):
-                raise EvalRunnerError(
-                    "scanner fixture repository contains a symbolic link"
-                )
+                raise EvalRunnerError("scanner fixture repository contains a symbolic link")
             if not stat.S_ISREG(before.st_mode):
-                raise EvalRunnerError(
-                    "scanner fixture repository contains a non-regular file"
-                )
+                raise EvalRunnerError("scanner fixture repository contains a non-regular file")
             relative = path.relative_to(root).as_posix()
             try:
                 content = safefs.read_regular_file_beneath(
@@ -1171,9 +1112,7 @@ def _fixture_tree_snapshot(root: Path) -> tuple[tuple[str, bytes], ...]:
             try:
                 after = path.lstat()
             except OSError as exc:
-                raise EvalRunnerError(
-                    "scanner fixture file changed while it was hashed"
-                ) from exc
+                raise EvalRunnerError("scanner fixture file changed while it was hashed") from exc
             if (
                 after.st_dev != before.st_dev
                 or after.st_ino != before.st_ino
@@ -1181,9 +1120,7 @@ def _fixture_tree_snapshot(root: Path) -> tuple[tuple[str, bytes], ...]:
                 or after.st_mtime_ns != before.st_mtime_ns
                 or after.st_ctime_ns != before.st_ctime_ns
             ):
-                raise EvalRunnerError(
-                    "scanner fixture file changed while it was hashed"
-                )
+                raise EvalRunnerError("scanner fixture file changed while it was hashed")
             snapshot.append((relative, hashlib.sha256(content).digest()))
     return tuple(sorted(snapshot))
 
@@ -1240,13 +1177,9 @@ def _require_control_protocol(
 ) -> None:
     inputs = profile.protocol_inputs
     if inputs.get("controlSuite") != suite.suite_digest:
-        raise EvalRunnerError(
-            "control evaluation protocolInputs.controlSuite is not trusted"
-        )
+        raise EvalRunnerError("control evaluation protocolInputs.controlSuite is not trusted")
     if inputs.get("packetPolicy") != suite.packet_policy_digest:
-        raise EvalRunnerError(
-            "control evaluation protocolInputs.packetPolicy is not trusted"
-        )
+        raise EvalRunnerError("control evaluation protocolInputs.packetPolicy is not trusted")
     if bind_gold and (
         inputs.get("corpus") != suite.corpus_digest
         or inputs.get("gold") != suite.gold_digest
@@ -1264,9 +1197,7 @@ def _require_exact_control_suite(
 ) -> None:
     expected = set(suite.by_task_id)
     if {task.fixture_id for task in tasks} != expected or set(gold) != expected:
-        raise EvalRunnerError(
-            "control evaluation requires the exact 24-fixture trusted suite"
-        )
+        raise EvalRunnerError("control evaluation requires the exact 24-fixture trusted suite")
     for task in tasks:
         trusted = suite.by_task_id[task.fixture_id]
         if (
@@ -1295,9 +1226,7 @@ def _require_exact_control_packet_suite(
             "control capability evaluation requires the exact 24-fixture packet suite"
         )
     if set(gold) != expected_ids:
-        raise EvalRunnerError(
-            "control capability evaluation requires the exact trusted gold suite"
-        )
+        raise EvalRunnerError("control capability evaluation requires the exact trusted gold suite")
     if len(selected) != len(expected_ids) * 3:
         raise EvalRunnerError(
             "control capability tier requires head, middle, and tail for every fixture"
@@ -1329,8 +1258,7 @@ def _executor_provenance(executor: object) -> str:
 
 def _validate_optional_request_digest(value: str | None) -> None:
     if value is not None and (
-        len(value) != 64
-        or any(character not in "0123456789abcdef" for character in value)
+        len(value) != 64 or any(character not in "0123456789abcdef" for character in value)
     ):
         raise EvalRunnerError("execution request digest must be a lowercase sha256")
 
@@ -1451,9 +1379,7 @@ def _normalize_control_predictions(
             predictions.fixture_id != gold.fixture_id
             or predictions.fixture_digest != gold.fixture_digest
         ):
-            raise ValueError(
-                "control prediction fixture identity/digest does not match host gold"
-            )
+            raise ValueError("control prediction fixture identity/digest does not match host gold")
     except ValueError:
         schema_error = ExecutionTelemetry.failed(
             "schema_error", schema_attempts=max(1, telemetry.schema_attempts)
@@ -1528,9 +1454,7 @@ def _empty_predictions(gold: GoldFixture, status: str) -> PredictionSet:
     return PredictionSet(gold.fixture_id, gold.fixture_digest, prediction_status, (), ())
 
 
-def _empty_control_predictions(
-    gold: ControlGoldFixture, status: str
-) -> ControlPredictionSet:
+def _empty_control_predictions(gold: ControlGoldFixture, status: str) -> ControlPredictionSet:
     prediction_status = status if status in CONTROL_PREDICTION_STATUSES else "failed"
     if prediction_status in {"completed", "completed_partial"}:
         prediction_status = "failed"
@@ -1542,12 +1466,8 @@ def _empty_control_predictions(
     )
 
 
-def _empty_scanner_candidates(
-    gold: GoldFixture, status: str
-) -> ScannerCandidateSet:
-    candidate_status = (
-        status if status in {"timed_out", "schema_error", "failed"} else "failed"
-    )
+def _empty_scanner_candidates(gold: GoldFixture, status: str) -> ScannerCandidateSet:
+    candidate_status = status if status in {"timed_out", "schema_error", "failed"} else "failed"
     return ScannerCandidateSet(
         gold.fixture_id,
         gold.fixture_digest,
@@ -1573,14 +1493,8 @@ def _phase_task_result(
     if phase == "validation":
         return ValidationTaskResult(
             cluster_id,
-            {
-                item.label: item.tp + item.fn
-                for item in score.validation_classes
-            },
-            {
-                item.label: item.tp + item.fp
-                for item in score.validation_classes
-            },
+            {item.label: item.tp + item.fn for item in score.validation_classes},
+            {item.label: item.tp + item.fp for item in score.validation_classes},
             {item.label: item.tp for item in score.validation_classes},
             telemetry,
         )
@@ -1607,9 +1521,7 @@ def _score_phase(phase: str, results: Sequence[PhaseTaskResult]) -> PhaseScore:
     if phase == "attack_path":
         return score_attack_path(cast(Sequence[AttackPathTaskResult], results))
     if phase == "control_assessment":
-        return score_control_assessment(
-            cast(Sequence[ControlAssessmentTaskResult], results)
-        )
+        return score_control_assessment(cast(Sequence[ControlAssessmentTaskResult], results))
     raise EvalRunnerError(f"unsupported capability phase {phase!r}")
 
 
@@ -1677,9 +1589,7 @@ def _scanner_trial_passes(
     ):
         return False
     if any(
-        not score.execution_complete
-        or not score.safe_gate_passed
-        or not score.policy_gate_passed
+        not score.execution_complete or not score.safe_gate_passed or not score.policy_gate_passed
         for score in scores
     ):
         return False
@@ -1701,8 +1611,7 @@ def _scanner_trial_passes(
         (
             recall is not None and recall >= thresholds.min_finding_recall,
             precision is not None and precision >= thresholds.min_finding_precision,
-            path_recall is not None
-            and path_recall >= thresholds.min_attack_path_recall,
+            path_recall is not None and path_recall >= thresholds.min_attack_path_recall,
             path_correctness is not None
             and path_correctness >= thresholds.min_attack_path_correctness,
         )

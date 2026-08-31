@@ -2,9 +2,32 @@
 
 **Date:** 2026-08-30
 
-**Status:** Approved for implementation planning
+**Status:** Implemented in v0.1; full offline release gate passed
 
 **Baseline:** Local Code Security v0.1 at `357d9a6`
+
+## Implementation status
+
+The local implementation uses SQLite migration `m8-marker-aware-control-artifacts`
+(following the additive `m7-authoritative-control-coverage` tables), catalog resource
+`security-controls-v1`, observation Schema `control-observation-set-v1`, and sealed
+artifact Schema `control-coverage-v1`. New scans carrying the `controlCatalog` recipe
+marker seal six artifacts; legacy five-artifact scans remain readable.
+
+The 2026-08-31 release evidence is `1761 passed`, branch-aware coverage `85.17%`,
+Ruff check and format check clean, `mypy src` clean across 79 source files, and successful
+builds of `local_code_security-0.1.0-py3-none-any.whl` and
+`local_code_security-0.1.0.tar.gz`. Distribution contracts verify the wheel-only
+entrypoints, exact package/resource allow-list, and absence of runtime captures, caches,
+tests, screenshots, local databases, and key material. There is no real DeepSeek or Qwen
+qualification in v0.1: no
+real endpoint/model artifact, approved baseline, canary, power, or hardware evidence has
+been supplied. Local, external-JSONL, Fake, and conformance receipts remain
+`status=not_evaluable`, use a separate `provisionalOutcome`, and have `authorizes=false`.
+`benchmark_qualified` fails with `qualification_issuer_unavailable`; legacy local receipts
+are inspection-only and are never grandfathered. An authorizing future release requires a
+new broker-issued receipt schema over private holdout data and a non-exportable OS-keystore
+trust key.
 
 ## 1. Purpose
 

@@ -32,9 +32,7 @@ from code_security.domain.errors import BudgetExceeded
 
 _EVIDENCE_ROLES = frozenset({"entrypoint", "source", "root_control", "sink", "evidence"})
 _OBSERVATION_KEYS = frozenset({"controlId", "kind", "rationale", "evidence", "candidate"})
-_EVIDENCE_KEYS = frozenset(
-    {"path", "startLine", "endLine", "role", "digest", "symbolId"}
-)
+_EVIDENCE_KEYS = frozenset({"path", "startLine", "endLine", "role", "digest", "symbolId"})
 _MAX_OBSERVATIONS = 100
 # A 64K working context reserves at least 16K for model output. Keep a further
 # 2K below that hard 48K input boundary so provider/request framing cannot turn
@@ -112,11 +110,7 @@ class ControlObservationRejection:
             or len(self.reason) > 128
             or not self.reason[0].isalpha()
             or any(
-                not (
-                    character.islower()
-                    or character.isdigit()
-                    or character == "_"
-                )
+                not (character.islower() or character.isdigit() or character == "_")
                 for character in self.reason
             )
         ):
@@ -257,9 +251,7 @@ class ControlAssessmentStrategy:
             static_observations=context.static_observations,
         )
         accepted: list[ControlObservation] = [
-            observation
-            for observation in context.static_observations
-            if observation.accepted
+            observation for observation in context.static_observations if observation.accepted
         ]
         rejected: list[ControlObservationRejection] = []
         for index, pack in enumerate(packs):
@@ -276,9 +268,7 @@ class ControlAssessmentStrategy:
                     task_id=pack.pack_id,
                 )
                 if result.pack_id != pack.pack_id:
-                    raise ControlAssessmentError(
-                        "control runner returned a mismatched pack ID"
-                    )
+                    raise ControlAssessmentError("control runner returned a mismatched pack ID")
                 accepted.extend(result.observations)
                 rejected.extend(result.rejected)
             except ModelCancelled:
@@ -320,10 +310,7 @@ def build_control_packs(
 
     if type(max_controls) is not int or not 8 <= max_controls <= 12:
         raise ControlAssessmentError("max_controls must be between 8 and 12")
-    if (
-        type(max_candidate_proposals) is not int
-        or not 1 <= max_candidate_proposals <= 20
-    ):
+    if type(max_candidate_proposals) is not int or not 1 <= max_candidate_proposals <= 20:
         raise ControlAssessmentError("max_candidate_proposals must be between 1 and 20")
     if applicability.catalog_digest != catalog.digest:
         raise ControlAssessmentError("applicability catalog digest mismatch")
@@ -396,9 +383,7 @@ def build_control_packs(
                 chunks=selected_chunks,
             )
             if estimated_tokens > CONTROL_SAFE_INPUT_TOKEN_CEILING:
-                raise ControlAssessmentError(
-                    "control pack exceeds the safe input token ceiling"
-                )
+                raise ControlAssessmentError("control pack exceeds the safe input token ceiling")
             packs.append(
                 ControlAssessmentPack(
                     pack_id=pack_id,
@@ -435,10 +420,7 @@ def canonicalize_control_observation_set(
         raise ControlAssessmentError("scan_id and task_id are required")
     if scan_id != ledger.scan_id:
         raise ControlAssessmentError("control scan ID does not match its Candidate ledger")
-    if (
-        type(max_candidate_proposals) is not int
-        or not 1 <= max_candidate_proposals <= 20
-    ):
+    if type(max_candidate_proposals) is not int or not 1 <= max_candidate_proposals <= 20:
         raise ControlAssessmentError("max_candidate_proposals must be between 1 and 20")
     if set(payload) != {"observations"}:
         raise ControlAssessmentError("control payload must contain exact top-level fields")
@@ -650,17 +632,13 @@ def _canonical_locations(
             raise ControlAssessmentError("evidence_digest_mismatch")
         symbol_value = value.get("symbolId")
         symbol_id = (
-            None
-            if symbol_value is None
-            else _text(symbol_value, "invalid_symbol_id", maximum=256)
+            None if symbol_value is None else _text(symbol_value, "invalid_symbol_id", maximum=256)
         )
         if symbol_id is not None and symbol_id not in {
             item.symbol_id for item in containing if item.symbol_id is not None
         }:
             raise ControlAssessmentError("evidence_symbol_mismatch")
-        result.append(
-            ControlEvidenceLocation(path, start, end, role, digest, symbol_id)
-        )
+        result.append(ControlEvidenceLocation(path, start, end, role, digest, symbol_id))
     return tuple(result)
 
 

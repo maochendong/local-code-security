@@ -400,9 +400,7 @@ class _AgentModelProxy:
             await self._write_response(writer, 401, b'{"error":"unauthorized"}')
             return
         if content_length > self._max_response_bytes:
-            oversize_error = ModelContextExceeded(
-                "agent model request exceeded max_response_bytes"
-            )
+            oversize_error = ModelContextExceeded("agent model request exceeded max_response_bytes")
             self._record_failure(oversize_error)
             await self._write_response(writer, 413, b'{"error":"request too large"}')
             return
@@ -448,9 +446,7 @@ class _AgentModelProxy:
                     budget={
                         "dimensions": ["model_calls"],
                         "scope": "agent_task",
-                        "usage": {
-                            "modelCalls": {"used": self.forward_attempts, "limit": limit}
-                        },
+                        "usage": {"modelCalls": {"used": self.forward_attempts, "limit": limit}},
                     },
                 )
             observer = self._request.model_call_observer
@@ -462,9 +458,7 @@ class _AgentModelProxy:
             return
 
         try:
-            status, content_type, response_body = await self._forward(
-                canonical_request_bytes
-            )
+            status, content_type, response_body = await self._forward(canonical_request_bytes)
         except BaseException as exc:
             self._finish_forward(ModelUsage(None, None, False))
             if observer is not None:
@@ -474,11 +468,7 @@ class _AgentModelProxy:
             await self._write_response(writer, 502, b'{"error":"upstream failure"}')
             return
         try:
-            usage = (
-                ModelUsage(None, None, False)
-                if status >= 400
-                else self._usage(response_body)
-            )
+            usage = ModelUsage(None, None, False) if status >= 400 else self._usage(response_body)
             self._finish_forward(usage)
             if observer is not None:
                 if status >= 400:
@@ -541,9 +531,7 @@ class _AgentModelProxy:
         normalized = dict(value)
         model = normalized.get("model")
         if model is not None and model != profile.model:
-            raise ModelBackendError(
-                "agent model request violates fixed execution profile: model"
-            )
+            raise ModelBackendError("agent model request violates fixed execution profile: model")
         normalized["model"] = profile.model
 
         for key in ("max_tokens", "max_completion_tokens"):
@@ -581,14 +569,8 @@ class _AgentModelProxy:
         normalized["temperature"] = 0
 
         top_p = normalized.get("top_p", 1)
-        if (
-            isinstance(top_p, bool)
-            or not isinstance(top_p, (int, float))
-            or float(top_p) != 1.0
-        ):
-            raise ModelBackendError(
-                "agent model request violates fixed execution profile: top_p"
-            )
+        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or float(top_p) != 1.0:
+            raise ModelBackendError("agent model request violates fixed execution profile: top_p")
         normalized["top_p"] = 1
 
         profile_reasoning = dict(profile.reasoning_request)
@@ -763,9 +745,7 @@ class AgentHostDriver:
                 agent_base_url=model_proxy.base_url,
                 proxy_token=model_proxy.proxy_token,
             )
-            stderr_pump = asyncio.create_task(
-                self._pump_stderr(process, store, request.task_id)
-            )
+            stderr_pump = asyncio.create_task(self._pump_stderr(process, store, request.task_id))
             hello = await self._handshake(
                 process,
                 request,
@@ -824,9 +804,7 @@ class AgentHostDriver:
             extra_readonly=self._extra_readonly(command),
         )
         try:
-            sandbox = select_sandbox(
-                spec, allow_unsandboxed=request.agent.allow_unsandboxed_agent
-            )
+            sandbox = select_sandbox(spec, allow_unsandboxed=request.agent.allow_unsandboxed_agent)
             return sandbox.wrap_argv(command, spec), spec
         except AgentSandboxUnavailable as exc:
             raise AgentStartFailed(f"agent sandbox unavailable: {exc}") from exc
@@ -884,9 +862,7 @@ class AgentHostDriver:
                 "CODE_SECURITY_AGENT_WORKING_CONTEXT": str(profile.working_context),
                 "CODE_SECURITY_AGENT_MAX_OUTPUT_TOKENS": str(profile.max_output_tokens),
                 "CODE_SECURITY_AGENT_CONTEXT_WINDOW": str(profile.context_window),
-                "CODE_SECURITY_AGENT_MAX_RESPONSE_BYTES": str(
-                    self._max_model_response_bytes
-                ),
+                "CODE_SECURITY_AGENT_MAX_RESPONSE_BYTES": str(self._max_model_response_bytes),
                 # The read-only repository snapshot the agent investigates.
                 "CODE_SECURITY_AGENT_SNAPSHOT_ROOT": str(spec.snapshot_root),
                 # Loopback model endpoints must connect directly even on hosts
@@ -1204,9 +1180,7 @@ class AgentHostDriver:
         )
         if trailing is not None:
             raise AgentProtocolError("output after task completion")
-        exit_code = await self._await_exit(
-            process, request.agent.completion_exit_grace_seconds
-        )
+        exit_code = await self._await_exit(process, request.agent.completion_exit_grace_seconds)
         self._repository.mark_agent_task_exited(
             scan_id=request.scan_id,
             task_id=request.task_id,
@@ -1345,9 +1319,7 @@ class AgentHostDriver:
         await self._stop_process(process, _KILL_GRACE_SECONDS)
 
     @staticmethod
-    async def _stop_process(
-        process: asyncio.subprocess.Process | None, grace: float
-    ) -> None:
+    async def _stop_process(process: asyncio.subprocess.Process | None, grace: float) -> None:
         if process is None:
             return
         if os.name == "posix":

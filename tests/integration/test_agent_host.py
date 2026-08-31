@@ -298,9 +298,7 @@ async def test_happy_path_promotes_submission(environment: Environment) -> None:
 async def test_incompatible_protocol_version(environment: Environment) -> None:
     steps = [{"send": _hello("code-security-agent-jsonl/v0")}, {"exit": 0}]
     with pytest.raises(AgentProtocolError, match="incompatible agent protocol"):
-        await environment.driver().run(
-            environment.request("version", steps), CancellationToken()
-        )
+        await environment.driver().run(environment.request("version", steps), CancellationToken())
 
 
 async def test_handshake_timeout(environment: Environment) -> None:
@@ -313,9 +311,7 @@ async def test_handshake_timeout(environment: Environment) -> None:
 async def test_agent_exits_before_completion(environment: Environment) -> None:
     steps = [{"send": _hello()}, {"expect": "host.task.start"}, {"exit": 1}]
     with pytest.raises(AgentExited):
-        await environment.driver().run(
-            environment.request("early", steps), CancellationToken()
-        )
+        await environment.driver().run(environment.request("early", steps), CancellationToken())
 
 
 async def test_completion_without_submission(environment: Environment) -> None:
@@ -326,9 +322,7 @@ async def test_completion_without_submission(environment: Environment) -> None:
         {"exit": 0},
     ]
     with pytest.raises(AgentResultMissing):
-        await environment.driver().run(
-            environment.request("missing", steps), CancellationToken()
-        )
+        await environment.driver().run(environment.request("missing", steps), CancellationToken())
 
 
 async def test_completion_digest_mismatch(environment: Environment) -> None:
@@ -341,9 +335,7 @@ async def test_completion_digest_mismatch(environment: Environment) -> None:
         {"exit": 0},
     ]
     with pytest.raises(AgentProtocolError, match="does not match"):
-        await environment.driver().run(
-            environment.request("mismatch", steps), CancellationToken()
-        )
+        await environment.driver().run(environment.request("mismatch", steps), CancellationToken())
 
 
 async def test_output_after_completion(environment: Environment) -> None:
@@ -360,9 +352,7 @@ async def test_output_after_completion(environment: Environment) -> None:
         {"exit": 0},
     ]
     with pytest.raises(AgentProtocolError, match="after task completion"):
-        await environment.driver().run(
-            environment.request("trailing", steps), CancellationToken()
-        )
+        await environment.driver().run(environment.request("trailing", steps), CancellationToken())
 
 
 async def test_schema_rejection_then_correction(environment: Environment) -> None:
@@ -396,9 +386,7 @@ async def test_conflicting_resubmission_rejected(environment: Environment) -> No
         {"exit": 0},
     ]
     with pytest.raises(AgentProtocolError, match="conflicting submission"):
-        await environment.driver().run(
-            environment.request("conflict", steps), CancellationToken()
-        )
+        await environment.driver().run(environment.request("conflict", steps), CancellationToken())
 
 
 async def test_idempotent_resubmission_same_payload(environment: Environment) -> None:
@@ -431,9 +419,7 @@ async def test_duplicate_call_id_rejected(environment: Environment) -> None:
         {"exit": 0},
     ]
     with pytest.raises(AgentProtocolError, match="duplicate call id"):
-        await environment.driver().run(
-            environment.request("dup", steps), CancellationToken()
-        )
+        await environment.driver().run(environment.request("dup", steps), CancellationToken())
 
 
 async def test_unknown_tool_is_denied_and_task_continues(
@@ -907,9 +893,7 @@ async def test_model_proxy_forwards_upstream_error_with_unavailable_accounting(
         1,
         tolerate_http_error=True,
     )
-    with fake_openai_server(
-        [ScriptedResponse(503, {"error": "provider unavailable"})]
-    ) as server:
+    with fake_openai_server([ScriptedResponse(503, {"error": "provider unavailable"})]) as server:
         profile = ModelProfile(
             name="proxy-model",
             base_url=server.base_url,

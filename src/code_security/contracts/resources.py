@@ -99,15 +99,11 @@ class ResourceRegistry:
         return hashlib.sha256(canonical_bytes(self.control_catalog())).hexdigest()
 
     def semgrep_rules(self) -> BundledResource:
-        return self._read(
-            "semgrep", "python-security.yml", name="semgrep:python-security-v1"
-        )
+        return self._read("semgrep", "python-security.yml", name="semgrep:python-security-v1")
 
     @contextmanager
     def semgrep_rule_path(self) -> Iterator[Path]:
-        resource = files("code_security").joinpath(
-            "resources", "semgrep", "python-security.yml"
-        )
+        resource = files("code_security").joinpath("resources", "semgrep", "python-security.yml")
         with as_file(resource) as path:
             yield path
 

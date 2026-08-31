@@ -58,13 +58,17 @@ def test_bundled_catalog_has_stable_unique_ids() -> None:
     assert tuple(catalog.by_id) == tuple(sorted(catalog.by_id))
     assert len(catalog.by_id) == 110
     assert len(catalog.by_id) == len(set(catalog.by_id))
-    assert catalog.digest == hashlib.sha256(
-        canonical_bytes(catalog.to_mapping())
-    ).hexdigest()
-    assert {
-        control.control_id.split("-", maxsplit=1)[0]
-        for control in catalog.controls
-    } == {"AC", "SE", "API", "TX", "DP", "FS", "TR", "MB"}
+    assert catalog.digest == hashlib.sha256(canonical_bytes(catalog.to_mapping())).hexdigest()
+    assert {control.control_id.split("-", maxsplit=1)[0] for control in catalog.controls} == {
+        "AC",
+        "SE",
+        "API",
+        "TX",
+        "DP",
+        "FS",
+        "TR",
+        "MB",
+    }
 
 
 def test_automatic_control_cannot_use_manual_profile_only() -> None:

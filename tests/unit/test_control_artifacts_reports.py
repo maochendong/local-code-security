@@ -48,9 +48,7 @@ def _control_document(
     assessments: list[dict[str, Any]] = []
     for control in catalog.controls:
         disposition = (
-            "not_assessed"
-            if control.assessment_mode.value == "manual_evidence"
-            else "met"
+            "not_assessed" if control.assessment_mode.value == "manual_evidence" else "met"
         )
         finding_ids: list[str] = []
         reason = "host_verified_positive_evidence"
@@ -104,16 +102,13 @@ def _control_document(
         "counts": {
             "total": len(assessments),
             "byDisposition": {
-                public: dispositions[internal]
-                for internal, public in disposition_keys.items()
+                public: dispositions[internal] for internal, public in disposition_keys.items()
             },
             "byDomain": [
-                {"domain": domain, "total": total}
-                for domain, total in sorted(domains.items())
+                {"domain": domain, "total": total} for domain, total in sorted(domains.items())
             ],
             "byMode": [
-                {"assessmentMode": mode, "total": total}
-                for mode, total in sorted(modes.items())
+                {"assessmentMode": mode, "total": total} for mode, total in sorted(modes.items())
             ],
         },
     }
@@ -151,9 +146,7 @@ def test_new_generation_contains_six_artifacts_and_separate_control_report(
     assert "<script>" not in report
 
     sarif = json.loads(
-        store.path_for(prepared.artifact("exports/results.sarif")).read_text(
-            encoding="utf-8"
-        )
+        store.path_for(prepared.artifact("exports/results.sarif")).read_text(encoding="utf-8")
     )
     invocation = sarif["runs"][0]["invocations"][0]
     assert invocation["properties"]["controlCoveragePresent"] is True
@@ -276,11 +269,7 @@ class _ControlQueryRepository:
             "controls_follow_up": dispositions["needsFollowUp"],
             "control_projection_recorded": 1,
         }
-        violated = next(
-            item
-            for item in controls["assessments"]
-            if item["controlId"] == "FS-008"
-        )
+        violated = next(item for item in controls["assessments"] if item["controlId"] == "FS-008")
         self.occurrences = (
             FindingOccurrenceRecord(
                 occurrence_id="occurrence_1",
@@ -393,13 +382,13 @@ def _replace_generation_content(
     repository.artifact_rows = tuple(
         replace(
             item,
-            relative_path=(
-                f"generations/{generation_id}/{logical_by_kind[item.kind]}"
-            ),
+            relative_path=(f"generations/{generation_id}/{logical_by_kind[item.kind]}"),
             sha256=hashlib.sha256(contents[logical_by_kind[item.kind]]).hexdigest(),
         )
         for item in repository.artifact_rows
     )
+
+
 def test_new_scan_query_rejects_missing_control_artifact_by_recipe_marker(
     tmp_path: Path,
 ) -> None:
@@ -441,9 +430,7 @@ async def test_public_mcp_result_returns_real_control_marker_six_file_generation
         allowed_repository_roots=(tmp_path,),
     )
 
-    result = await tools.call(
-        "security_scan_result", {"scanId": repository.record.scan_id}
-    )
+    result = await tools.call("security_scan_result", {"scanId": repository.record.scan_id})
 
     assert not result.is_error
     assert len(result.structured_content["artifacts"]) == 6
@@ -476,11 +463,7 @@ def test_partial_control_query_counts_follow_up_as_assessed_work(tmp_path: Path)
     store = _store(tmp_path)
     manifest, findings, coverage = _documents(partial=True)
     controls = _control_document(manifest, findings)
-    automatic = next(
-        item
-        for item in controls["assessments"]
-        if item["disposition"] == "met"
-    )
+    automatic = next(item for item in controls["assessments"] if item["disposition"] == "met")
     automatic["disposition"] = "needs_follow_up"
     automatic["reason"] = "control_assessment_incomplete"
     controls["controlCoverageComplete"] = False
@@ -511,9 +494,7 @@ def test_partial_control_query_counts_follow_up_as_assessed_work(tmp_path: Path)
 
 def test_new_scan_query_rejects_duplicate_control_artifact_ref(tmp_path: Path) -> None:
     repository, _ = _control_query_repository(tmp_path)
-    control = next(
-        item for item in repository.artifact_rows if item.kind == "control_coverage"
-    )
+    control = next(item for item in repository.artifact_rows if item.kind == "control_coverage")
     repository.artifact_rows = (*repository.artifact_rows, control)
 
     with pytest.raises(ScanQueryError, match="control artifact"):
@@ -548,22 +529,16 @@ def test_new_scan_query_rejects_digest_mismatch_and_path_escape(tmp_path: Path) 
     escape_root = tmp_path / "escape"
     escape_root.mkdir()
     repository, _ = _control_query_repository(escape_root)
-    control = next(
-        item for item in repository.artifact_rows if item.kind == "control_coverage"
-    )
+    control = next(item for item in repository.artifact_rows if item.kind == "control_coverage")
     object.__setattr__(control, "relative_path", "../control-coverage.json")
     with pytest.raises(ScanQueryError, match="authoritative control ledger"):
         ScanQueryService(repository).result(repository.record.scan_id)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("replacement", ["symlink", "hardlink"])
-def test_new_scan_query_rejects_linked_control_artifact(
-    tmp_path: Path, replacement: str
-) -> None:
+def test_new_scan_query_rejects_linked_control_artifact(tmp_path: Path, replacement: str) -> None:
     repository, _ = _control_query_repository(tmp_path)
-    control = next(
-        item for item in repository.artifact_rows if item.kind == "control_coverage"
-    )
+    control = next(item for item in repository.artifact_rows if item.kind == "control_coverage")
     path = Path(repository.context.output_dir) / control.relative_path
     content = path.read_bytes()
     generation = path.parent
@@ -608,12 +583,8 @@ def test_new_scan_query_rejects_self_consistent_control_schema_tamper(
     tmp_path: Path,
 ) -> None:
     repository, _ = _control_query_repository(tmp_path)
-    control = next(
-        item for item in repository.artifact_rows if item.kind == "control_coverage"
-    )
-    payload = json.loads(
-        (Path(repository.context.output_dir) / control.relative_path).read_bytes()
-    )
+    control = next(item for item in repository.artifact_rows if item.kind == "control_coverage")
+    payload = json.loads((Path(repository.context.output_dir) / control.relative_path).read_bytes())
     payload["untrustedExtraField"] = "pretend this control passed"
     _replace_generation_content(
         repository,

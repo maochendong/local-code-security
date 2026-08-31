@@ -90,12 +90,8 @@ def attest_test_diagnostic_material(
         adapter_config_digest="4" * 64,
         dependency_roots=(),
         capsule_digest="3" * 64,
-        model_profile_digest=hashlib.sha256(
-            canonical_bytes(manifest["modelProfile"])
-        ).hexdigest(),
-        execution_profile_digest=hashlib.sha256(
-            canonical_bytes(execution_profile)
-        ).hexdigest(),
+        model_profile_digest=hashlib.sha256(canonical_bytes(manifest["modelProfile"])).hexdigest(),
+        execution_profile_digest=hashlib.sha256(canonical_bytes(execution_profile)).hexdigest(),
         environment_names=(),
         sandbox_proof=proof,
         digest="0" * 64,

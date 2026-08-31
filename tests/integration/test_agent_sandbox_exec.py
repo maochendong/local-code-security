@@ -256,9 +256,7 @@ def test_seatbelt_without_endpoint_blocks_all_network(tmp_path: Path) -> None:
     with _loopback_listener() as listener_port:
         spec = _make_spec(tmp_path)
         sandbox = _seatbelt_or_skip(spec)
-        result = _run_wrapped(
-            sandbox, spec, _NETWORK_FULLY_BLOCKED_ASSERTIONS, str(listener_port)
-        )
+        result = _run_wrapped(sandbox, spec, _NETWORK_FULLY_BLOCKED_ASSERTIONS, str(listener_port))
         assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
 
 
@@ -317,8 +315,7 @@ def test_unsandboxed_agent_passes_probe_and_does_not_isolate(tmp_path: Path) -> 
     argv = [
         sys.executable,
         "-c",
-        "import pathlib, sys; "
-        "assert pathlib.Path(sys.argv[1]).read_text() == 'state-secret'",
+        "import pathlib, sys; assert pathlib.Path(sys.argv[1]).read_text() == 'state-secret'",
         str(spec.state_dir / "secret.txt"),
     ]
     assert sandbox.wrap_argv(argv[:1], spec) == argv[:1]

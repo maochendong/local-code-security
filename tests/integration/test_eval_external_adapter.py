@@ -76,7 +76,7 @@ def _adapter_script(
                 ),
                 (
                     "subprocess.Popen([sys.executable, '-c', "
-                    "\"import time, pathlib; time.sleep(0.4); "
+                    '"import time, pathlib; time.sleep(0.4); '
                     f"pathlib.Path({str(detached_child_marker)!r}).write_text('escaped')\""
                     "], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
                     "stderr=subprocess.DEVNULL)"
@@ -855,9 +855,10 @@ def test_capability_executor_replaces_every_stable_identity_with_fresh_host_bind
         "byteLength",
         "byteOffset",
     }
-    assert first_packet["payload"]["evidenceAnchor"]["anchorId"] != second_packet[
-        "payload"
-    ]["evidenceAnchor"]["anchorId"]
+    assert (
+        first_packet["payload"]["evidenceAnchor"]["anchorId"]
+        != second_packet["payload"]["evidenceAnchor"]["anchorId"]
+    )
     assert first["taskId"] != second["taskId"]
     assert "run" not in first
     assert "trial" not in first

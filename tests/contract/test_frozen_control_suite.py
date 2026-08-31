@@ -108,9 +108,7 @@ def _suite_digest() -> str:
 
 
 def test_control_corpus_has_exactly_twelve_separate_vulnerable_safe_pairs() -> None:
-    repository_ids = {
-        path.name for path in REPOSITORIES_ROOT.iterdir() if path.is_dir()
-    }
+    repository_ids = {path.name for path in REPOSITORIES_ROOT.iterdir() if path.is_dir()}
     gold_ids = {path.stem for path in GOLD_ROOT.glob("*.json")}
     prediction_ids = {path.stem for path in PREDICTIONS_ROOT.glob("*.json")}
 
@@ -164,10 +162,7 @@ def test_control_fixture_is_external_digest_bound_and_perfect(
 
 
 def test_control_corpus_covers_every_frozen_core_group() -> None:
-    groups = {
-        _mapping(GOLD_ROOT / f"{fixture_id}.json")["group"]
-        for fixture_id in FIXTURE_IDS
-    }
+    groups = {_mapping(GOLD_ROOT / f"{fixture_id}.json")["group"] for fixture_id in FIXTURE_IDS}
     assert groups == REQUIRED_GROUPS
 
 

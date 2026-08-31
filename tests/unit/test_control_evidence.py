@@ -149,21 +149,15 @@ def test_control_evidence_recomputes_every_fixture_and_denominator() -> None:
             "duplicate|exactly 24",
         ),
         (
-            lambda value: value["trials"][0]["rows"][0].update(
-                taskId="control-case-999"
-            ),
+            lambda value: value["trials"][0]["rows"][0].update(taskId="control-case-999"),
             "unknown|missing",
         ),
         (
-            lambda value: value["trials"][0]["rows"][0].update(
-                treeDigest="0" * 64
-            ),
+            lambda value: value["trials"][0]["rows"][0].update(treeDigest="0" * 64),
             "tree digest",
         ),
         (
-            lambda value: value["trials"][0]["rows"][0].update(
-                requestDigest=None
-            ),
+            lambda value: value["trials"][0]["rows"][0].update(requestDigest=None),
             "request digest",
         ),
     ),
@@ -186,9 +180,7 @@ def test_control_evidence_rejects_empty_duplicate_unknown_and_digest_mismatch(
 def test_conformance_or_fake_control_evidence_never_authorizes(
     provenance: str,
 ) -> None:
-    evidence = ControlEvidenceSet.from_mapping(
-        _scanner_evidence(provenance=provenance)
-    )
+    evidence = ControlEvidenceSet.from_mapping(_scanner_evidence(provenance=provenance))
 
     assert evidence.score.absolute_gates_pass()
     assert evidence.authorizing_provenance is False
@@ -212,16 +204,12 @@ def test_capability_evidence_reopens_exact_trusted_packet_manifest() -> None:
             "packet set",
         ),
         (
-            lambda value: value["trials"][0]["rows"][0].update(
-                packetDigest="f" * 64
-            ),
+            lambda value: value["trials"][0]["rows"][0].update(packetDigest="f" * 64),
             "packet",
         ),
         (
             lambda value: value["trials"][0]["rows"][0].update(
-                estimatedInputTokens=(
-                    value["trials"][0]["rows"][0]["estimatedInputTokens"] + 1
-                )
+                estimatedInputTokens=(value["trials"][0]["rows"][0]["estimatedInputTokens"] + 1)
             ),
             "packet",
         ),

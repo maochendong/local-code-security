@@ -129,11 +129,7 @@ def render_markdown(
     surface_counts = Counter(_text(item.get("disposition")) for item in surfaces)
     lines.extend(
         [
-            (
-                "## Vulnerability review coverage"
-                if control_coverage is not None
-                else "## Coverage"
-            ),
+            ("## Vulnerability review coverage" if control_coverage is not None else "## Coverage"),
             "",
             f"- Files recorded: `{len(files)}`",
             f"- Files reviewed: `{file_counts.get('reviewed', 0)}`",
@@ -171,9 +167,7 @@ def render_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _append_control_coverage(
-    lines: list[str], control_coverage: Mapping[str, Any]
-) -> None:
+def _append_control_coverage(lines: list[str], control_coverage: Mapping[str, Any]) -> None:
     assessments = _mapping_items(control_coverage.get("assessments"))
     counts = control_coverage.get("counts")
     by_disposition = counts.get("byDisposition") if isinstance(counts, Mapping) else {}
@@ -218,11 +212,7 @@ def _append_control_coverage(
     ):
         lines.extend([f"### {heading}", ""])
         matching = sorted(
-            (
-                item
-                for item in assessments
-                if _text(item.get("disposition")) == disposition
-            ),
+            (item for item in assessments if _text(item.get("disposition")) == disposition),
             key=lambda item: _text(item.get("controlId")),
         )
         if not matching:
@@ -239,9 +229,7 @@ def _append_control_coverage(
                 if references
                 else ""
             )
-            lines.append(
-                f"- `{control_id}` (`{domain}`, `{mode}`) — {reason}{finding_text}"
-            )
+            lines.append(f"- `{control_id}` (`{domain}`, `{mode}`) — {reason}{finding_text}")
         lines.append("")
 
 

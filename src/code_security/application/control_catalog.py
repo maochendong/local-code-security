@@ -105,9 +105,7 @@ def _known_profile_ids(values: Iterable[str], *, label: str) -> frozenset[str]:
     return result
 
 
-def _deterministic_signals(
-    inventory: Inventory, chunks: ChunkIndex
-) -> dict[str, tuple[str, ...]]:
+def _deterministic_signals(inventory: Inventory, chunks: ChunkIndex) -> dict[str, tuple[str, ...]]:
     evidence: dict[str, set[str]] = {profile: set() for profile in CONTROL_PROFILES}
 
     for item in inventory.reviewable_files:
@@ -183,9 +181,7 @@ def _deterministic_signals(
             evidence["high-risk-transaction"].add(reference)
 
     return {
-        profile: tuple(sorted(references))
-        for profile, references in evidence.items()
-        if references
+        profile: tuple(sorted(references)) for profile, references in evidence.items() if references
     }
 
 

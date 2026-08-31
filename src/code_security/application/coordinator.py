@@ -94,9 +94,7 @@ class ScanCoordinator:
     ) -> None:
         self.repository = repository
         self.executor = executor
-        self.executor_affinity_digest = require_sha256(
-            executor.executor_affinity_digest
-        )
+        self.executor_affinity_digest = require_sha256(executor.executor_affinity_digest)
         self.policy = policy or ConcurrencyPolicy()
         self.executor_id = executor_id or f"executor-{uuid.uuid4().hex}"
         self.submission_session_id = submission_session_id

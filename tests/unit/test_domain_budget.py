@@ -50,9 +50,7 @@ def test_model_call_limit_allows_n_calls_and_rejects_n_plus_one() -> None:
         tracker.finish_model_call(reservation, TokenUsage.measured(1))
 
     assert tracker.snapshot().model_calls == 3
-    assert tracker.evaluate_model_call(1).exhausted_dimensions == (
-        BudgetDimension.MODEL_CALLS,
-    )
+    assert tracker.evaluate_model_call(1).exhausted_dimensions == (BudgetDimension.MODEL_CALLS,)
     with pytest.raises(BudgetExceeded):
         tracker.begin_model_call(1)
 
@@ -160,9 +158,7 @@ def test_wall_clock_uses_exact_limit_and_rejects_clock_regression() -> None:
     clock = ManualClock()
     tracker = ResourceTracker(budget(), clock)
     clock.advance(10)
-    assert tracker.evaluate_continuation().exhausted_dimensions == (
-        BudgetDimension.WALL_CLOCK,
-    )
+    assert tracker.evaluate_continuation().exhausted_dimensions == (BudgetDimension.WALL_CLOCK,)
     clock.value = 109
     with pytest.raises(MonotonicClockRegression):
         tracker.snapshot()
@@ -172,9 +168,7 @@ def test_agent_task_limit_is_independent_from_model_usage() -> None:
     tracker = ResourceTracker(budget(), ManualClock())
     tracker.begin_agent_task()
     tracker.begin_agent_task()
-    assert tracker.evaluate_agent_task().exhausted_dimensions == (
-        BudgetDimension.AGENT_TASKS,
-    )
+    assert tracker.evaluate_agent_task().exhausted_dimensions == (BudgetDimension.AGENT_TASKS,)
 
 
 @given(
@@ -194,9 +188,10 @@ def test_token_preflight_is_equivalent_to_sum_exceeding_limit(
         reservation = tracker.begin_model_call(0)
         tracker.finish_model_call(reservation, TokenUsage.measured(measured))
     actual_limit = max(limit, measured)
-    exhausted = BudgetDimension.TOTAL_INPUT_TOKENS in tracker.evaluate_model_call(
-        estimate
-    ).exhausted_dimensions
+    exhausted = (
+        BudgetDimension.TOTAL_INPUT_TOKENS
+        in tracker.evaluate_model_call(estimate).exhausted_dimensions
+    )
     assert exhausted is (measured + estimate > actual_limit)
 
 

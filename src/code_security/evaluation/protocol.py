@@ -35,16 +35,12 @@ REQUIRED_PROTOCOL_INPUTS: Final = frozenset(
     }
 )
 OPTIONAL_PROTOCOL_INPUTS: Final = frozenset({"controlSuite", "packetPolicy"})
-TRACKS: Final = frozenset(
-    {"scanner-e2e", "model-capability-core", "model-capability-agentic"}
-)
+TRACKS: Final = frozenset({"scanner-e2e", "model-capability-core", "model-capability-agentic"})
 MODES: Final = frozenset({"scanner", "core", "agentic"})
 # Protocol inputs that must carry a concrete (non-null) value in agentic mode:
 # the agentic track scores a model driving the reference agent and toolset.
 AGENTIC_REQUIRED_PROTOCOL_INPUTS: Final = frozenset({"agent", "toolset", "adapter"})
-PHASES: Final = frozenset(
-    {"full", "discovery", "control_assessment", "validation", "attack_path"}
-)
+PHASES: Final = frozenset({"full", "discovery", "control_assessment", "validation", "attack_path"})
 
 
 class EvalProtocolError(ValueError):
@@ -97,9 +93,7 @@ class EvalProfile:
         model_profile = _mapping(value.get("modelProfile"), "eval profile.modelProfile")
         if not model_profile:
             raise EvalProtocolError("eval profile.modelProfile must not be empty")
-        protocol_inputs = _mapping(
-            value.get("protocolInputs"), "eval profile.protocolInputs"
-        )
+        protocol_inputs = _mapping(value.get("protocolInputs"), "eval profile.protocolInputs")
         input_keys = {str(key) for key in protocol_inputs}
         missing = REQUIRED_PROTOCOL_INPUTS - input_keys
         if missing:
@@ -169,9 +163,7 @@ class ClusterMetrics:
         for metric_name, value in self.metrics:
             if metric_name == name:
                 return value
-        raise EvalProtocolError(
-            f"cluster {self.cluster_id!r} does not contain metric {name!r}"
-        )
+        raise EvalProtocolError(f"cluster {self.cluster_id!r} does not contain metric {name!r}")
 
     @property
     def metric_names(self) -> tuple[str, ...]:
@@ -188,9 +180,7 @@ class Trial:
         for cluster in self.clusters:
             if cluster.cluster_id == cluster_id:
                 return cluster
-        raise EvalProtocolError(
-            f"trial {self.trial_id!r} does not contain cluster {cluster_id!r}"
-        )
+        raise EvalProtocolError(f"trial {self.trial_id!r} does not contain cluster {cluster_id!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,9 +198,7 @@ class TrialBundle:
         )
         version = _required_text(value, "schemaVersion", "trial bundle")
         if version != TRIAL_SCHEMA_VERSION:
-            raise EvalProtocolError(
-                f"trial bundle schemaVersion must be {TRIAL_SCHEMA_VERSION!r}"
-            )
+            raise EvalProtocolError(f"trial bundle schemaVersion must be {TRIAL_SCHEMA_VERSION!r}")
         protocol_id = _digest(value, "benchmarkProtocolId", "trial bundle")
         raw_trials = _array(value, "trials", "trial bundle")
         if not raw_trials:
@@ -218,9 +206,7 @@ class TrialBundle:
         trials = tuple(_parse_trial(item, index) for index, item in enumerate(raw_trials))
         _require_unique((trial.trial_id for trial in trials), context="trial")
         sorted_trials = tuple(sorted(trials, key=lambda trial: trial.trial_id))
-        expected_clusters = tuple(
-            cluster.cluster_id for cluster in sorted_trials[0].clusters
-        )
+        expected_clusters = tuple(cluster.cluster_id for cluster in sorted_trials[0].clusters)
         expected_metric_names = {
             cluster.cluster_id: cluster.metric_names for cluster in sorted_trials[0].clusters
         }
@@ -329,9 +315,7 @@ def assert_profiles_comparable(candidate: EvalProfile, reference: EvalProfile) -
         candidate.benchmark_protocol_id != reference.benchmark_protocol_id
         or candidate._protocol_payload != reference._protocol_payload
     ):
-        raise EvalProtocolError(
-            "candidate and reference benchmark protocol inputs do not match"
-        )
+        raise EvalProtocolError("candidate and reference benchmark protocol inputs do not match")
 
 
 def paired_cluster_bootstrap(
@@ -435,9 +419,7 @@ def assess_qualification(
                 iterations=bootstrap_iterations,
                 random_seed=random_seed + index,
             )
-            comparisons.append(
-                MetricComparison(metric, bootstrap, bootstrap.passes(margin=margin))
-            )
+            comparisons.append(MetricComparison(metric, bootstrap, bootstrap.passes(margin=margin)))
     except EvalProtocolError as exc:
         return QualificationResult(
             QualificationStatus.NOT_EVALUABLE,
@@ -498,9 +480,7 @@ def _power_provisional_reasons(
     if power.trial_ids != trials.trial_ids:
         reasons.append("power analysis trial IDs do not match executed trials")
     if len(trials.cluster_ids) < power.required_clusters:
-        reasons.append(
-            "executed cluster count is below the pre-registered required sample size"
-        )
+        reasons.append("executed cluster count is below the pre-registered required sample size")
     return tuple(reasons)
 
 
@@ -614,9 +594,7 @@ def _opaque_text(value: object, context: str) -> str:
     return normalized
 
 
-def _enum_text(
-    value: Mapping[str, Any], key: str, allowed: frozenset[str], context: str
-) -> str:
+def _enum_text(value: Mapping[str, Any], key: str, allowed: frozenset[str], context: str) -> str:
     result = _required_text(value, key, context)
     if result not in allowed:
         raise EvalProtocolError(f"{context}.{key} has an unsupported value")

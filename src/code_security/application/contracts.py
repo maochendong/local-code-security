@@ -81,9 +81,7 @@ def build_contract_bundle(
         raise ContractError("formal contracts require a completed scan status")
     if status is ScanStatus.COMPLETED and terminal_reason is not None:
         raise ContractError("a complete scan cannot have a terminal reason")
-    if status is ScanStatus.COMPLETED_PARTIAL and not (
-        terminal_reason and terminal_reason.strip()
-    ):
+    if status is ScanStatus.COMPLETED_PARTIAL and not (terminal_reason and terminal_reason.strip()):
         raise ContractError("a partial scan requires a terminal reason")
     if started_at.tzinfo is None or completed_at.tzinfo is None:
         raise ContractError("contract timestamps must be timezone-aware")
@@ -171,13 +169,9 @@ def build_contract_bundle(
     control_payload: dict[str, Any] | None = None
     recipe_catalog_digest = _recipe_control_catalog_digest(recipe)
     if control_coverage is None and recipe_catalog_digest is not None:
-        raise ContractError(
-            "a control-catalog scan requires a control-coverage contract"
-        )
+        raise ContractError("a control-catalog scan requires a control-coverage contract")
     if control_coverage is not None and recipe_catalog_digest is None:
-        raise ContractError(
-            "a control-coverage contract requires a control-catalog recipe marker"
-        )
+        raise ContractError("a control-coverage contract requires a control-catalog recipe marker")
     trusted_catalog: ControlCatalog | None = None
     if recipe_catalog_digest is not None or control_coverage is not None:
         trusted_catalog = _bundled_control_catalog()
@@ -200,9 +194,7 @@ def build_contract_bundle(
             findings=findings_payload,
         )
         if status is ScanStatus.COMPLETED and not control_coverage.automatic_complete:
-            raise ContractError(
-                "a complete scan requires complete automatic control coverage"
-            )
+            raise ContractError("a complete scan requires complete automatic control coverage")
 
     schema_registry = registry or SchemaRegistry()
     schema_registry.validate("scan-manifest-v1", manifest_payload)
@@ -229,9 +221,7 @@ def build_contract_bundle(
     )
 
 
-def verify_contract_bundle(
-    bundle: ContractBundle, registry: SchemaRegistry | None = None
-) -> None:
+def verify_contract_bundle(bundle: ContractBundle, registry: SchemaRegistry | None = None) -> None:
     schema_registry = registry or SchemaRegistry()
     schema_by_name = {
         "manifest.json": "scan-manifest-v1",
@@ -281,9 +271,10 @@ def verify_contract_bundle(
             "control-catalog recipe marker and control document must be present together"
         )
     if catalog_marker is not None:
-        if not isinstance(catalog_marker, str) or re.fullmatch(
-            r"[0-9a-f]{64}", catalog_marker
-        ) is None:
+        if (
+            not isinstance(catalog_marker, str)
+            or re.fullmatch(r"[0-9a-f]{64}", catalog_marker) is None
+        ):
             raise ContractError("control-catalog recipe marker is not a lowercase SHA-256")
         assert bundle.control_coverage is not None
         if catalog_marker != bundle.control_coverage.payload["catalogDigest"]:
@@ -329,9 +320,7 @@ def _control_coverage_payload(
         {
             "controlId": item.control_id,
             "domain": trusted_catalog.by_id[item.control_id].domain,
-            "assessmentMode": trusted_catalog.by_id[
-                item.control_id
-            ].assessment_mode.value,
+            "assessmentMode": trusted_catalog.by_id[item.control_id].assessment_mode.value,
             "disposition": item.disposition.value,
             "reason": item.reason,
             "observationIds": list(item.observation_ids),
@@ -376,12 +365,10 @@ def _control_counts(assessments: list[dict[str, Any]]) -> dict[str, Any]:
         "total": len(assessments),
         "byDisposition": by_disposition,
         "byDomain": [
-            {"domain": domain, "total": total}
-            for domain, total in sorted(by_domain.items())
+            {"domain": domain, "total": total} for domain, total in sorted(by_domain.items())
         ],
         "byMode": [
-            {"assessmentMode": mode, "total": total}
-            for mode, total in sorted(by_mode.items())
+            {"assessmentMode": mode, "total": total} for mode, total in sorted(by_mode.items())
         ],
     }
 
@@ -401,9 +388,7 @@ def _verify_control_cross_references(
             for observation_id in assessment.observation_ids
         ):
             raise ContractError("control coverage references an unknown observation")
-        duplicate_observations = seen_observation_ids.intersection(
-            assessment.observation_ids
-        )
+        duplicate_observations = seen_observation_ids.intersection(assessment.observation_ids)
         if duplicate_observations:
             raise ContractError("control coverage contains a duplicate observation reference")
         seen_observation_ids.update(assessment.observation_ids)
@@ -419,12 +404,8 @@ def _verify_control_cross_references(
             if known_candidates[candidate_id].is_reportable
         }
         if set(assessment.finding_ids) != expected_findings:
-            raise ContractError(
-                "control coverage finding references do not match final candidates"
-            )
-        if not _violated_matches_findings(
-            assessment.disposition.value, assessment.finding_ids
-        ):
+            raise ContractError("control coverage finding references do not match final candidates")
+        if not _violated_matches_findings(assessment.disposition.value, assessment.finding_ids):
             raise ContractError("violated controls must exactly reference final Findings")
 
 
@@ -457,8 +438,7 @@ def _verify_control_document(
     if control_ids != tuple(trusted_catalog.by_id):
         raise ContractError("control contract must assess all 110 bundled controls exactly once")
     expected_complete = all(
-        item["assessmentMode"] == "manual_evidence"
-        or item["disposition"] != "needs_follow_up"
+        item["assessmentMode"] == "manual_evidence" or item["disposition"] != "needs_follow_up"
         for item in assessments
     )
     if payload["controlCoverageComplete"] is not expected_complete:
@@ -485,14 +465,9 @@ def _verify_control_document(
             for value in item["observationIds"]
         ):
             raise ContractError("control contract has a non-canonical observation ID")
-        if any(
-            _CANDIDATE_ID_PATTERN.fullmatch(value) is None
-            for value in item["candidateIds"]
-        ):
+        if any(_CANDIDATE_ID_PATTERN.fullmatch(value) is None for value in item["candidateIds"]):
             raise ContractError("control contract has a non-canonical Candidate ID")
-        if any(
-            _FINDING_ID_PATTERN.fullmatch(value) is None for value in item["findingIds"]
-        ):
+        if any(_FINDING_ID_PATTERN.fullmatch(value) is None for value in item["findingIds"]):
             raise ContractError("control contract has a non-canonical Finding ID")
         if set(item["findingIds"]) - known_finding_ids:
             raise ContractError("control coverage references an unknown finding")

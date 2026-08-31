@@ -119,10 +119,7 @@ def read_regular_file_beneath(
         raise error_type("platform lacks secure repository path traversal")
 
     directory_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_DIRECTORY", 0)
-        | os.O_NOFOLLOW
+        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
     )
     file_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
     descriptors: list[int] = []
@@ -136,8 +133,7 @@ def read_regular_file_beneath(
             if (
                 read_only_after_parts is not None
                 and index >= read_only_after_parts
-                and opened_directory.st_mode
-                & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+                and opened_directory.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
             ):
                 raise error_type("path traverses a writable sealed directory")
 

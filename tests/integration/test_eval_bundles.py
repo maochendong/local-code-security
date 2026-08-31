@@ -145,18 +145,14 @@ def test_bundle_rejects_symlink_root_and_noncanonical_artifact_paths(
     linked_root.symlink_to(real_root, target_is_directory=True)
 
     with pytest.raises(EvalBundleError, match="real directory"):
-        EvalBundleStore(linked_root).seal(
-            _core_manifest(), {"trials.json": {"trials": []}}
-        )
+        EvalBundleStore(linked_root).seal(_core_manifest(), {"trials.json": {"trials": []}})
     with pytest.raises(EvalBundleError, match="canonical"):
         EvalBundleStore(tmp_path / "bundles").seal(
             _core_manifest(), {"nested//trials.json": {"trials": []}}
         )
 
     real_parent = tmp_path / "real-parent"
-    sealed = EvalBundleStore(real_parent).seal(
-        _core_manifest(), {"trials.json": {"trials": []}}
-    )
+    sealed = EvalBundleStore(real_parent).seal(_core_manifest(), {"trials.json": {"trials": []}})
     linked_parent = tmp_path / "linked-parent"
     linked_parent.symlink_to(real_parent, target_is_directory=True)
     with pytest.raises(EvalBundleError, match="symbolic link"):
@@ -170,9 +166,7 @@ def test_bundle_enforces_manifest_datetime_format(tmp_path: Path) -> None:
     runtime["capturedAt"] = "not-a-date"
 
     with pytest.raises(EvalBundleError, match="capturedAt"):
-        EvalBundleStore(tmp_path / "bundles").seal(
-            value, {"trials.json": {"trials": []}}
-        )
+        EvalBundleStore(tmp_path / "bundles").seal(value, {"trials.json": {"trials": []}})
 
 
 def test_bundle_rejects_sensitive_manifest_fields_on_seal_and_verify(
@@ -181,9 +175,7 @@ def test_bundle_rejects_sensitive_manifest_fields_on_seal_and_verify(
     unsafe = _core_manifest()
     unsafe["apiKey"] = "must-not-be-sealed"
     with pytest.raises(EvalBundleError, match=r"secret|credential"):
-        EvalBundleStore(tmp_path / "unsafe").seal(
-            unsafe, {"trials.json": {"trials": []}}
-        )
+        EvalBundleStore(tmp_path / "unsafe").seal(unsafe, {"trials.json": {"trials": []}})
 
     sealed = EvalBundleStore(tmp_path / "safe").seal(
         _core_manifest(), {"trials.json": {"trials": []}}
@@ -214,9 +206,7 @@ def test_reference_endpoint_cannot_embed_userinfo_on_seal_or_verify(
         "maxBaselineAgeDays": 30,
     }
     with pytest.raises(EvalBundleError, match=r"credentials|userinfo"):
-        EvalBundleStore(tmp_path / "unsafe-reference").seal(
-            unsafe, {"trials.json": {"trials": []}}
-        )
+        EvalBundleStore(tmp_path / "unsafe-reference").seal(unsafe, {"trials.json": {"trials": []}})
 
     safe = _core_manifest()
     safe["bundleKind"] = "reference"
@@ -230,9 +220,7 @@ def test_reference_endpoint_cannot_embed_userinfo_on_seal_or_verify(
     manifest_path = sealed.path / "manifest.json"
     os.chmod(manifest_path, 0o644)
     value = json.loads(manifest_path.read_text(encoding="utf-8"))
-    value["referenceMetadata"]["endpoint"] = (
-        "https://user:token@reference.invalid/v1"
-    )
+    value["referenceMetadata"]["endpoint"] = "https://user:token@reference.invalid/v1"
     manifest_path.write_text(json.dumps(value), encoding="utf-8")
     with pytest.raises(EvalBundleError, match=r"credentials|userinfo"):
         verify_bundle(sealed.path)

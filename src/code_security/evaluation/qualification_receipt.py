@@ -298,31 +298,29 @@ def verify_aggregate_qualification_receipt(
     )
     schema_version = document.get("schemaVersion")
     document_keys = {
-            "schemaVersion",
-            "status",
-            "assessment",
-            "candidateModelProfileDigest",
-            "referenceModelProfileDigest",
-            "referenceSuiteDigest",
-            "evaluatedAt",
-            "expiresAt",
-            "executionProfile",
-            "executionProfileDigest",
-            "bootstrapIterations",
-            "trustBoundary",
-            "requiredTracks",
-            "scannerEvidence",
-            "capabilityCells",
-            "evidenceBundleIds",
-            "matrixDigest",
-            "authorityDigest",
-            "runnerApprovals",
-        }
+        "schemaVersion",
+        "status",
+        "assessment",
+        "candidateModelProfileDigest",
+        "referenceModelProfileDigest",
+        "referenceSuiteDigest",
+        "evaluatedAt",
+        "expiresAt",
+        "executionProfile",
+        "executionProfileDigest",
+        "bootstrapIterations",
+        "trustBoundary",
+        "requiredTracks",
+        "scannerEvidence",
+        "capabilityCells",
+        "evidenceBundleIds",
+        "matrixDigest",
+        "authorityDigest",
+        "runnerApprovals",
+    }
     is_legacy = schema_version == _LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION
     if schema_version == AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION:
-        document_keys.update(
-            {"provisionalOutcome", "authorizesModelProfile", "provenanceSummary"}
-        )
+        document_keys.update({"provisionalOutcome", "authorizesModelProfile", "provenanceSummary"})
     elif schema_version != _LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION:
         raise QualificationReceiptError(
             "aggregate qualification receipt schemaVersion is unsupported"
@@ -342,22 +340,20 @@ def verify_aggregate_qualification_receipt(
     authority_digest = _digest(
         document.get("authorityDigest"), "aggregate qualification authority digest"
     )
-    if is_legacy and trusted_authority is not None and not hmac.compare_digest(
-        authority_digest, trusted_authority.public_key_digest
+    if (
+        is_legacy
+        and trusted_authority is not None
+        and not hmac.compare_digest(authority_digest, trusted_authority.public_key_digest)
     ):
         raise QualificationReceiptError(
             "aggregate qualification authority does not match the installation trust anchor"
         )
-    if not is_legacy and not hmac.compare_digest(
-        authority_digest, _DIAGNOSTIC_ISSUER_DIGEST
-    ):
+    if not is_legacy and not hmac.compare_digest(authority_digest, _DIAGNOSTIC_ISSUER_DIGEST):
         raise QualificationReceiptError(
             "diagnostic receipt authorityDigest must identify the unavailable issuer"
         )
     provenance_summary = (
-        _validated_provenance_summary(document.get("provenanceSummary"))
-        if not is_legacy
-        else {}
+        _validated_provenance_summary(document.get("provenanceSummary")) if not is_legacy else {}
     )
     assessment = _mapping(document.get("assessment"), "aggregate qualification assessment")
     if document.get("trustBoundary") != AGGREGATE_QUALIFICATION_TRUST_BOUNDARY:
@@ -731,9 +727,7 @@ def _aggregate_document(
             if legacy
             else AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION
         ),
-        "status": (
-            prepared.status.value if legacy else QualificationStatus.NOT_EVALUABLE.value
-        ),
+        "status": (prepared.status.value if legacy else QualificationStatus.NOT_EVALUABLE.value),
         "assessment": prepared.assessment,
         "candidateModelProfileDigest": prepared.model_profile_digest,
         "referenceModelProfileDigest": prepared.reference_model_profile_digest,
@@ -782,9 +776,7 @@ def _validated_provenance_summary(value: object) -> Mapping[str, Any]:
     summary = _mapping(value, "diagnostic provenance summary")
     _exact_keys(summary, {"scanner", "bundleCounts"}, "diagnostic provenance summary")
     scanner = _diagnostic_provenance(summary.get("scanner"), "scanner provenance")
-    raw_counts = _mapping(
-        summary.get("bundleCounts"), "diagnostic provenance bundle counts"
-    )
+    raw_counts = _mapping(summary.get("bundleCounts"), "diagnostic provenance bundle counts")
     _exact_keys(
         raw_counts,
         set(_DIAGNOSTIC_PROVENANCES),
@@ -807,15 +799,11 @@ def _validated_provenance_summary(value: object) -> Mapping[str, Any]:
 
 def _diagnostic_provenance(value: object, context: str) -> str:
     if not isinstance(value, str) or value not in _DIAGNOSTIC_PROVENANCES:
-        raise QualificationReceiptError(
-            f"{context} must be one of {list(_DIAGNOSTIC_PROVENANCES)}"
-        )
+        raise QualificationReceiptError(f"{context} must be one of {list(_DIAGNOSTIC_PROVENANCES)}")
     return value
 
 
-def _capability_cell_document(
-    cell: AggregateCapabilityCell, *, legacy: bool
-) -> dict[str, object]:
+def _capability_cell_document(cell: AggregateCapabilityCell, *, legacy: bool) -> dict[str, object]:
     document = cell.to_mapping()
     if legacy:
         document.pop("candidateProvenance")
@@ -1630,8 +1618,7 @@ def _qualify_capability_pair(
         reference_trials,
         power_analysis=power,
         absolute_gates_passed=(
-            absolute_gates
-            and (control_score is None or control_score.absolute_gates_pass())
+            absolute_gates and (control_score is None or control_score.absolute_gates_pass())
         ),
         baseline=BaselineState(
             bundle_id=reference.bundle_id,
@@ -2095,17 +2082,17 @@ def verify_qualification_receipt(path: Path) -> VerifiedQualificationReceipt:
     document = cast(Mapping[str, Any], raw_document)
     schema_version = document.get("schemaVersion")
     document_keys = {
-            "schemaVersion",
-            "scope",
-            "authorizesModelProfile",
-            "status",
-            "candidateBundleId",
-            "baselineBundleId",
-            "benchmarkProtocolId",
-            "candidateModelProfileDigest",
-            "evaluatedAt",
-            "assessment",
-        }
+        "schemaVersion",
+        "scope",
+        "authorizesModelProfile",
+        "status",
+        "candidateBundleId",
+        "baselineBundleId",
+        "benchmarkProtocolId",
+        "candidateModelProfileDigest",
+        "evaluatedAt",
+        "assessment",
+    }
     if schema_version == QUALIFICATION_RECEIPT_SCHEMA_VERSION:
         document_keys.add("provisionalOutcome")
     elif schema_version != _LEGACY_QUALIFICATION_RECEIPT_SCHEMA_VERSION:

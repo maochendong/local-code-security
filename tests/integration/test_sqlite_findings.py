@@ -121,8 +121,7 @@ def _projection(
         identity_anchor=IDENTITY_ANCHOR,
         instance_discriminator="read",
         occurrence_id=(
-            "occurrence_"
-            f"{digest_components('occurrence-v1', scan_id, CANDIDATE_ID)[:24]}"
+            f"occurrence_{digest_components('occurrence-v1', scan_id, CANDIDATE_ID)[:24]}"
         ),
         candidate_id=CANDIDATE_ID,
         title=title,
@@ -222,8 +221,10 @@ def _prepare_reportable(
     for offset, (expected, requested) in enumerate(
         pairwise(
             STANDARD_PHASE_ORDER[
-                STANDARD_PHASE_ORDER.index(ScanPhase.SEMGREP) :
-                STANDARD_PHASE_ORDER.index(ScanPhase.VALIDATION) + 1
+                STANDARD_PHASE_ORDER.index(ScanPhase.SEMGREP) : STANDARD_PHASE_ORDER.index(
+                    ScanPhase.VALIDATION
+                )
+                + 1
             ]
         ),
         start=9,
@@ -761,9 +762,7 @@ def test_seal_guard_rejects_missing_or_extra_occurrence_sets(
     )
     connection = sqlite3.connect(repository.database_path)
     try:
-        connection.execute(
-            "DELETE FROM finding_occurrences WHERE scan_id=?", (missing_scan,)
-        )
+        connection.execute("DELETE FROM finding_occurrences WHERE scan_id=?", (missing_scan,))
         connection.commit()
     finally:
         connection.close()

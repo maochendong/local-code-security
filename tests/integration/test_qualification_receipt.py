@@ -314,10 +314,7 @@ def test_public_perfect_aggregate_is_provisional_and_never_authorizes(
 
     sealed_receipt = verify_bundle(receipt.path)
     assert (
-        sealed_receipt.documents["aggregate-qualification.json"][
-            "authorizesModelProfile"
-        ]
-        is False
+        sealed_receipt.documents["aggregate-qualification.json"]["authorizesModelProfile"] is False
     )
     aggregate_document = sealed_receipt.documents["aggregate-qualification.json"]
     assert aggregate_document["provenanceSummary"] == {
@@ -334,9 +331,7 @@ def test_public_perfect_aggregate_is_provisional_and_never_authorizes(
         and cell["referenceProvenance"] == "conformance"
         for cell in aggregate_document["capabilityCells"]
     )
-    forged_document = deepcopy(
-        sealed_receipt.documents["aggregate-qualification.json"]
-    )
+    forged_document = deepcopy(sealed_receipt.documents["aggregate-qualification.json"])
     forged_document["provenanceSummary"]["scanner"] = "fake"
     forged_manifest = {
         key: value
@@ -353,9 +348,7 @@ def test_public_perfect_aggregate_is_provisional_and_never_authorizes(
             trusted_authority=suite.trusted_authority,
         )
 
-    authorizing_document = deepcopy(
-        sealed_receipt.documents["aggregate-qualification.json"]
-    )
+    authorizing_document = deepcopy(sealed_receipt.documents["aggregate-qualification.json"])
     authorizing_document["authorizesModelProfile"] = True
     authorizing = EvalBundleStore(tmp_path / "authorizing-qualification").seal(
         forged_manifest,
@@ -401,9 +394,7 @@ def test_unsigned_complete_49_bundle_matrix_has_provisional_pass(
 
     receipt = seal_aggregate_qualification_receipt(
         EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(
-            suite.scanner_candidate, suite.capability_pairs
-        ),
+        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
         evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
         bootstrap_iterations=20,
     )
@@ -760,7 +751,7 @@ def test_aggregate_rejects_control_counts_that_do_not_recompute_from_trials(
     )
     pairs[pair_index] = (verify_bundle(forged_ref.path), reference)
 
-    with pytest.raises(QualificationReceiptError, match="content binding"):
+    with pytest.raises(QualificationReceiptError, match="host-rescored evidence"):
         seal_aggregate_qualification_receipt(
             EvalBundleStore(tmp_path / "qualification-bundles"),
             evidence=AggregateQualificationEvidence(suite.scanner_candidate, tuple(pairs)),
@@ -805,7 +796,7 @@ def test_receipt_rejects_resealed_control_packet_digest_not_in_trust_root(
     forged_ref = EvalBundleStore(tmp_path / "forged-packet").seal(forged_manifest, forged_documents)
     pairs[pair_index] = (verify_bundle(forged_ref.path), reference)
 
-    with pytest.raises(QualificationReceiptError, match="host evidence"):
+    with pytest.raises(QualificationReceiptError, match="trusted packet manifest"):
         seal_aggregate_qualification_receipt(
             EvalBundleStore(tmp_path / "qualification-bundles"),
             evidence=AggregateQualificationEvidence(suite.scanner_candidate, tuple(pairs)),
@@ -876,10 +867,7 @@ def test_aggregate_seals_capability_quality_and_power_results(
     expected_cell_status = (
         "not_qualified" if expected_provisional_outcome == "fail" else "provisional"
     )
-    assert any(
-        cell["assessment"]["status"] == expected_cell_status
-        for cell in cell_assessments
-    )
+    assert any(cell["assessment"]["status"] == expected_cell_status for cell in cell_assessments)
 
 
 @pytest.mark.parametrize("pair_index", (0, 3, -1))

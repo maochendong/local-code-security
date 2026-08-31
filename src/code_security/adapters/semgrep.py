@@ -339,9 +339,7 @@ def compute_rules_digest(rules: Sequence[Path]) -> str:
             try:
                 content = entry.read_bytes()
             except OSError as exc:
-                raise SemgrepRulesMismatch(
-                    f"Semgrep rule file cannot be read: {relative}"
-                ) from exc
+                raise SemgrepRulesMismatch(f"Semgrep rule file cannot be read: {relative}") from exc
             _hash_field(digest, relative.encode("utf-8"))
             _hash_field(digest, content)
             file_count += 1
@@ -483,17 +481,17 @@ def _parse_match(
         raise SemgrepInvalidOutput(f"Semgrep result {index} extra must be an object")
     message = _optional_text(extra.get("message"), field=f"result {index} message") or ""
     severity = (
-        _optional_text(extra.get("severity"), field=f"result {index} severity") or "unknown"
-    ).strip().lower()
+        (_optional_text(extra.get("severity"), field=f"result {index} severity") or "unknown")
+        .strip()
+        .lower()
+    )
     lines = _optional_text(extra.get("lines"), field=f"result {index} lines")
     if lines is None:
         raise SemgrepInvalidOutput(f"Semgrep result {index} must contain matched lines")
     normalized_lines = lines.replace("\r\n", "\n").replace("\r", "\n")
     security = _parse_security_metadata(extra.get("metadata"), index=index)
     metavariables = _parse_metavariables(extra.get("metavars", {}), index=index)
-    fingerprint = _optional_text(
-        extra.get("fingerprint"), field=f"result {index} fingerprint"
-    )
+    fingerprint = _optional_text(extra.get("fingerprint"), field=f"result {index} fingerprint")
 
     matched_code_digest = hashlib.sha256(normalized_lines.encode("utf-8")).hexdigest()
     anchor_value = {
@@ -549,9 +547,7 @@ def _parse_security_metadata(value: object, *, index: int) -> SemgrepSecurityMet
         raise SemgrepMetadataError(f"Semgrep result {index} metadata must be an object")
     security = value.get("security")
     if not isinstance(security, Mapping):
-        raise SemgrepMetadataError(
-            f"Semgrep result {index} metadata.security must be an object"
-        )
+        raise SemgrepMetadataError(f"Semgrep result {index} metadata.security must be an object")
     fields = {str(field) for field in security}
     unknown = fields - _SECURITY_FIELDS
     if unknown:
@@ -563,9 +559,7 @@ def _parse_security_metadata(value: object, *, index: int) -> SemgrepSecurityMet
             f"Semgrep result {index} metadata.security.family_id is required"
         )
     if "cwe" not in security:
-        raise SemgrepMetadataError(
-            f"Semgrep result {index} metadata.security.cwe is required"
-        )
+        raise SemgrepMetadataError(f"Semgrep result {index} metadata.security.cwe is required")
     family_raw = security["family_id"]
     if not isinstance(family_raw, str) or not family_raw.strip():
         raise SemgrepMetadataError(
@@ -598,9 +592,7 @@ def _parse_security_metadata(value: object, *, index: int) -> SemgrepSecurityMet
 
     cwe_raw = security["cwe"]
     if not isinstance(cwe_raw, list):
-        raise SemgrepMetadataError(
-            f"Semgrep result {index} metadata.security.cwe must be an array"
-        )
+        raise SemgrepMetadataError(f"Semgrep result {index} metadata.security.cwe must be an array")
     cwe: set[str] = set()
     for entry in cwe_raw:
         if not isinstance(entry, str) or not (match := _CWE_PATTERN.fullmatch(entry.strip())):
@@ -776,9 +768,7 @@ def _validate_result_location(
         raise SemgrepInvalidOutput("Semgrep result path cannot be read") from exc
     line_count = max(1, len(content.splitlines()))
     if start.line > line_count or end.line > line_count:
-        raise SemgrepInvalidOutput(
-            f"Semgrep result {index} location is outside the target file"
-        )
+        raise SemgrepInvalidOutput(f"Semgrep result {index} location is outside the target file")
 
 
 def _required_text(value: Mapping[str, object], key: str, context: str) -> str:

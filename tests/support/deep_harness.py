@@ -307,8 +307,7 @@ def write_target(tmp_path: Path) -> Path:
 
 def semgrep_invocations(assets: FakeSemgrepAssets) -> list[list[str]]:
     return [
-        json.loads(line)
-        for line in assets.invocation_log.read_text(encoding="utf-8").splitlines()
+        json.loads(line) for line in assets.invocation_log.read_text(encoding="utf-8").splitlines()
     ]
 
 

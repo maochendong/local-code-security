@@ -44,20 +44,14 @@ def load_run_spec(path: Path) -> EvalRunSpec:
         profile = EvalProfile.from_mapping(_mapping(value.get("profile"), "profile"))
         bundle_kind = _text(value.get("bundleKind"), "bundleKind")
         raw_tier = value.get("budgetTier")
-        if raw_tier is not None and (
-            isinstance(raw_tier, bool) or not isinstance(raw_tier, int)
-        ):
+        if raw_tier is not None and (isinstance(raw_tier, bool) or not isinstance(raw_tier, int)):
             raise EvalRunInputError("budgetTier must be an integer or null")
         raw_trials = value.get("trials")
         if not isinstance(raw_trials, list):
             raise EvalRunInputError("trials must be an array")
         trials = tuple(_trial(item, index) for index, item in enumerate(raw_trials))
         raw_reference = value.get("referenceMetadata")
-        reference = (
-            None
-            if raw_reference is None
-            else _mapping(raw_reference, "referenceMetadata")
-        )
+        reference = None if raw_reference is None else _mapping(raw_reference, "referenceMetadata")
         raw_power = value.get("powerAnalysis")
         power = (
             None
@@ -81,9 +75,7 @@ def load_run_spec(path: Path) -> EvalRunSpec:
 
 def load_packet_set(path: Path) -> FrozenTaskPacketSet:
     try:
-        return FrozenTaskPacketSet.from_mapping(
-            _json_object(path, "frozen task packet set")
-        )
+        return FrozenTaskPacketSet.from_mapping(_json_object(path, "frozen task packet set"))
     except FrozenTaskPacketError as exc:
         raise EvalRunInputError(f"frozen task packet set is invalid: {exc}") from exc
 
@@ -144,16 +136,12 @@ def load_scanner_tasks(path: Path) -> tuple[ScannerTask, ...]:
             raw_repository = _text(task.get("repository"), f"{context}.repository")
             repository_value = Path(raw_repository).expanduser()
             repository = (
-                repository_value
-                if repository_value.is_absolute()
-                else base / repository_value
+                repository_value if repository_value.is_absolute() else base / repository_value
             )
             tasks.append(
                 ScannerTask(
                     fixture_id=_text(task.get("fixtureId"), f"{context}.fixtureId"),
-                    fixture_digest=_text(
-                        task.get("fixtureDigest"), f"{context}.fixtureDigest"
-                    ),
+                    fixture_digest=_text(task.get("fixtureDigest"), f"{context}.fixtureDigest"),
                     repository=repository,
                     cluster_id=_text(task.get("clusterId"), f"{context}.clusterId"),
                 )
@@ -206,8 +194,7 @@ def _strict_keys(value: Mapping[str, Any], expected: set[str], context: str) -> 
     actual = {str(key) for key in value}
     if actual != expected:
         raise EvalRunInputError(
-            f"{context} has invalid fields: expected={sorted(expected)}, "
-            f"actual={sorted(actual)}"
+            f"{context} has invalid fields: expected={sorted(expected)}, actual={sorted(actual)}"
         )
 
 

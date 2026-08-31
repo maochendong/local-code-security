@@ -115,9 +115,7 @@ class DiscoverySummary:
                     "passIndex": item.pass_index,
                     "focusId": item.focus.focus_id if item.focus else None,
                     "surfaceIds": (
-                        [surface.value for surface in item.focus.surface_ids]
-                        if item.focus
-                        else []
+                        [surface.value for surface in item.focus.surface_ids] if item.focus else []
                     ),
                     "status": item.status,
                     "newCandidates": item.new_candidates,
@@ -174,12 +172,8 @@ class DiscoveryContext:
     ledger: CandidateLedger
     cancellation: CancellationToken
     phases: DiscoveryPhaseRunner
-    on_batch_complete: Callable[[DiscoveryBatchResult], None] = field(
-        default=_ignore_batch
-    )
-    on_ledger_change: Callable[[], Awaitable[None]] = field(
-        default=_ignore_ledger_change
-    )
+    on_batch_complete: Callable[[DiscoveryBatchResult], None] = field(default=_ignore_batch)
+    on_ledger_change: Callable[[], Awaitable[None]] = field(default=_ignore_ledger_change)
     pass_ledger: ScanLedgerSink = field(default_factory=NullScanLedgerSink)
     discovery_prompt_digest: str | None = None
 
@@ -233,9 +227,7 @@ class StandardDiscoveryStrategy:
                     focus=None,
                     status="completed",
                     new_candidates=sum(item.new_candidates for item in results),
-                    duplicate_candidates=sum(
-                        item.duplicate_candidates for item in results
-                    ),
+                    duplicate_candidates=sum(item.duplicate_candidates for item in results),
                     rejected_candidates=sum(item.rejected_candidates for item in results),
                     completed_batches=len(results),
                 ),
@@ -354,8 +346,7 @@ class SerialDeepDiscoveryStrategy:
                             ledger=context.ledger,
                             cancellation=context.cancellation,
                             task_id=(
-                                f"deep-pass-{directive.pass_index:04d}-"
-                                f"batch-{batch_index:04d}"
+                                f"deep-pass-{directive.pass_index:04d}-batch-{batch_index:04d}"
                             ),
                             pass_id=pass_id,
                             pass_index=directive.pass_index,
@@ -439,9 +430,7 @@ class SerialDeepDiscoveryStrategy:
                     pass_id=pass_id,
                     error_code=_error_code(exc),
                     new_candidates=authoritative_new,
-                    stop_reason=(
-                        state.stop_reason.value if state.stop_reason else None
-                    ),
+                    stop_reason=(state.stop_reason.value if state.stop_reason else None),
                 )
                 _require_matching_count(persisted_new, authoritative_new)
                 passes.append(
@@ -469,9 +458,7 @@ class SerialDeepDiscoveryStrategy:
                     context.pass_ledger.complete_scan_pass,
                     pass_id=pass_id,
                     new_candidates=authoritative_new,
-                    stop_reason=(
-                        state.stop_reason.value if state.stop_reason else None
-                    ),
+                    stop_reason=(state.stop_reason.value if state.stop_reason else None),
                 )
                 _require_matching_count(persisted_new, authoritative_new)
                 passes.append(

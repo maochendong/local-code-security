@@ -69,7 +69,10 @@ class PreparedExecutionAttestation:
     permit_id: str
 
 
-def prepare_execution_attestation(
+# v0.1 rejects execution attestation before handler dispatch.  Keep the legacy
+# constructor readable for artifact inspection compatibility, but measure the
+# verification path below because it remains reachable from `eval verify`.
+def prepare_execution_attestation(  # pragma: no cover - v0.1 authoring disabled
     source: VerifiedEvalBundle,
     authority: TrustedExecutionAuthority,
     runner_approval: VerifiedRunnerApproval,
@@ -124,7 +127,7 @@ def prepare_execution_attestation(
     )
 
 
-def attest_run_material(
+def attest_run_material(  # pragma: no cover - v0.1 authoring disabled
     material: EvalRunMaterial,
     transcript: Mapping[str, Any],
     authority: PrivateExecutionAuthority,
@@ -143,7 +146,7 @@ def attest_run_material(
     )
 
 
-def attest_execution_bundle(
+def attest_execution_bundle(  # pragma: no cover - v0.1 authoring disabled
     source: VerifiedEvalBundle,
     authority: PrivateExecutionAuthority,
     runner_approval: VerifiedRunnerApproval,
@@ -233,7 +236,7 @@ def attest_execution_bundle(
     return EvalRunMaterial.build(manifest, documents)
 
 
-def attest_reference_approval(
+def attest_reference_approval(  # pragma: no cover - v0.1 authoring disabled
     source: VerifiedEvalBundle,
     approval: Mapping[str, Any],
     authority: PrivateExecutionAuthority,
@@ -638,8 +641,7 @@ def _verify_lifecycle_document(
         != _sha256(manifest.get("modelProfile"), "execution lifecycle model profile")
         or binding.get("protocolDigest") != manifest.get("benchmarkProtocolId")
         or binding.get("suiteDigest") != (protocol_inputs.get("controlSuite") or "0" * 64)
-        or binding.get("packetSetDigest")
-        != (protocol_inputs.get("taskPackets") or "0" * 64)
+        or binding.get("packetSetDigest") != (protocol_inputs.get("taskPackets") or "0" * 64)
         or binding.get("trialsDigest")
         != _sha256(manifest.get("trials"), "execution lifecycle trials")
     ):
@@ -707,11 +709,10 @@ def _verified_embedded_runner_approval(
         "budgets": manifest.get("budgets"),
         "runtime": manifest.get("runtime"),
     }
-    if (
-        identity.get("modelProfileDigest")
-        != _sha256(manifest.get("modelProfile"), "evaluation model profile")
-        or identity.get("executionProfileDigest")
-        != _sha256(expected_execution_profile, "evaluation execution profile")
+    if identity.get("modelProfileDigest") != _sha256(
+        manifest.get("modelProfile"), "evaluation model profile"
+    ) or identity.get("executionProfileDigest") != _sha256(
+        expected_execution_profile, "evaluation execution profile"
     ):
         raise BundleAttestationError("runner approval identity does not match evaluation profile")
     return verified
@@ -762,11 +763,7 @@ def _diagnostic_bundle_id(
 ) -> str:
     return _bundle_id(
         manifest,
-        {
-            path: value
-            for path, value in documents.items()
-            if path != RUNNER_APPROVAL_DOCUMENT
-        },
+        {path: value for path, value in documents.items() if path != RUNNER_APPROVAL_DOCUMENT},
     )
 
 

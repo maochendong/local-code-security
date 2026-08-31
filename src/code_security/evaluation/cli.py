@@ -178,16 +178,12 @@ def build_parser() -> argparse.ArgumentParser:
     runner_approve.add_argument("--output", type=Path, required=True)
     runner_approve.add_argument("--model-endpoint", required=True)
     runner_approve.add_argument("--denied-file", type=Path, action="append", default=[])
-    runner_approve.add_argument(
-        "--denied-directory", type=Path, action="append", default=[]
-    )
+    runner_approve.add_argument("--denied-directory", type=Path, action="append", default=[])
     runner_approve.add_argument("--attestation-private-key", type=Path, required=True)
     runner_approve.add_argument("--passphrase-fd", type=int)
 
     execution = commands.add_parser("execution", help="attest completed evaluation runs")
-    execution_commands = execution.add_subparsers(
-        dest="execution_command", required=True
-    )
+    execution_commands = execution.add_subparsers(dest="execution_command", required=True)
     execution_attest = execution_commands.add_parser(
         "attest", help="sign one sealed diagnostic execution"
     )
@@ -195,9 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
     execution_attest.add_argument("--store", type=Path)
     execution_attest.add_argument("--spec", type=Path, required=True)
     execution_attest.add_argument("--runner-approval", type=Path, required=True)
-    execution_attest.add_argument(
-        "--trusted-authority-public-key", type=Path, required=True
-    )
+    execution_attest.add_argument("--trusted-authority-public-key", type=Path, required=True)
     execution_attest.add_argument("--trusted-authority-sha256", required=True)
     execution_attest.add_argument("--attestation-private-key", type=Path, required=True)
     execution_attest.add_argument("--passphrase-fd", type=int)
@@ -210,9 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     execution_launch.add_argument("--permit-output", type=Path, required=True)
     execution_launch.add_argument("--issued-at")
     execution_launch.add_argument("--expires-at")
-    execution_launch.add_argument(
-        "--trusted-authority-public-key", type=Path, required=True
-    )
+    execution_launch.add_argument("--trusted-authority-public-key", type=Path, required=True)
     execution_launch.add_argument("--trusted-authority-sha256", required=True)
     execution_launch.add_argument("--attestation-private-key", type=Path, required=True)
     execution_launch.add_argument("--passphrase-fd", type=int)
@@ -308,10 +300,7 @@ def _reject_unavailable_authorization(arguments: argparse.Namespace) -> None:
     disabled = (
         arguments.command == "runner"
         or arguments.command == "execution"
-        or (
-            arguments.command == "baseline"
-            and arguments.baseline_command == "approve"
-        )
+        or (arguments.command == "baseline" and arguments.baseline_command == "approve")
     )
     if disabled:
         raise EvalCliError(
@@ -416,7 +405,11 @@ def _refresh(
     return 0
 
 
-def _approve(arguments: argparse.Namespace) -> int:
+# v0.1 authorizing compatibility surface.  `main()` calls
+# `_reject_unavailable_authorization()` before passphrase preparation or I/O, so
+# these paths cannot execute in v0.1.  A future broker must issue a new receipt
+# schema; legacy approvals and attestations are never grandfathered.
+def _approve(arguments: argparse.Namespace) -> int:  # pragma: no cover
     source = verify_bundle(arguments.bundle)
     if source.manifest.get("bundleKind") != "reference":
         raise EvalCliError("NOT_EVALUABLE", "only a reference bundle can be approved")
@@ -602,9 +595,9 @@ def _execute_external(
                 )
             packets = load_packet_set(arguments.packets)
             if track_alias == "core":
-                material = EvalRunner(
-                    core_executor=ExternalCoreExecutor(adapter, spec)
-                ).run_core(spec, packets, gold)
+                material = EvalRunner(core_executor=ExternalCoreExecutor(adapter, spec)).run_core(
+                    spec, packets, gold
+                )
             else:
                 material = EvalRunner(
                     agentic_executor=ExternalAgenticExecutor(adapter, spec)
@@ -639,7 +632,7 @@ def _external_adapter(
     yield ExternalJsonAdapter(original_config)
 
 
-def _execution_denied_paths(
+def _execution_denied_paths(  # pragma: no cover
     arguments: argparse.Namespace,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     public_key = arguments.trusted_authority_public_key.expanduser().absolute()
@@ -659,11 +652,7 @@ def _execution_denied_paths(
             (
                 private_key,
                 public_key,
-                *(
-                    Path(path).expanduser().absolute()
-                    for path in file_inputs
-                    if path is not None
-                ),
+                *(Path(path).expanduser().absolute() for path in file_inputs if path is not None),
                 *(Path(path).expanduser().absolute() for path in arguments.denied_file),
             )
         )
@@ -678,10 +667,7 @@ def _execution_denied_paths(
                     for path in directory_inputs
                     if path is not None
                 ),
-                *(
-                    Path(path).expanduser().absolute()
-                    for path in arguments.denied_directory
-                ),
+                *(Path(path).expanduser().absolute() for path in arguments.denied_directory),
             )
         )
     )
@@ -963,7 +949,7 @@ def _authority_init(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def _runner_approve(arguments: argparse.Namespace) -> int:
+def _runner_approve(arguments: argparse.Namespace) -> int:  # pragma: no cover
     spec = load_run_spec(arguments.spec)
     adapter_config = load_external_adapter_config(arguments.adapter_config)
     capsule_manifest = load_runner_capsule_manifest(arguments.runner_capsule)
@@ -992,7 +978,7 @@ def _runner_approve(arguments: argparse.Namespace) -> int:
         raise EvalCliError(
             "NOT_EVALUABLE",
             "runner approval requires explicit authority and gold/fixture denied paths",
-    )
+        )
     with tempfile.TemporaryDirectory(prefix="cse-runner-approval-") as temporary:
         temporary_root = Path(temporary).resolve()
         staged_runner = temporary_root / "runner"
@@ -1001,8 +987,10 @@ def _runner_approve(arguments: argparse.Namespace) -> int:
         work.mkdir()
         state.mkdir()
         try:
-            config_relative = arguments.adapter_config.expanduser().absolute().relative_to(
-                adapter_config.cwd.expanduser().absolute()
+            config_relative = (
+                arguments.adapter_config.expanduser()
+                .absolute()
+                .relative_to(adapter_config.cwd.expanduser().absolute())
             )
         except ValueError as exc:
             raise EvalCliError(
@@ -1073,14 +1061,14 @@ def _runner_approve(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def _packaged_evaluation_trust_roots() -> tuple[Path, ...]:
+def _packaged_evaluation_trust_roots() -> tuple[Path, ...]:  # pragma: no cover
     """Host-only resources that an authorizing Adapter may never read or stage."""
 
     packaged = Path(__file__).resolve().parents[1] / "resources" / "evaluation"
     return (packaged,)
 
 
-def _attest_execution(arguments: argparse.Namespace) -> int:
+def _attest_execution(arguments: argparse.Namespace) -> int:  # pragma: no cover
     source = verify_bundle(arguments.bundle)
     if source.manifest.get("bundleKind") not in {"candidate", "reference"}:
         raise EvalCliError(
@@ -1091,9 +1079,7 @@ def _attest_execution(arguments: argparse.Namespace) -> int:
     spec = load_run_spec(arguments.spec)
     expected_manifest = spec.manifest_material
     source_manifest = {
-        key: value
-        for key, value in source.manifest.items()
-        if key not in {"bundleId", "artifacts"}
+        key: value for key, value in source.manifest.items() if key not in {"bundleId", "artifacts"}
     }
     if canonical_bytes(source_manifest) != canonical_bytes(expected_manifest):
         raise EvalCliError(
@@ -1118,9 +1104,7 @@ def _attest_execution(arguments: argparse.Namespace) -> int:
             ("runnerIdentityDigest", verified_approval.identity_digest),
         )
     ):
-        raise EvalCliError(
-            "NOT_EVALUABLE", "diagnostic execution runner approval does not match"
-        )
+        raise EvalCliError("NOT_EVALUABLE", "diagnostic execution runner approval does not match")
     ledger = (
         ExecutionPermitLedger.load(arguments.permit_ledger)
         if arguments.permit_ledger.exists()
@@ -1174,7 +1158,7 @@ def _attest_execution(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def _launch_execution(arguments: argparse.Namespace) -> int:
+def _launch_execution(arguments: argparse.Namespace) -> int:  # pragma: no cover
     """Issue one permit, then erase the signer process by execing the fixed host."""
 
     trusted = load_trusted_authority(
@@ -1188,9 +1172,7 @@ def _launch_execution(arguments: argparse.Namespace) -> int:
             "NOT_EVALUABLE", "signing key is not the configured installation authority"
         )
     binding = _read_readonly_json_object(arguments.binding, "execution permit binding")
-    issued_at = _parse_datetime(
-        arguments.issued_at or datetime.now(UTC).isoformat(), "issued-at"
-    )
+    issued_at = _parse_datetime(arguments.issued_at or datetime.now(UTC).isoformat(), "issued-at")
     expires_at = _parse_datetime(
         arguments.expires_at or (issued_at + timedelta(minutes=30)).isoformat(),
         "expires-at",
@@ -1245,7 +1227,7 @@ def _launch_execution(arguments: argparse.Namespace) -> int:
     raise EvalCliError("NOT_EVALUABLE", "official evaluation host unexpectedly returned")
 
 
-def _diagnostic_boundary(bundle: VerifiedEvalBundle) -> Mapping[str, str]:
+def _diagnostic_boundary(bundle: VerifiedEvalBundle) -> Mapping[str, str]:  # pragma: no cover
     raw = bundle.documents.get(EXECUTION_BOUNDARY_DOCUMENT)
     expected = {
         "schemaVersion",
@@ -1284,7 +1266,7 @@ def _diagnostic_boundary(bundle: VerifiedEvalBundle) -> Mapping[str, str]:
     return cast(Mapping[str, str], raw)
 
 
-def _runner_execution_profile(spec: Any) -> dict[str, object]:
+def _runner_execution_profile(spec: Any) -> dict[str, object]:  # pragma: no cover
     return {
         "bundleKind": spec.bundle_kind,
         "track": spec.profile.track,
@@ -1298,7 +1280,7 @@ def _runner_execution_profile(spec: Any) -> dict[str, object]:
     }
 
 
-def _model_endpoint(value: object) -> tuple[str, int]:
+def _model_endpoint(value: object) -> tuple[str, int]:  # pragma: no cover
     if not isinstance(value, str) or not value:
         raise EvalCliError("NOT_EVALUABLE", "model endpoint must be a URL")
     parsed = urlparse(value)
@@ -1316,7 +1298,7 @@ def _model_endpoint(value: object) -> tuple[str, int]:
     return parsed.hostname, port
 
 
-def _write_new_readonly_json(path: Path, value: object) -> None:
+def _write_new_readonly_json(path: Path, value: object) -> None:  # pragma: no cover
     content = canonical_bytes(value) + b"\n"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
@@ -1339,7 +1321,9 @@ def _write_new_readonly_json(path: Path, value: object) -> None:
         os.close(descriptor)
 
 
-def _read_readonly_json_object(path: Path, context: str) -> Mapping[str, Any]:
+def _read_readonly_json_object(  # pragma: no cover
+    path: Path, context: str
+) -> Mapping[str, Any]:
     absolute = Path(path).expanduser().absolute()
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -1432,7 +1416,7 @@ def _secure_passphrase_fd(descriptor: int) -> None:
         raise EvalCliError("NOT_EVALUABLE", "passphrase fd is not open") from exc
 
 
-def _required_trusted_authority(
+def _required_trusted_authority(  # pragma: no cover
     arguments: argparse.Namespace,
 ) -> TrustedExecutionAuthority:
     public_key = arguments.trusted_authority_public_key

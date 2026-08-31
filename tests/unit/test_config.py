@@ -101,7 +101,7 @@ def test_public_recipe_contains_no_api_key_value(
     path = tmp_path / "config.toml"
     path.write_text(
         f"""
-state_dir = "{tmp_path / 'state'}"
+state_dir = "{tmp_path / "state"}"
 selected_model = "local"
 [models.local]
 base_url = "http://127.0.0.1:8000/v1"
@@ -186,9 +186,7 @@ max_candidate_proposals_per_pack = 20
         "maxControlsPerPack": 8,
         "maxCandidateProposalsPerPack": 20,
     }
-    assert config.executor_capability_recipe()["controls"] == config.public_recipe()[
-        "controls"
-    ]
+    assert config.executor_capability_recipe()["controls"] == config.public_recipe()["controls"]
 
 
 @pytest.mark.parametrize(
@@ -203,9 +201,7 @@ max_candidate_proposals_per_pack = 20
         ("max_candidate_proposals_per_pack = 21", "between 1 and 20"),
     ),
 )
-def test_controls_config_rejects_invalid_values(
-    tmp_path: Path, body: str, message: str
-) -> None:
+def test_controls_config_rejects_invalid_values(tmp_path: Path, body: str, message: str) -> None:
     path = tmp_path / "config.toml"
     path.write_text(
         f"""

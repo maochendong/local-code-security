@@ -58,6 +58,16 @@ stop_after_no_new = 3
 max_discovery_passes = 12
 stop_after_consecutive_errors = 2
 
+# Profile overrides are persisted in the recipe and control-coverage artifact.
+# The six automatic profiles are web-api, browser-session, file-exchange,
+# data-privacy, transport-security, and access-control. Manual-evidence
+# profiles remain visible as not_assessed without making automatic coverage partial.
+[controls]
+enabled_profiles = []
+disabled_profiles = []
+max_controls_per_pack = 12
+max_candidate_proposals_per_pack = 10
+
 [semgrep]
 command = ["semgrep"]
 expected_version = "1.170.0"

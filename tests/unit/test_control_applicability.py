@@ -20,9 +20,7 @@ def _inventory(*paths: str) -> Inventory:
         target_id="target-test",
         revision=None,
         snapshot_digest="b" * 64,
-        files=tuple(
-            InventoryFile(path, _DIGEST, "python", 100, 25) for path in paths
-        ),
+        files=tuple(InventoryFile(path, _DIGEST, "python", 100, 25) for path in paths),
     )
 
 

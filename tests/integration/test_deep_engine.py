@@ -114,9 +114,7 @@ class _FindingBackend(_Backend):
                 self.tasks.append(task)
                 payload: Mapping[str, Any] = {"candidates": [_candidate()]}
                 usage = ModelUsage(10, 5, True)
-                attempt = ModelCallAttempt(
-                    0, 1, 10, "a" * 64, "b" * 64, "stop", usage, 1
-                )
+                attempt = ModelCallAttempt(0, 1, 10, "a" * 64, "b" * 64, "stop", usage, 1)
                 return ModelResult(payload, usage, "stop", (attempt,))
             return await super().execute(task, cancellation, observer)
 
@@ -202,9 +200,7 @@ async def test_deep_engine_reuses_setup_and_runs_seven_serial_discovery_passes(
     ]
     assert semgrep.calls == 1
     assert outcome.contracts.manifest.payload["mode"] == "deep"
-    assert outcome.contracts.manifest.payload["recipe"]["discovery"]["stopReason"] == (
-        "saturated"
-    )
+    assert outcome.contracts.manifest.payload["recipe"]["discovery"]["stopReason"] == ("saturated")
 
 
 @pytest.mark.asyncio
@@ -242,9 +238,7 @@ async def test_deep_engine_deduplicates_across_passes_then_validates_once(
     assert [task.phase for task in backend.tasks].count("attack_path") == 1
     assert len(outcome.contracts.findings.payload["findings"]) == 1
     observations = outcome.ledger.candidates[0].observations
-    assert {item.origin_source_id for item in observations} == {
-        observations[0].origin_source_id
-    }
+    assert {item.origin_source_id for item in observations} == {observations[0].origin_source_id}
     assert {item.pass_id for item in observations} == {
         f"scan-deep-finding:deep-pass-{index:04d}" for index in range(1, 8)
     }
@@ -289,9 +283,7 @@ async def test_deep_engine_persists_passes_progress_events_and_contract_summary(
         discovery_strategy=SerialDeepDiscoveryStrategy(),
         now=lambda: datetime(2026, 8, 29, tzinfo=UTC),
         phase_observer=promoter,
-        ledger_sink=RepositoryScanLedgerSink(
-            repository, lease, wall_clock=lambda: promoter.now
-        ),
+        ledger_sink=RepositoryScanLedgerSink(repository, lease, wall_clock=lambda: promoter.now),
     )
 
     outcome = await engine.run(
@@ -399,9 +391,7 @@ async def test_deep_engine_persists_passes_progress_events_and_contract_summary(
     assert second_outcome.status is ScanStatus.COMPLETED
     second_passes = repository.scan_passes(second_scan_id)
     assert len(second_passes) == 7
-    assert {item.pass_id for item in persisted}.isdisjoint(
-        item.pass_id for item in second_passes
-    )
+    assert {item.pass_id for item in persisted}.isdisjoint(item.pass_id for item in second_passes)
     assert second_passes[0].pass_id == "scan-deep-ledger-2:deep-pass-0001"
 
 
@@ -432,7 +422,6 @@ async def test_deep_pass_cap_seals_truthful_partial_coverage(tmp_path: Path) -> 
     assert outcome.status is ScanStatus.COMPLETED_PARTIAL
     assert outcome.terminal_reason == "deep_discovery_capped"
     assert outcome.contracts.coverage.payload["files"][0]["disposition"] == "reviewed"
-    assert {
-        item["disposition"]
-        for item in outcome.contracts.coverage.payload["surfaces"]
-    } == {"needs_follow_up"}
+    assert {item["disposition"] for item in outcome.contracts.coverage.payload["surfaces"]} == {
+        "needs_follow_up"
+    }

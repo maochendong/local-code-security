@@ -72,8 +72,11 @@ class ExternalAdapterProtocolError(ValueError):
     """An external evaluation adapter violated its local JSONL contract."""
 
 
+# v0.1 authorizing compatibility surface. The CLI rejects all boundary inputs
+# before adapter construction; diagnostic runs never create this boundary. A
+# future broker uses a new receipt schema and does not grandfather this surface.
 @dataclass(frozen=True, slots=True)
-class ExternalSandboxBoundary:
+class ExternalSandboxBoundary:  # pragma: no cover
     sandbox: AgentSandbox
     spec: SandboxSpec
     probe_evidence: SandboxProbeEvidence
@@ -500,18 +503,18 @@ class ExternalJsonAdapter:
         self._config = config
         self._sandbox_boundary = sandbox_boundary
         self._lifecycle_signer = lifecycle_signer
-        if (sandbox_boundary is None) != (lifecycle_signer is None):
+        if (sandbox_boundary is None) != (lifecycle_signer is None):  # pragma: no cover
             raise ExternalAdapterProtocolError(
                 "authorizing execution requires both sandbox and lifecycle permit"
             )
-        if (
+        if (  # pragma: no cover
             sandbox_boundary is not None
             and config.schema_version != EXTERNAL_ADAPTER_CONFIG_VERSION
         ):
             raise ExternalAdapterProtocolError(
                 "authorizing external execution requires Adapter config v3"
             )
-        if (
+        if (  # pragma: no cover
             sandbox_boundary is not None
             and config.cwd.resolve() != sandbox_boundary.spec.snapshot_root.resolve()
         ):
@@ -527,34 +530,30 @@ class ExternalJsonAdapter:
 
     @property
     def boundary_evidence(self) -> Mapping[str, object] | None:
-        return (
-            None
-            if self._sandbox_boundary is None
-            else self._sandbox_boundary.to_mapping()
-        )
+        if self._sandbox_boundary is None:
+            return None
+        return self._sandbox_boundary.to_mapping()  # pragma: no cover
 
     @property
     def lifecycle_evidence(self) -> Mapping[str, object] | None:
         if self._lifecycle_signer is None:
             return None
-        if self._pending:
+        if self._pending:  # pragma: no cover
             raise ExternalAdapterProtocolError(
                 "external execution lifecycle contains unfinished invocations"
             )
-        boundary = self._sandbox_boundary
+        boundary = self._sandbox_boundary  # pragma: no cover
         assert boundary is not None
-        boundary.stage_verifier()
-        return self._lifecycle_signer.finish(
+        boundary.stage_verifier()  # pragma: no cover
+        return self._lifecycle_signer.finish(  # pragma: no cover
             final_stage_digest=boundary.capsule_digest
         )
 
     @property
     def scanner_staging_root(self) -> Path | None:
-        return (
-            None
-            if self._sandbox_boundary is None
-            else self._sandbox_boundary.spec.agent_work
-        )
+        if self._sandbox_boundary is None:
+            return None
+        return self._sandbox_boundary.spec.agent_work  # pragma: no cover
 
     @property
     def transcript(self) -> ExternalExecutionTranscript:
@@ -716,7 +715,7 @@ class ExternalJsonAdapter:
         )
         del self._pending[response.task_id]
         self._records.append(record)
-        if self._lifecycle_signer is not None:
+        if self._lifecycle_signer is not None:  # pragma: no cover
             boundary = self._sandbox_boundary
             assert boundary is not None
             self._lifecycle_signer.record(
@@ -741,16 +740,16 @@ class ExternalJsonAdapter:
     def _verify_stage(self) -> str:
         if self._sandbox_boundary is None:
             return "0" * 64
-        actual = self._sandbox_boundary.stage_verifier()
-        if actual != self._sandbox_boundary.capsule_digest:
+        actual = self._sandbox_boundary.stage_verifier()  # pragma: no cover
+        if actual != self._sandbox_boundary.capsule_digest:  # pragma: no cover
             raise ExternalAdapterProtocolError("external runner capsule changed")
-        return actual
+        return actual  # pragma: no cover
 
     def _execute(self, payload: bytes) -> _ExternalProcessOutcome:
         command: tuple[str, ...] | list[str] = self._config.command
         cwd = self._config.cwd
         environment = self._config.environment
-        if self._sandbox_boundary is not None:
+        if self._sandbox_boundary is not None:  # pragma: no cover
             boundary = self._sandbox_boundary
             command = boundary.sandbox.wrap_argv(command, boundary.spec)
             environment = _sandbox_environment(
@@ -1130,9 +1129,7 @@ def _outward_generation(
                 raise ExternalAdapterProtocolError(
                     f"external adapter {source_key} must be an object"
                 )
-            generation[outward_key] = _json_copy(
-                value, f"external adapter {source_key}"
-            )
+            generation[outward_key] = _json_copy(value, f"external adapter {source_key}")
     return generation
 
 
@@ -1156,9 +1153,7 @@ def _reject_outward_identity(value: object, context: str) -> None:
         for key, item in value.items():
             normalized = str(key).replace("_", "").replace("-", "").lower()
             if any(fragment in normalized for fragment in identity_fragments):
-                raise ExternalAdapterProtocolError(
-                    f"{context} contains stable evaluation identity"
-                )
+                raise ExternalAdapterProtocolError(f"{context} contains stable evaluation identity")
             _reject_outward_identity(item, context)
     elif isinstance(value, list):
         for item in value:
@@ -1441,9 +1436,7 @@ def _require_process_group_reaped(process: subprocess.Popen[bytes]) -> None:
                 "external adapter process group could not be verified"
             ) from exc
         if time.monotonic() >= deadline:
-            raise ExternalAdapterProtocolError(
-                "external adapter process group did not terminate"
-            )
+            raise ExternalAdapterProtocolError("external adapter process group did not terminate")
         time.sleep(0.01)
 
 

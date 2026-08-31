@@ -183,13 +183,10 @@ def test_executor_affinity_excludes_limits_but_covers_execution_identity(
         deep_limits=ResourceLimits(120, 2, 2, 200),
     )
 
-    base_digest = build_in_process_executor(
-        base, repository
-    ).executor_affinity_digest
+    base_digest = build_in_process_executor(base, repository).executor_affinity_digest
     assert len(base_digest) == 64
     assert (
-        build_in_process_executor(limits_only, repository).executor_affinity_digest
-        == base_digest
+        build_in_process_executor(limits_only, repository).executor_affinity_digest == base_digest
     )
 
     changed_profile = replace(
@@ -219,8 +216,7 @@ def test_executor_affinity_excludes_limits_but_covers_execution_identity(
 
     for changed in (changed_profile, changed_route, changed_semgrep, changed_deep):
         assert (
-            build_in_process_executor(changed, repository).executor_affinity_digest
-            != base_digest
+            build_in_process_executor(changed, repository).executor_affinity_digest != base_digest
         )
 
 

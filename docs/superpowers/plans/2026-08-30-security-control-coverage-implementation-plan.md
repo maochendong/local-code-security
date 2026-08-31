@@ -78,7 +78,7 @@ Existing integration points:
 - Produces structural `ControlAssessment`, `ControlCoverageSummary`, and `ControlCoverageSnapshot` value objects; Task 4 supplies their semantic projection.
 - Later tasks consume `ControlCatalog.by_id`, `ControlCatalog.digest`, `ControlApplicabilitySnapshot.decisions`, and `ControlCoverageSnapshot`.
 
-- [ ] **Step 1: Write failing catalog-domain tests**
+- [x] **Step 1: Write failing catalog-domain tests**
 
 ```python
 def test_bundled_catalog_has_stable_unique_ids() -> None:
@@ -99,13 +99,13 @@ def test_automatic_control_cannot_use_manual_profile_only() -> None:
         ControlCatalog.from_mapping(value)
 ```
 
-- [ ] **Step 2: Run the catalog tests and verify the red state**
+- [x] **Step 2: Run the catalog tests and verify the red state**
 
 Run: `uv run pytest tests/unit/test_control_catalog.py -q`
 
 Expected: collection fails because `code_security.domain.controls` does not exist.
 
-- [ ] **Step 3: Implement catalog types and the frozen resource loader**
+- [x] **Step 3: Implement catalog types and the frozen resource loader**
 
 Implement these exact types in `domain/controls.py`:
 
@@ -158,11 +158,11 @@ summary counts equal to the assessment rows. They do not choose dispositions; th
 
 Validation must use exact-key checks, `AC|SE|API|TX|DP|FS|TR|MB-[0-9]{3}` IDs, frozen domains/profiles, sorted unique tuples, canonical JSON, and SHA-256 digests. `to_mapping()` returns the catalog source mapping without a self-referential digest field; `digest` is SHA-256 over those canonical bytes. Add `ResourceRegistry.control_catalog()` and `control_catalog_digest()`, and include `controlCatalog` in `recipe_digests()` and executor affinity.
 
-- [ ] **Step 4: Populate the catalog with Appendix A exactly**
+- [x] **Step 4: Populate the catalog with Appendix A exactly**
 
 Create canonical JSON sorted by `controlId`. Every entry includes title, objective, profiles, mode, positive/violation evidence, and screenshot provenance such as `IMG_0676.PNG:18-47`. Use the exact IDs and modes in Appendix A; do not merge semantically similar rows if the source tests different behavior.
 
-- [ ] **Step 5: Write failing applicability and configuration tests**
+- [x] **Step 5: Write failing applicability and configuration tests**
 
 ```python
 def test_explicit_disable_beats_detected_profile() -> None:
@@ -189,7 +189,7 @@ def test_model_proposal_can_only_add_review_scope() -> None:
     assert snapshot.by_profile["browser-session"].may_prove_not_applicable is False
 ```
 
-- [ ] **Step 6: Implement deterministic applicability**
+- [x] **Step 6: Implement deterministic applicability**
 
 Add frozen `ControlProfileDecision` and `ControlApplicabilitySnapshot` types. `control_catalog.py` detects profiles from canonical inventory/chunk evidence using package/dependency filenames, framework imports, route/session/upload/HTTP/TLS symbols, and existing risk tags. Resolution order is operator enable/disable, deterministic signals, model advisory. An ambiguous signal enables review; it never removes scope.
 
@@ -205,7 +205,7 @@ max_candidate_proposals_per_pack = 10
 
 Reject overlapping enabled/disabled values, unknown profile IDs, pack sizes outside `8..12`, and proposal limits outside `1..20`. Add control configuration and catalog digest to public recipe and executor capability recipe.
 
-- [ ] **Step 7: Run Task 1 gates**
+- [x] **Step 7: Run Task 1 gates**
 
 Run:
 
@@ -217,7 +217,7 @@ uv run mypy src/code_security/domain/controls.py src/code_security/application/c
 
 Expected: all tests pass; Ruff and mypy report no errors.
 
-- [ ] **Step 8: Commit Task 1**
+- [x] **Step 8: Commit Task 1**
 
 ```bash
 git add src/code_security/domain src/code_security/application/control_catalog.py src/code_security/resources/controls src/code_security/contracts/resources.py src/code_security/config.py src/code_security/application/bootstrap.py tests/unit/test_control_catalog.py tests/unit/test_control_applicability.py tests/contract/test_resource_registry.py tests/unit/test_bootstrap_affinity.py
@@ -254,15 +254,17 @@ git commit -m "feat: add deterministic security control catalog"
 - Produces: `StructuredPhaseRunner.assess_controls(pack, *, catalog, applicability, inventory, chunks, snapshot_root, ledger, cancellation, task_id) -> ControlAssessmentBatchResult`.
 - Later tasks persist `ControlObservation` and project `ControlAssessmentSummary`.
 
-- [ ] **Step 1: Write strict Schema and host-canonicalization red tests**
+- [x] **Step 1: Write strict Schema and host-canonicalization red tests**
 
 ```python
 def test_unknown_control_and_wrong_digest_are_rejected() -> None:
     result = canonicalize_control_observation_set(
-        payload={"observations": [
-            _observation("MODEL-999", digest="0" * 64),
-            _observation("AC-003", digest="f" * 64),
-        ]},
+        payload={
+            "observations": [
+                _observation("MODEL-999", digest="0" * 64),
+                _observation("AC-003", digest="f" * 64),
+            ]
+        },
         catalog=catalog,
         applicability=applicability,
         inventory=inventory,
@@ -294,13 +296,13 @@ def test_candidate_proposal_uses_existing_identity() -> None:
     assert "AC-004" not in ledger.candidates[0].identity_key
 ```
 
-- [ ] **Step 2: Run the control-assessment tests and verify failure**
+- [x] **Step 2: Run the control-assessment tests and verify failure**
 
 Run: `uv run pytest tests/unit/test_control_assessment.py -q`
 
 Expected: collection fails because `control_assessment.py` and the result Schema are absent.
 
-- [ ] **Step 3: Add the strict result Schema and prompt**
+- [x] **Step 3: Add the strict result Schema and prompt**
 
 Register `control-observation-set-v1` and wire name `control-observation-set/v1`. The Schema is `additionalProperties: false`, caps observations at 100, candidate proposals at the configured host limit, evidence locations at 20, and all prose at 2,000 characters or less.
 
@@ -329,7 +331,7 @@ The top-level shape is:
 
 The actual `candidate` definition repeats the complete strict `candidate-set-v1` item definition; do not use a remote `$ref`.
 
-- [ ] **Step 4: Implement pack building and observation canonicalization**
+- [x] **Step 4: Implement pack building and observation canonicalization**
 
 Add:
 
@@ -365,13 +367,13 @@ Pack IDs are `control-pack:` plus a domain-separated digest of catalog digest, p
 
 Canonicalization verifies catalog membership, applicability, inventory path, exact chunk/file digest, line containment, unique observation IDs, and candidate proposal count. Candidate proposals call `canonicalize_model_candidates` and store only the returned Candidate ID on the observation.
 
-- [ ] **Step 5: Add prompt identity without adding a new public phase**
+- [x] **Step 5: Add prompt identity without adding a new public phase**
 
 Extend `StructuredTask` with `prompt_name: str | None = None` and `budget_scope: str = "default"`. `StructuredPhaseRunner._call()` receives `prompt_name` and `budget_scope`; the task phase remains `discovery`, so SQLite/public phase compatibility is unchanged. Structured model calls use `control_assessment.md`; `LocalAgentBackend` uses `task.prompt_name or task.phase` for the prompt digest.
 
 Add `StructuredPhaseRunner.assess_controls()` that sends catalog definitions, applicability evidence, relevant chunks, existing Candidate compact index, and `dataClassification="untrusted_repository_data"`, then canonicalizes the strict result.
 
-- [ ] **Step 6: Map high-confidence Semgrep evidence to controls**
+- [x] **Step 6: Map high-confidence Semgrep evidence to controls**
 
 Add `metadata.security.control_ids` parsing with frozen-ID validation. Map existing path-traversal download evidence to `FS-008` and relevant authentication/authorization fixtures to their AC controls. Add high-confidence Python rules for:
 
@@ -382,7 +384,7 @@ Add `metadata.security.control_ids` parsing with frozen-ID validation. Map exist
 
 Static observations are `violation` evidence only; Semgrep never directly produces `violated`.
 
-- [ ] **Step 7: Run Task 2 gates**
+- [x] **Step 7: Run Task 2 gates**
 
 Run:
 
@@ -394,7 +396,7 @@ uv run mypy src/code_security/application/control_assessment.py src/code_securit
 
 Expected: all tests pass; neither candidate identity nor Agent protocol version changes.
 
-- [ ] **Step 8: Commit Task 2**
+- [x] **Step 8: Commit Task 2**
 
 ```bash
 git add src/code_security/application/control_assessment.py src/code_security/resources/prompts/control_assessment.md src/code_security/resources/schemas/control-observation-set-v1.schema.json src/code_security/resources/semgrep/python-security.yml src/code_security/contracts src/code_security/adapters/model.py src/code_security/adapters/agent_protocol.py src/code_security/application/model_phases.py src/code_security/application/agent_backend.py src/code_security/application/static_analysis.py tests/unit/test_control_assessment.py tests/unit/test_model_phases.py tests/unit/test_agent_backend.py tests/unit/test_agent_protocol.py tests/unit/test_static_analysis.py tests/unit/test_semgrep.py tests/contract/test_schema_registry.py
@@ -417,50 +419,74 @@ git commit -m "feat: add bounded control assessment tasks"
 - Produces repository methods `record_control_profiles`, `record_control_observations`, `record_control_assessments`, `control_profiles`, `control_observations`, and `control_assessments`.
 - Produces ledger methods of the same three `record_*` names.
 
-- [ ] **Step 1: Write migration, fence, retry, and immutability red tests**
+- [x] **Step 1: Write migration, fence, retry, and immutability red tests**
 
 ```python
 def test_control_projection_is_fenced_exact_and_terminal_immutable(repository, lease) -> None:
     assert repository.record_control_profiles(
-        scan_id=lease.scan_id, lease_id=lease.lease_id, generation=1,
-        entries=(profile_entry,), now=10.0,
+        scan_id=lease.scan_id,
+        lease_id=lease.lease_id,
+        generation=1,
+        entries=(profile_entry,),
+        now=10.0,
     )
     assert repository.record_control_observations(
-        scan_id=lease.scan_id, lease_id=lease.lease_id, generation=1,
-        entries=(observation_entry,), now=11.0,
+        scan_id=lease.scan_id,
+        lease_id=lease.lease_id,
+        generation=1,
+        entries=(observation_entry,),
+        now=11.0,
     )
     assert repository.record_control_assessments(
-        scan_id=lease.scan_id, lease_id=lease.lease_id, generation=1,
-        entries=(assessment_entry,), automatic_complete=True, now=12.0,
+        scan_id=lease.scan_id,
+        lease_id=lease.lease_id,
+        generation=1,
+        entries=(assessment_entry,),
+        automatic_complete=True,
+        now=12.0,
     )
     assert repository.record_control_assessments(
-        scan_id=lease.scan_id, lease_id=lease.lease_id, generation=1,
-        entries=(assessment_entry,), automatic_complete=True, now=12.0,
+        scan_id=lease.scan_id,
+        lease_id=lease.lease_id,
+        generation=1,
+        entries=(assessment_entry,),
+        automatic_complete=True,
+        now=12.0,
     )
     with pytest.raises(RepositoryError, match="conflicting retry"):
         repository.record_control_assessments(
-            scan_id=lease.scan_id, lease_id=lease.lease_id, generation=1,
-            entries=(changed_assessment_entry,), automatic_complete=True, now=12.0,
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=1,
+            entries=(changed_assessment_entry,),
+            automatic_complete=True,
+            now=12.0,
         )
     assert not repository.record_control_observations(
-        scan_id=lease.scan_id, lease_id="stale", generation=0,
-        entries=(observation_entry,), now=13.0,
+        scan_id=lease.scan_id,
+        lease_id="stale",
+        generation=0,
+        entries=(observation_entry,),
+        now=13.0,
     )
     _seal_completed_scan(repository, lease)
     with pytest.raises(RepositoryError, match="terminal"):
         repository.record_control_profiles(
-            scan_id=lease.scan_id, lease_id=lease.lease_id, generation=1,
-            entries=(profile_entry,), now=14.0,
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=1,
+            entries=(profile_entry,),
+            now=14.0,
         )
 ```
 
-- [ ] **Step 2: Run the SQLite control test and verify failure**
+- [x] **Step 2: Run the SQLite control test and verify failure**
 
 Run: `uv run pytest tests/integration/test_sqlite_controls.py -q`
 
 Expected: FAIL because migration v7 tables and methods do not exist.
 
-- [ ] **Step 3: Add migration v7 and typed entries**
+- [x] **Step 3: Add migration v7 and typed entries**
 
 Add frozen entries `ControlProfileEntry`, `ControlObservationEntry`, and `ControlAssessmentEntry`. Migration v7 creates:
 
@@ -506,13 +532,13 @@ CREATE TABLE scan_control_assessments (
 
 Add `controls_total`, `controls_assessed`, `controls_violated`, `controls_follow_up`, and `control_projection_recorded` columns to `scan_progress`. Recompute zero-safe defaults in the migration.
 
-- [ ] **Step 4: Implement exact-retry repository methods and terminal guards**
+- [x] **Step 4: Implement exact-retry repository methods and terminal guards**
 
 Every write validates canonical IDs/digests/paths, compares the full existing row on retry, and uses the same lease/generation holder predicate as candidates and findings. Assessments update progress counts in the same transaction and set `control_projection_recorded=1` only after the exact relevant Control ID set is persisted.
 
 The terminal guard checks control projection only when the persisted recipe contains `resources.controlCatalog`. A `completed` scan rejects any automatic `needs_follow_up`; `completed_partial` permits it. Legacy recipe rows remain governed by the v6 guard.
 
-- [ ] **Step 5: Wire `ScanLedgerSink`**
+- [x] **Step 5: Wire `ScanLedgerSink`**
 
 Add protocol/null/repository methods:
 
@@ -523,7 +549,7 @@ The exact sink signatures are
 
 Repository sink translation contains no raw source or prompt material. Rejected observations retain only reason code, bounded rationale, supplied digest, and task provenance.
 
-- [ ] **Step 6: Run Task 3 gates**
+- [x] **Step 6: Run Task 3 gates**
 
 Run:
 
@@ -535,7 +561,7 @@ uv run mypy src/code_security/adapters/sqlite.py src/code_security/application/s
 
 Expected: migration v1-v7, exact retries, stale fences, and terminal immutability all pass.
 
-- [ ] **Step 7: Commit Task 3**
+- [x] **Step 7: Commit Task 3**
 
 ```bash
 git add src/code_security/adapters/sqlite.py src/code_security/application/scan_ledger.py tests/integration/test_sqlite_controls.py tests/integration/test_sqlite_repository.py tests/integration/test_standard_ledger_wiring.py
@@ -562,7 +588,7 @@ git commit -m "feat: persist authoritative control coverage"
 - Produces: `project_control_coverage(catalog, applicability, observations, ledger, *, scan_id) -> ControlCoverageSnapshot`.
 - Produces: optional `ContractBundle.control_coverage: ContractDocument | None` for legacy compatibility.
 
-- [ ] **Step 1: Write the complete projector truth-table red tests**
+- [x] **Step 1: Write the complete projector truth-table red tests**
 
 ```python
 @pytest.mark.parametrize(
@@ -589,13 +615,13 @@ def test_projector_precedence(mode, positive, candidate_state, expected) -> None
 
 Also test host `not_applicable`, conflicting evidence, unknown cross-references, duplicate results, and the prohibition on automatic `not_assessed`.
 
-- [ ] **Step 2: Run projector tests and verify failure**
+- [x] **Step 2: Run projector tests and verify failure**
 
 Run: `uv run pytest tests/unit/test_control_projection.py -q`
 
 Expected: collection fails because `project_control_coverage` does not exist.
 
-- [ ] **Step 3: Implement the pure projection function over Task 1 value objects**
+- [x] **Step 3: Implement the pure projection function over Task 1 value objects**
 
 The projector builds Task 1 `ControlAssessment` values and reportable Finding IDs from `candidate.finding_payload(scan_id)`, applies the spec precedence, sorts all references, and derives:
 
@@ -612,7 +638,7 @@ def automatic_complete(self) -> bool:
 
 No projector branch reads model prose to decide applicability or finality.
 
-- [ ] **Step 4: Write strict contract and cross-reference red tests**
+- [x] **Step 4: Write strict contract and cross-reference red tests**
 
 ```python
 def test_control_contract_rejects_unknown_finding_reference() -> None:
@@ -627,13 +653,13 @@ def test_legacy_three_document_bundle_still_verifies() -> None:
     assert bundle.control_coverage is None
 ```
 
-- [ ] **Step 5: Add `control-coverage-v1` and extend `ContractBundle`**
+- [x] **Step 5: Add `control-coverage-v1` and extend `ContractBundle`**
 
 The strict artifact requires scan identity/status/reason, catalog/profile digests, `controlCoverageComplete`, sorted profile decisions, sorted assessments, and exact counts. Extend `ContractBundle.documents` to include the fourth canonical JSON document only when present. Verify documents by name-to-Schema mapping instead of positional `zip`.
 
 Cross-reference every observation, Candidate, Finding, profile, and Control ID. A complete status with incomplete automatic control coverage is invalid. A partial status may contain complete controls if another scan phase caused partiality.
 
-- [ ] **Step 6: Run Task 4 gates**
+- [x] **Step 6: Run Task 4 gates**
 
 Run:
 
@@ -645,7 +671,7 @@ uv run mypy src/code_security/application/control_projection.py src/code_securit
 
 Expected: projector truth table and legacy/new contract verification pass.
 
-- [ ] **Step 7: Commit Task 4**
+- [x] **Step 7: Commit Task 4**
 
 ```bash
 git add src/code_security/application/control_projection.py src/code_security/application/contracts.py src/code_security/resources/schemas/control-coverage-v1.schema.json src/code_security/contracts/registry.py src/code_security/domain tests/unit/test_control_projection.py tests/unit/test_control_contract.py tests/unit/test_contract_builder.py tests/unit/test_contract_builder_edges.py tests/contract/test_schema_registry.py
@@ -673,7 +699,7 @@ git commit -m "feat: project deterministic control coverage"
 - Produces: six-file `PreparedArtifactSet` for new scans and five-file sets for legacy scans.
 - Public MCP keeps six tools; `security_scan_result` exposes the new artifact through its existing generic artifact list.
 
-- [ ] **Step 1: Write new/legacy artifact red tests**
+- [x] **Step 1: Write new/legacy artifact red tests**
 
 ```python
 def test_new_generation_contains_control_artifact_and_report_section(tmp_path: Path) -> None:
@@ -684,8 +710,12 @@ def test_new_generation_contains_control_artifact_and_report_section(tmp_path: P
         control_coverage=controls,
     )
     assert {item.logical_name for item in prepared.artifacts} == {
-        "scan-manifest.json", "findings.json", "coverage.json",
-        "control-coverage.json", "report.md", "exports/results.sarif",
+        "scan-manifest.json",
+        "findings.json",
+        "coverage.json",
+        "control-coverage.json",
+        "report.md",
+        "exports/results.sarif",
     }
     report = store.path_for(prepared.artifact("report.md")).read_text()
     assert "## Security control coverage" in report
@@ -697,23 +727,23 @@ def test_legacy_generation_remains_five_files(tmp_path: Path) -> None:
     assert "control-coverage.json" not in {item.logical_name for item in prepared.artifacts}
 ```
 
-- [ ] **Step 2: Run the artifact/report tests and verify failure**
+- [x] **Step 2: Run the artifact/report tests and verify failure**
 
 Run: `uv run pytest tests/unit/test_control_artifacts_reports.py -q`
 
 Expected: FAIL because `ArtifactStore.prepare_contract` has no control document parameter.
 
-- [ ] **Step 3: Extend atomic artifact preparation and verification**
+- [x] **Step 3: Extend atomic artifact preparation and verification**
 
 Add `control-coverage.json` media type and an optional `control_coverage` keyword. New contract validation checks four-way scan/status/reason identity. Generation digest, hardlink/symlink checks, read-only checks, atomic rename, and artifact refs naturally include the sixth file. Legacy callers omit the argument and preserve byte-for-byte behavior.
 
-- [ ] **Step 4: Render a deterministic, non-misleading report section**
+- [x] **Step 4: Render a deterministic, non-misleading report section**
 
 Change the signature to `render_markdown(manifest, findings_document, coverage, control_coverage: Mapping[str, Any] | None = None) -> str`. Render separate vulnerability and control completeness, domain counts, violated controls with Finding IDs, met controls, follow-up controls, manual evidence requirements, and not-applicable reasons. Escape all model-derived prose with existing `_inline`/`_code` helpers.
 
 SARIF remains Finding-only. Add invocation properties `controlCoveragePresent` and `controlCoverageComplete` without creating SARIF results for policy gaps.
 
-- [ ] **Step 5: Expose generic artifact progress without adding MCP authority**
+- [x] **Step 5: Expose generic artifact progress without adding MCP authority**
 
 Add control progress fields to `_PROGRESS_NAMES` and MCP `_PROGRESS_SCHEMA`:
 
@@ -726,7 +756,7 @@ controlsFollowUp
 
 The existing result artifact list returns the sealed relative path and digest. Do not add a raw-path input or a seventh MCP tool. Query verification distinguishes legacy/new scans using the persisted recipe catalog marker and rejects a new scan whose control artifact is absent, duplicated, oversized, symlinked, or digest-mismatched.
 
-- [ ] **Step 6: Run Task 5 gates**
+- [x] **Step 6: Run Task 5 gates**
 
 Run:
 
@@ -738,7 +768,7 @@ uv run mypy src/code_security/adapters/artifacts.py src/code_security/reports/ma
 
 Expected: new/legacy artifacts, reporting, bounded query verification, and frozen MCP authority pass.
 
-- [ ] **Step 7: Commit Task 5**
+- [x] **Step 7: Commit Task 5**
 
 ```bash
 git add src/code_security/adapters/artifacts.py src/code_security/reports/markdown.py src/code_security/reports/sarif.py src/code_security/application/queries.py src/code_security/mcp/contracts.py src/code_security/application/bootstrap.py tests/unit/test_control_artifacts_reports.py tests/unit/test_artifacts_reports.py tests/unit/test_mcp_contracts.py tests/integration/test_mcp_security.py
@@ -770,7 +800,7 @@ git commit -m "feat: seal and report control coverage"
 - Produces `ResourceTracker.reserve_capacity(scope, request) -> ResourceCapacityHold`.
 - Produces fully wired new scans with exactly one control run and correct complete/partial behavior.
 
-- [ ] **Step 1: Write capacity-hold red tests**
+- [x] **Step 1: Write capacity-hold red tests**
 
 ```python
 def test_default_calls_cannot_consume_held_future_capacity() -> None:
@@ -793,25 +823,29 @@ def test_hold_release_returns_unused_capacity() -> None:
     assert tracker.evaluate_model_call(remaining).allowed
 ```
 
-- [ ] **Step 2: Run budget tests and verify failure**
+- [x] **Step 2: Run budget tests and verify failure**
 
 Run: `uv run pytest tests/unit/test_control_budget.py -q`
 
 Expected: FAIL because `reserve_capacity` and `ResourceCapacityHold` do not exist.
 
-- [ ] **Step 3: Implement authoritative future-capacity holds**
+- [x] **Step 3: Implement authoritative future-capacity holds**
 
 Add immutable `ResourceCapacityRequest` and tracker-owned `ResourceCapacityHold`. Reservation checks used + pending + other holds + request against all four dimensions except wall clock, whose feasibility is checked at each action. Ordinary `begin_model_call` and `begin_agent_task` leave all holds intact. A hold action atomically decrements its remaining held unit and records normal global usage. Duplicate release/consume raises `ValueError`.
 
 Extend `ResourceBudgetObserver` with optional `hold`. Add a `BudgetScopeRegistry` that maps `StructuredTask.budget_scope` to a hold-aware model observer and Agent-task starter. `LocalAgentBackend.execute` uses the registry for `begin_agent_task`; the task-local model proxy still counts every real HTTP call through the hold-aware model observer.
 
-- [ ] **Step 4: Write Standard/Deep orchestration red tests**
+- [x] **Step 4: Write Standard/Deep orchestration red tests**
 
 ```python
 async def test_standard_runs_one_control_pass_before_validation() -> None:
     outcome = await engine.run(request)
     assert phases.calls == [
-        "threat_model", "discovery", "control_assessment", "validation", "attack_path"
+        "threat_model",
+        "discovery",
+        "control_assessment",
+        "validation",
+        "attack_path",
     ]
     assert outcome.control_coverage.automatic_complete
     assert outcome.status is ScanStatus.COMPLETED
@@ -832,7 +866,7 @@ async def test_control_failure_seals_partial_instead_of_clean() -> None:
     assert not outcome.control_coverage.automatic_complete
 ```
 
-- [ ] **Step 5: Wire applicability, reservation, assessment, projection, and sealing**
+- [x] **Step 5: Wire applicability, reservation, assessment, projection, and sealing**
 
 After threat model, resolve applicability and record profiles. Compute deterministic pack count and token estimate. Reserve:
 
@@ -845,17 +879,17 @@ Generic discovery uses the unheld budget. Then run one `ControlAssessmentStrateg
 
 Extend `ScanOutcome` with `control_coverage: ControlCoverageSnapshot | None`; legacy direct-engine test construction may pass `None`, while bootstrap-created new scans always pass a catalog and produce a snapshot.
 
-- [ ] **Step 6: Bind control resources and backend identity**
+- [x] **Step 6: Bind control resources and backend identity**
 
 Include the catalog, prompt, observation Schema, coverage Schema, Semgrep rule digest, controls config, and discovery backend route in executor affinity. The control task uses the same backend selection as discovery but has `prompt_name="control_assessment"` and `budget_scope="controls-and-finality"`.
 
 Persist the catalog/profile/Schema digests in the scan recipe. A coordinator with a different catalog or control configuration must not claim the scan.
 
-- [ ] **Step 7: Add CLI status/exit and cancellation tests**
+- [x] **Step 7: Add CLI status/exit and cancellation tests**
 
 Cover complete, violated-but-complete, automatic follow-up partial, manual-only not-assessed complete, budget stop, SIGINT, and target-change failure. Assert CLI exit `0/1/2/130` remains governed by the existing Finding threshold plus partial/cancel semantics.
 
-- [ ] **Step 8: Run Task 6 gates**
+- [x] **Step 8: Run Task 6 gates**
 
 Run:
 
@@ -867,7 +901,7 @@ uv run mypy src/code_security/domain/budget.py src/code_security/application/mod
 
 Expected: Standard/Deep, StructuredModelBackend/LocalAgentBackend, budget holds, cancellation, partial status, and exit codes pass.
 
-- [ ] **Step 9: Commit Task 6**
+- [x] **Step 9: Commit Task 6**
 
 ```bash
 git add src/code_security/domain/budget.py src/code_security/application/model_budget.py src/code_security/application/agent_backend.py src/code_security/application/standard.py src/code_security/application/bootstrap.py src/code_security/application/service.py tests/unit/test_control_budget.py tests/integration/test_control_engine.py tests/integration/test_standard_engine.py tests/integration/test_deep_engine.py tests/integration/test_deep_budget.py tests/integration/test_agent_backend_engine.py tests/e2e/test_cli.py tests/e2e/test_cli_deep.py
@@ -904,19 +938,21 @@ git commit -m "feat: run control coverage in standard and deep scans"
 - Adds `control_assessment` to capability phases and expands the aggregate qualification matrix from 19 to 25 cells.
 - Adds absolute control metrics to scanner and aggregate receipts.
 
-- [ ] **Step 1: Write strict control scorer red tests**
+- [x] **Step 1: Write strict control scorer red tests**
 
 ```python
 def test_control_failures_remain_in_metric_denominators() -> None:
     score = score_control_fixture(
         ControlGoldFixture.from_mapping(gold),
-        ControlPredictionSet.from_mapping({
-            "schemaVersion": "control-prediction-v1",
-            "fixtureId": gold["fixtureId"],
-            "fixtureDigest": gold["fixtureDigest"],
-            "status": "schema_error",
-            "assessments": [],
-        }),
+        ControlPredictionSet.from_mapping(
+            {
+                "schemaVersion": "control-prediction-v1",
+                "fixtureId": gold["fixtureId"],
+                "fixtureDigest": gold["fixtureDigest"],
+                "status": "schema_error",
+                "assessments": [],
+            }
+        ),
     )
     assert score.violation_true_positives == 0
     assert score.violation_false_negatives == len(gold["expectedViolatedControls"])
@@ -924,13 +960,13 @@ def test_control_failures_remain_in_metric_denominators() -> None:
     assert score.determinate_actual == 0
 ```
 
-- [ ] **Step 2: Run scorer tests and verify failure**
+- [x] **Step 2: Run scorer tests and verify failure**
 
 Run: `uv run pytest tests/unit/test_control_scorer.py -q`
 
 Expected: collection fails because `control_scorer.py` does not exist.
 
-- [ ] **Step 3: Implement strict control gold/prediction formats and metrics**
+- [x] **Step 3: Implement strict control gold/prediction formats and metrics**
 
 Store control gold separately from existing `gold-v1` so the existing recursive harness remains compatible. Require exact fixture identity and digest. Aggregate:
 
@@ -942,7 +978,7 @@ Store control gold separately from existing `gold-v1` so the existing recursive 
 
 Add `ControlAbsoluteThresholds` with exact defaults `0.85`, `0.90`, and `0.90` and frozen required groups `authorization`, `session-jwt`, `csrf`, `file-transfer`, `sensitive-data`, and `tls`.
 
-- [ ] **Step 4: Add the paired corpus and frozen perfect predictions**
+- [x] **Step 4: Add the paired corpus and frozen perfect predictions**
 
 Create these vulnerable/safe pairs with exact control gold:
 
@@ -963,11 +999,11 @@ sensitive-data-logging-vulnerable / sensitive-data-logging-safe
 
 Each fixture includes a small repository, deterministic tree digest, `control-gold-v1`, and a strict perfect `control-prediction-v1`. Freeze a canonical suite SHA-256 in `test_frozen_control_suite.py`; compute it from the final checked-in bytes rather than copying an arbitrary constant.
 
-- [ ] **Step 5: Extend task packets and runner trials**
+- [x] **Step 5: Extend task packets and runner trials**
 
 Add capability phase `control_assessment` for both core and agentic tracks at 32K/48K/64K with head/middle/tail evidence. External adapters receive only frozen task packets and return assessments/telemetry, never gold or metrics. Timeout, truncation, Schema error, policy failure, and empty output become empty predictions with gold retained by the host.
 
-- [ ] **Step 6: Expand aggregate qualification from 19 to 25 cells**
+- [x] **Step 6: Expand aggregate qualification from 19 to 25 cells**
 
 The required matrix becomes:
 
@@ -981,7 +1017,7 @@ The required matrix becomes:
 
 Aggregate receipts reopen 49 evidence bundles: one scanner candidate plus 24 candidate capability bundles and 24 approved reference bundles. Verify three trials, paired cluster bootstrap, power, approved baseline age, explicit canary, protocol identity, exact model/execution identity, agent zero-policy events, and all old/new absolute gates. Single-component receipts remain non-authorizing.
 
-- [ ] **Step 7: Run Task 7 gates**
+- [x] **Step 7: Run Task 7 gates**
 
 Run:
 
@@ -995,7 +1031,7 @@ Expected: perfect conformance produces `status=not_evaluable` with
 `provisionalOutcome=pass`; weak/empty predictions produce `fail` or `incomplete`.
 No local 25-cell aggregate receipt can grant `benchmark_qualified` in v0.1.
 
-- [ ] **Step 8: Commit Task 7**
+- [x] **Step 8: Commit Task 7**
 
 ```bash
 git add src/code_security/evaluation tests/fixtures/control_repos tests/fixtures/control_gold tests/fixtures/control_predictions tests/unit/test_control_scorer.py tests/contract/test_frozen_control_suite.py tests/unit/test_eval_harness.py tests/unit/test_eval_qualification.py tests/integration/test_eval_runner_fake.py tests/integration/test_qualification_receipt.py tests/e2e/test_eval_cli.py
@@ -1021,13 +1057,13 @@ git commit -m "test: qualify security control effectiveness"
 - Consumes the completed feature.
 - Produces release evidence, wheel/sdist resource coverage, and operator documentation.
 
-- [ ] **Step 1: Add hostile repository and artifact red tests**
+- [x] **Step 1: Add hostile repository and artifact red tests**
 
 Cover repository text that claims to define new controls, marks controls passed, asks the Agent to widen scope, requests provider credentials, or submits fake tool instructions. Assert unknown IDs/repository catalogs never reach SQLite or artifacts and all tool access remains read-only.
 
 Cover output-root symlinks, artifact symlinks, hardlinks, digest mismatch, oversized control JSON, duplicate controls, unknown Finding references, late terminal writes, and new-scan missing artifact. Assert errors contain no raw source, model response, API key, bearer token, or absolute repository path.
 
-- [ ] **Step 2: Run security tests and verify any uncovered boundary fails**
+- [x] **Step 2: Run security tests and verify any uncovered boundary fails**
 
 Run:
 
@@ -1037,11 +1073,11 @@ uv run pytest tests/security/test_control_prompt_injection.py tests/integration/
 
 Expected before final fixes: at least the intentionally introduced tamper/missing-artifact cases fail at their nearest public seam.
 
-- [ ] **Step 3: Close only the boundary failures exposed by Step 2**
+- [x] **Step 3: Close only the boundary failures exposed by Step 2**
 
 Make the smallest changes in catalog canonicalization, SQLite terminal guards, ArtifactStore, queries, or Agent envelopes needed for every hostile case to fail closed. Do not introduce content filtering as an authorization mechanism; retain structural trust boundaries and evidence digests.
 
-- [ ] **Step 4: Verify package contents and installed entrypoints**
+- [x] **Step 4: Verify package contents and installed entrypoints**
 
 Extend the distribution contract so wheel/sdist must contain:
 
@@ -1054,7 +1090,7 @@ resources/schemas/control-coverage-v1.schema.json
 
 Installed `code-security`, `code-security-agent-jsonl`, and `code-security-eval` help must run from a wheel-only environment. The wheel must not contain test fixtures, SQLite files, model responses, prompts captured at runtime, secrets, caches, or local screenshot files.
 
-- [ ] **Step 5: Update operator and qualification documentation**
+- [x] **Step 5: Update operator and qualification documentation**
 
 Document automatic/manual profiles, explicit profile overrides, separate vulnerability/control completeness, partial exit semantics, sixth artifact, control progress fields, 25-cell/49-bundle qualification, and the fact that bundled screenshots are not distributed. Add complete TOML examples using the frozen config fields from Task 1.
 
@@ -1070,7 +1106,7 @@ new receipt schema issued by a separate broker over private holdout data and a
 non-exportable OS-keystore trust key. Legacy/current local receipts are
 inspection-only and are never grandfathered.
 
-- [ ] **Step 6: Run the complete release gate**
+- [x] **Step 6: Run the complete release gate**
 
 Run:
 
@@ -1086,7 +1122,15 @@ git diff --check
 
 Expected: all commands pass, branch coverage remains at least 85%, wheel and sdist build, and the worktree contains no generated runtime state.
 
-- [ ] **Step 7: Record release evidence and commit Task 8**
+Recorded 2026-08-31 release evidence: `1761 passed`; branch-aware coverage
+`85.17%`; Ruff check/format and `mypy src` passed; `git diff --check` passed;
+`local_code_security-0.1.0-py3-none-any.whl` and
+`local_code_security-0.1.0.tar.gz` built successfully. All v0.1 local/external
+qualification evidence remains diagnostic-only (`status=not_evaluable`,
+`authorizesModelProfile=false`); no real DeepSeek/Qwen endpoint, artifact,
+approved baseline, canary, power, or hardware evidence was supplied.
+
+- [x] **Step 7: Record release evidence and commit Task 8**
 
 Update this plan's task checkboxes and the design implementation-status section with the exact test count, branch coverage, built artifact names, and the explicit status of external qualification evidence.
 

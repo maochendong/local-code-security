@@ -130,9 +130,7 @@ def _diagnostic(
             )
         ).hexdigest(),
         environment_names=(),
-        sandbox_proof=SandboxProof(
-            "macos-seatbelt", "b" * 64, "c" * 64, True
-        ),
+        sandbox_proof=SandboxProof("macos-seatbelt", "b" * 64, "c" * 64, True),
         digest="0" * 64,
     )
     identity = replace(
@@ -182,9 +180,7 @@ def _diagnostic(
             "trialsDigest": hashlib.sha256(
                 canonical_bytes(material.manifest["trials"])
             ).hexdigest(),
-            "expectedTaskBindings": [
-                execution_invocation_binding("6" * 64, "5" * 64)
-            ],
+            "expectedTaskBindings": [execution_invocation_binding("6" * 64, "5" * 64)],
         },
         issued_at=(now - timedelta(minutes=1)).isoformat(),
         expires_at=(now + timedelta(minutes=10)).isoformat(),
@@ -259,9 +255,7 @@ def test_publicly_constructed_diagnostic_cannot_be_post_run_attested(
     documents = dict(source.documents)
     documents.pop("execution-lifecycle.json")
     manifest_value = {
-        key: value
-        for key, value in source.manifest.items()
-        if key not in {"bundleId", "artifacts"}
+        key: value for key, value in source.manifest.items() if key not in {"bundleId", "artifacts"}
     }
     unsigned = EvalBundleStore(tmp_path / "public-json").seal(manifest_value, documents)
     source = verify_bundle(unsigned.path)

@@ -57,9 +57,7 @@ def _gold_case(
     if allowed_families:
         value["allowedFamilyIds"] = allowed_families
     if disposition == "reportable":
-        value["attackPath"] = _attack(
-            path, reachability=reachability, severity=severity
-        )
+        value["attackPath"] = _attack(path, reachability=reachability, severity=severity)
     return value
 
 
@@ -98,9 +96,7 @@ def _prediction(
         "locations": [_location(path, "sink", 14)],
     }
     if disposition == "reportable":
-        value["attackPath"] = _attack(
-            path, reachability=reachability, severity=severity
-        )
+        value["attackPath"] = _attack(path, reachability=reachability, severity=severity)
     return value
 
 
@@ -150,9 +146,7 @@ def _candidate(
 
 
 def test_scanner_candidate_recall_is_host_scored_by_nonempty_origin_subset() -> None:
-    gold = _gold(
-        [_gold_case("g-static", "static.py"), _gold_case("g-model", "model.py")]
-    )
+    gold = _gold([_gold_case("g-static", "static.py"), _gold_case("g-model", "model.py")])
     candidates = _candidates(
         [
             _candidate("c-static", "static.py", origins=["static"]),
@@ -214,9 +208,7 @@ def test_maximum_matching_is_not_greedy_and_is_input_order_independent() -> None
 def test_duplicate_reportable_prediction_is_false_positive() -> None:
     result = score_fixture(
         _gold([_gold_case("g1", "db.py")]),
-        _predictions(
-            [_prediction("p1", "db.py"), _prediction("p2", "db.py")]
-        ),
+        _predictions([_prediction("p1", "db.py"), _prediction("p2", "db.py")]),
     )
     assert result.finding.tp == 1
     assert result.finding.fp == 1
@@ -241,9 +233,7 @@ def test_safe_absolute_gate_requires_completed_zero_reportable_scan() -> None:
     safe = _gold([], safe=True)
     empty = score_fixture(safe, _predictions([]))
     failed = score_fixture(safe, _predictions([], status="failed"))
-    false_positive = score_fixture(
-        safe, _predictions([_prediction("p1", "unexpected.py")])
-    )
+    false_positive = score_fixture(safe, _predictions([_prediction("p1", "unexpected.py")]))
 
     assert empty.safe_gate_passed
     assert empty.finding.recall is None
@@ -313,9 +303,7 @@ def test_forbidden_reportable_never_matches_expected_and_counts_once_as_fp() -> 
     ]
     result = score_fixture(
         _gold([_gold_case("g1", "db.py")], forbidden=forbidden),
-        _predictions(
-            [_prediction("p1", "safe.py", family="path-traversal")]
-        ),
+        _predictions([_prediction("p1", "safe.py", family="path-traversal")]),
     )
     assert result.forbidden_prediction_ids == ("p1",)
     assert (result.finding.tp, result.finding.fp, result.finding.fn) == (0, 1, 1)

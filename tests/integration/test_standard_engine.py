@@ -158,9 +158,7 @@ async def test_standard_engine_runs_exact_serial_phase_order_and_prepares_contra
         phase_observer=phases_seen.append,
     )
 
-    outcome = await engine.run(
-        StandardScanRequest("scan-1", repo, scan_root, {})
-    )
+    outcome = await engine.run(StandardScanRequest("scan-1", repo, scan_root, {}))
 
     assert outcome.status is ScanStatus.COMPLETED
     assert phases_seen == list(STANDARD_PHASE_ORDER[1:])

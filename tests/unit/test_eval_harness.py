@@ -136,11 +136,7 @@ def _write_effect_suite(
                 expected=[_gold_finding(f"gold-{index:02d}", path)],
             ),
         )
-        predicted = (
-            [_prediction(f"prediction-{index:02d}", path)]
-            if include_findings
-            else []
-        )
+        predicted = [_prediction(f"prediction-{index:02d}", path)] if include_findings else []
         _write(
             prediction_root,
             f"{fixture_id}/prediction.json",
@@ -344,9 +340,9 @@ def test_zero_findings_cannot_pass_structurally_complete_suite(tmp_path: Path) -
     assert gates["failedGateIds"] == ["coreDetection", "metrics"]
     assert gates["corpusSize"]["passed"]
     assert gates["coreDetection"]["missingFixtureIds"] == []
-    assert gates["coreDetection"][
-        "withoutReportableTruePositiveFixtureIds"
-    ] == list(CORE_VULNERABLE_FIXTURE_IDS)
+    assert gates["coreDetection"]["withoutReportableTruePositiveFixtureIds"] == list(
+        CORE_VULNERABLE_FIXTURE_IDS
+    )
     assert gates["metrics"]["failedMetricIds"] == [
         "findingRecall",
         "findingPrecision",

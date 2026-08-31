@@ -124,9 +124,7 @@ def _candidate_from_match(
     pass_id: str,
 ) -> tuple[CandidateRecord, CandidateObservation]:
     symbol = _symbol_for_match(match, chunks)
-    identity = candidate_identity_for_match(
-        match, symbol_id=symbol.symbol_id if symbol else None
-    )
+    identity = candidate_identity_for_match(match, symbol_id=symbol.symbol_id if symbol else None)
     identity_key = candidate_identity_key(identity, scan_id=scan_id)
     candidate_id = f"candidate_{digest_components('candidate-id-v1', identity_key)[:24]}"
     metadata = match.security
@@ -176,8 +174,7 @@ def _symbol_for_match(match: SemgrepMatch, chunks: ChunkIndex) -> Symbol | None:
     candidates = [
         item
         for item in chunks.symbols_by_path().get(match.path, ())
-        if item.start_line <= match.start.line <= item.end_line
-        and match.end.line <= item.end_line
+        if item.start_line <= match.start.line <= item.end_line and match.end.line <= item.end_line
     ]
     if not candidates:
         return None

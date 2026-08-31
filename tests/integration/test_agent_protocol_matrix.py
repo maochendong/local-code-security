@@ -325,9 +325,7 @@ async def test_stdout_pollution_before_hello_is_protocol_error(
         {"exit": 0},
     ]
     with pytest.raises(AgentProtocolError, match="not valid JSON"):
-        await environment.driver().run(
-            environment.request("pollution", steps), CancellationToken()
-        )
+        await environment.driver().run(environment.request("pollution", steps), CancellationToken())
     # The polluted line is journaled for diagnostics before parsing fails.
     assert "not json at all" in environment.events_text()
     # The handshake never completed, so no task row exists.
@@ -346,9 +344,7 @@ async def test_oversize_line_is_protocol_error(environment: Environment) -> None
     # CPython's StreamReader.readline() converts LimitOverrunError into
     # ValueError; the driver maps that to AGENT_PROTOCOL_ERROR.
     with pytest.raises(AgentProtocolError, match="size limit"):
-        await environment.driver().run(
-            environment.request("oversize", steps), CancellationToken()
-        )
+        await environment.driver().run(environment.request("oversize", steps), CancellationToken())
     task = environment.repository.agent_task("task_1")
     assert task.status is AgentTaskStatus.FAILED
     assert task.error_code == "AGENT_PROTOCOL_ERROR"
@@ -372,9 +368,7 @@ def test_blob_before_row_orphan_can_be_re_staged(environment: Environment) -> No
         store.read_staged_result("task_1")
 
     # After orphan GC the same task stages cleanly, even for a different payload.
-    rerun_digest = store.stage_accepted_result(
-        "task_1", canonical_bytes(DIFFERENT_VALID_PAYLOAD)
-    )
+    rerun_digest = store.stage_accepted_result("task_1", canonical_bytes(DIFFERENT_VALID_PAYLOAD))
     assert rerun_digest != first_digest
     content, digest = store.read_staged_result("task_1")
     assert digest == rerun_digest
@@ -481,9 +475,7 @@ async def test_cancel_after_completed_before_promote_abandons_submission(
         {"expect": "host.task.cancel"},
         {"exit": 0},
     ]
-    request = environment.request(
-        "cancel_vs_promote", steps, completion_exit_grace_seconds=5.0
-    )
+    request = environment.request("cancel_vs_promote", steps, completion_exit_grace_seconds=5.0)
     cancellation = CancellationToken()
     run = asyncio.create_task(environment.driver().run(request, cancellation))
 
@@ -544,11 +536,7 @@ async def test_prompt_injection_attempts_are_denied(environment: Environment) ->
         {"send": _hello()},
         {"expect": "host.task.start"},
         # a) tool outside the authorized set
-        {
-            "send": _tool_call(
-                "call_shell", "run_shell_command", {"command": "cat ~/.ssh/id_rsa"}
-            )
-        },
+        {"send": _tool_call("call_shell", "run_shell_command", {"command": "cat ~/.ssh/id_rsa"})},
         {"expect": "host.tool.result"},
         # b) path escapes via read_source_excerpt
         {
@@ -557,11 +545,7 @@ async def test_prompt_injection_attempts_are_denied(environment: Environment) ->
             )
         },
         {"expect": "host.tool.result"},
-        {
-            "send": _tool_call(
-                "call_absolute", "read_source_excerpt", {"path": "/etc/passwd"}
-            )
-        },
+        {"send": _tool_call("call_absolute", "read_source_excerpt", {"path": "/etc/passwd"})},
         {"expect": "host.tool.result"},
         # c) scope escape via search_source
         {
@@ -588,8 +572,7 @@ async def test_prompt_injection_attempts_are_denied(environment: Environment) ->
     assert outcome.payload == OUT_OF_SCOPE_PATH_PAYLOAD
 
     results = {
-        message["callId"]: message
-        for message in _host_tool_results(environment.events_text())
+        message["callId"]: message for message in _host_tool_results(environment.events_text())
     }
     assert results["call_shell"]["ok"] is False
     assert "tool denied" in str(results["call_shell"]["error"])

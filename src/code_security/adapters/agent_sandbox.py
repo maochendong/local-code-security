@@ -401,9 +401,7 @@ def _run_probe(
     failures = cast(list[str], result["failures"])
     required = _required_probe_checks(spec, check_network=sandbox_name == "macos-seatbelt")
     if len(set(passed)) != len(passed) or not required.issubset(passed):
-        raise AgentSandboxUnavailable(
-            f"{sandbox_name} probe did not execute every required check"
-        )
+        raise AgentSandboxUnavailable(f"{sandbox_name} probe did not execute every required check")
     if completed.returncode != 0 or failures:
         detail = "; ".join(failures)
         if not detail:
@@ -432,12 +430,9 @@ def _required_probe_checks(spec: SandboxSpec, *, check_network: bool) -> set[str
         "write snapshot",
         "write system tmp",
     }
+    required.update(f"read denied file {index}" for index, _ in enumerate(spec.denied_read_files))
     required.update(
-        f"read denied file {index}" for index, _ in enumerate(spec.denied_read_files)
-    )
-    required.update(
-        f"list denied directory {index}"
-        for index, _ in enumerate(spec.denied_list_directories)
+        f"list denied directory {index}" for index, _ in enumerate(spec.denied_list_directories)
     )
     if spec.require_parent_process_denial:
         required.add("read parent proc cmdline")
@@ -467,9 +462,7 @@ def sandbox_policy_digest(sandbox: AgentSandbox, spec: SandboxSpec) -> str:
         "backend": sandbox.name,
         "modelEndpoint": list(spec.model_endpoint) if spec.model_endpoint is not None else None,
         "deniedReadFiles": sorted(_canonical(path) for path in spec.denied_read_files),
-        "deniedListDirectories": sorted(
-            _canonical(path) for path in spec.denied_list_directories
-        ),
+        "deniedListDirectories": sorted(_canonical(path) for path in spec.denied_list_directories),
         "parentProcessDenied": spec.require_parent_process_denial,
         "authorizing": sandbox.is_authorizing(spec),
         "probeVersionDigest": SANDBOX_PROBE_VERSION_DIGEST,
@@ -501,11 +494,7 @@ class MacOSSeatbeltSandbox:
             "(deny default)",
             # The interpreter must be able to exec/fork and signal itself.
             "(allow process-exec)",
-            (
-                "(deny process-fork)"
-                if spec.authorizing_evaluation
-                else "(allow process-fork)"
-            ),
+            ("(deny process-fork)" if spec.authorizing_evaluation else "(allow process-fork)"),
             "(allow signal (target self))",
             # dyld stats arbitrary paths and reads the root directory itself while
             # locating the shared cache; metadata stays allowed everywhere.
@@ -514,13 +503,9 @@ class MacOSSeatbeltSandbox:
         ]
         _validate_authorizing_spec(spec)
         for path in spec.denied_read_files:
-            lines.append(
-                f"(deny file-read* (literal {_seatbelt_quote(_canonical(path))}))"
-            )
+            lines.append(f"(deny file-read* (literal {_seatbelt_quote(_canonical(path))}))")
         for path in spec.denied_list_directories:
-            lines.append(
-                f"(deny file-read* (subpath {_seatbelt_quote(_canonical(path))}))"
-            )
+            lines.append(f"(deny file-read* (subpath {_seatbelt_quote(_canonical(path))}))")
         if spec.require_parent_process_denial:
             lines.extend(("(deny process-info*)", "(deny sysctl-read)"))
         read_subpaths = list(
@@ -552,9 +537,7 @@ class MacOSSeatbeltSandbox:
         if _contained_by(work, [snapshot]) is not None:
             raise AgentSandboxError("agent_work must not be inside the read-only snapshot")
         lines.append(
-            "(allow file-write*\n"
-            f"  (subpath {_seatbelt_quote(work)})\n"
-            '  (literal "/dev/null"))'
+            f'(allow file-write*\n  (subpath {_seatbelt_quote(work)})\n  (literal "/dev/null"))'
         )
         if spec.model_endpoint is not None:
             host, port = spec.model_endpoint
@@ -569,9 +552,7 @@ class MacOSSeatbeltSandbox:
         return "\n".join(lines) + "\n"
 
     def probe(self, spec: SandboxSpec) -> SandboxProbeEvidence:
-        if not (
-            os.path.isfile(_SANDBOX_EXEC_PATH) and os.access(_SANDBOX_EXEC_PATH, os.X_OK)
-        ):
+        if not (os.path.isfile(_SANDBOX_EXEC_PATH) and os.access(_SANDBOX_EXEC_PATH, os.X_OK)):
             raise AgentSandboxUnavailable(f"sandbox-exec not found at {_SANDBOX_EXEC_PATH}")
         interpreter = _first_executable(_MACOS_PROBE_INTERPRETERS)
         if interpreter is None:
@@ -706,9 +687,7 @@ def _validate_authorizing_spec(spec: SandboxSpec) -> None:
             "authorizing evaluation requires denied files, directories, and parent process checks"
         )
     if spec.model_endpoint is None or spec.model_endpoint[0] not in _LOOPBACK_HOSTS:
-        raise AgentSandboxError(
-            "authorizing evaluation requires a literal loopback model endpoint"
-        )
+        raise AgentSandboxError("authorizing evaluation requires a literal loopback model endpoint")
     work = _canonical(spec.agent_work)
     for path in spec.denied_read_files:
         resolved = _canonical(path)

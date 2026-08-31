@@ -255,9 +255,7 @@ def test_projector_precedence(
 
     assessment = snapshot.by_control["AC-004"]
     assert assessment.disposition.value == expected
-    assert assessment.candidate_ids == (
-        ("candidate_ac004",) if candidate_state is not None else ()
-    )
+    assert assessment.candidate_ids == (("candidate_ac004",) if candidate_state is not None else ())
     expected_findings = (
         (ledger.get("candidate_ac004").finding_payload("scan-1")["findingId"],)
         if candidate_state == "reportable"

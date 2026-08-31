@@ -201,13 +201,16 @@ def test_deep_passes_derive_new_candidates_and_update_progress_atomically(
     assert completed.new_candidates == 1
     assert completed.candidates_after == 1
     assert completed.status == "completed"
-    assert repository.complete_scan_pass(
-        scan_id=lease.scan_id,
-        lease_id=lease.lease_id,
-        generation=lease.generation,
-        pass_id="deep-pass-0001",
-        now=now + 1.3,
-    ) == completed
+    assert (
+        repository.complete_scan_pass(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            pass_id="deep-pass-0001",
+            now=now + 1.3,
+        )
+        == completed
+    )
 
     second = repository.begin_scan_pass(
         scan_id=lease.scan_id,
@@ -305,17 +308,20 @@ def test_deep_pass_writes_are_fenced_sequential_and_conflict_checked(
     repository.initialize(now=1.0)
     lease, now = _prepare(repository)
 
-    assert repository.begin_scan_pass(
-        scan_id=lease.scan_id,
-        lease_id=lease.lease_id,
-        generation=lease.generation + 1,
-        pass_id="stale-pass",
-        pass_index=1,
-        focus="deep-broad-review",
-        input_size=1,
-        prompt_digest=None,
-        now=now + 1,
-    ) is None
+    assert (
+        repository.begin_scan_pass(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation + 1,
+            pass_id="stale-pass",
+            pass_index=1,
+            focus="deep-broad-review",
+            input_size=1,
+            prompt_digest=None,
+            now=now + 1,
+        )
+        is None
+    )
     with pytest.raises(RepositoryError, match="contiguous"):
         repository.begin_scan_pass(
             scan_id=lease.scan_id,
@@ -340,17 +346,20 @@ def test_deep_pass_writes_are_fenced_sequential_and_conflict_checked(
         now=now + 1,
     )
     assert first is not None
-    assert repository.begin_scan_pass(
-        scan_id=lease.scan_id,
-        lease_id=lease.lease_id,
-        generation=lease.generation,
-        pass_id="deep-pass-0001",
-        pass_index=1,
-        focus="deep-broad-review",
-        input_size=1,
-        prompt_digest=None,
-        now=now + 1.1,
-    ) == first
+    assert (
+        repository.begin_scan_pass(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            pass_id="deep-pass-0001",
+            pass_index=1,
+            focus="deep-broad-review",
+            input_size=1,
+            prompt_digest=None,
+            now=now + 1.1,
+        )
+        == first
+    )
     with pytest.raises(RepositoryError, match="conflict"):
         repository.begin_scan_pass(
             scan_id=lease.scan_id,
@@ -371,17 +380,20 @@ def test_cancel_acknowledgement_atomically_closes_the_running_deep_pass(
     repository = SQLiteScanRepository(tmp_path / "ledger.sqlite3")
     repository.initialize(now=1.0)
     lease, now = _prepare(repository)
-    assert repository.begin_scan_pass(
-        scan_id=lease.scan_id,
-        lease_id=lease.lease_id,
-        generation=lease.generation,
-        pass_id="deep-pass-0001",
-        pass_index=1,
-        focus="deep-broad-review",
-        input_size=1,
-        prompt_digest=None,
-        now=now + 1,
-    ) is not None
+    assert (
+        repository.begin_scan_pass(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            pass_id="deep-pass-0001",
+            pass_index=1,
+            focus="deep-broad-review",
+            input_size=1,
+            prompt_digest=None,
+            now=now + 1,
+        )
+        is not None
+    )
     repository.request_cancel(
         scan_id=lease.scan_id,
         idempotency_key="cancel-running-pass",
@@ -415,17 +427,20 @@ def test_contract_free_terminal_finish_closes_the_running_deep_pass(
     repository = SQLiteScanRepository(tmp_path / "ledger.sqlite3")
     repository.initialize(now=1.0)
     lease, now = _prepare(repository)
-    assert repository.begin_scan_pass(
-        scan_id=lease.scan_id,
-        lease_id=lease.lease_id,
-        generation=lease.generation,
-        pass_id="deep-pass-0001",
-        pass_index=1,
-        focus="deep-broad-review",
-        input_size=1,
-        prompt_digest=None,
-        now=now + 1,
-    ) is not None
+    assert (
+        repository.begin_scan_pass(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            pass_id="deep-pass-0001",
+            pass_index=1,
+            focus="deep-broad-review",
+            input_size=1,
+            prompt_digest=None,
+            now=now + 1,
+        )
+        is not None
+    )
 
     assert repository.finish_without_contract(
         scan_id=lease.scan_id,
@@ -451,17 +466,20 @@ def test_lease_reaper_closes_the_running_deep_pass(
     repository = SQLiteScanRepository(tmp_path / "ledger.sqlite3")
     repository.initialize(now=1.0)
     lease, now = _prepare(repository)
-    assert repository.begin_scan_pass(
-        scan_id=lease.scan_id,
-        lease_id=lease.lease_id,
-        generation=lease.generation,
-        pass_id="deep-pass-0001",
-        pass_index=1,
-        focus="deep-broad-review",
-        input_size=1,
-        prompt_digest=None,
-        now=now + 1,
-    ) is not None
+    assert (
+        repository.begin_scan_pass(
+            scan_id=lease.scan_id,
+            lease_id=lease.lease_id,
+            generation=lease.generation,
+            pass_id="deep-pass-0001",
+            pass_index=1,
+            focus="deep-broad-review",
+            input_size=1,
+            prompt_digest=None,
+            now=now + 1,
+        )
+        is not None
+    )
     if cancelled:
         repository.request_cancel(
             scan_id=lease.scan_id,
@@ -476,9 +494,5 @@ def test_lease_reaper_closes_the_running_deep_pass(
     assert reaped[0].status is expected
     scan_pass = repository.scan_passes(lease.scan_id)[0]
     assert scan_pass.status == "failed"
-    assert scan_pass.error_code == (
-        "MODEL_CANCELLED" if cancelled else "LEASE_EXPIRED"
-    )
-    assert not any(
-        item.status == "running" for item in repository.scan_passes(lease.scan_id)
-    )
+    assert scan_pass.error_code == ("MODEL_CANCELLED" if cancelled else "LEASE_EXPIRED")
+    assert not any(item.status == "running" for item in repository.scan_passes(lease.scan_id))

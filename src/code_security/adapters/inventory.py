@@ -251,9 +251,7 @@ def create_readonly_snapshot(
                 max_bytes=item.size,
             )
         except InventoryError as exc:
-            raise InventoryError(
-                f"source path became unsafe after inventory: {item.path}"
-            ) from exc
+            raise InventoryError(f"source path became unsafe after inventory: {item.path}") from exc
         _probe_cancel(cancel_probe)
         if sha256_bytes(content) != item.digest:
             raise InventoryError(f"source changed after inventory: {item.path}")

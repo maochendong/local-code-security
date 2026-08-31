@@ -30,8 +30,7 @@ class PhaseCapacity:
             self.estimated_input_tokens_per_task,
         )
         if any(
-            isinstance(value, bool) or not isinstance(value, int) or value < 0
-            for value in values
+            isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in values
         ):
             raise ValueError("phase capacity values must be non-negative integers")
         if self.model_calls_per_task == 0:

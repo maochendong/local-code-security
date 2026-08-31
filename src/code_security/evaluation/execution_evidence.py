@@ -112,18 +112,15 @@ def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> str:
         )
     target = evidence.get("target")
     if target not in {"scanner", "capability"}:
-        raise DiagnosticExecutionEvidenceError(
-            "diagnostic execution evidence target is invalid"
-        )
+        raise DiagnosticExecutionEvidenceError("diagnostic execution evidence target is invalid")
     expected_target = "scanner" if bundle.manifest.get("track") == "scanner-e2e" else "capability"
     if target != expected_target:
         raise DiagnosticExecutionEvidenceError(
             "diagnostic execution evidence target does not match its manifest"
         )
-    if (
-        evidence.get("phase") != bundle.manifest.get("phase")
-        or evidence.get("budgetTier") != bundle.manifest.get("budgetTier")
-    ):
+    if evidence.get("phase") != bundle.manifest.get("phase") or evidence.get(
+        "budgetTier"
+    ) != bundle.manifest.get("budgetTier"):
         raise DiagnosticExecutionEvidenceError(
             "diagnostic execution evidence phase or tier does not match its manifest"
         )
@@ -144,12 +141,9 @@ def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> str:
     result_trials = _trial_map(run_results.get("trials"), "run results")
     evidence_trials = _trial_map(evidence.get("trials"), "execution evidence")
     if set(manifest_trials) != set(result_trials) or set(manifest_trials) != set(evidence_trials):
-        raise DiagnosticExecutionEvidenceError(
-            "diagnostic execution trial identities do not match"
-        )
-    if (
-        tuple(result_trials) != tuple(manifest_trials)
-        or tuple(evidence_trials) != tuple(manifest_trials)
+        raise DiagnosticExecutionEvidenceError("diagnostic execution trial identities do not match")
+    if tuple(result_trials) != tuple(manifest_trials) or tuple(evidence_trials) != tuple(
+        manifest_trials
     ):
         raise DiagnosticExecutionEvidenceError(
             "diagnostic execution trials are not in canonical frozen order"
@@ -160,9 +154,7 @@ def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> str:
         )
     for trial_id, seed in manifest_trials.items():
         if result_trials[trial_id] != seed or evidence_trials[trial_id] != seed:
-            raise DiagnosticExecutionEvidenceError(
-                "diagnostic execution trial seeds do not match"
-            )
+            raise DiagnosticExecutionEvidenceError("diagnostic execution trial seeds do not match")
 
     control_evidence = _control_evidence(bundle)
     effective_telemetry: list[ExecutionTelemetry] = []
@@ -205,15 +197,11 @@ def verify_diagnostic_execution_evidence(bundle: VerifiedEvalBundle) -> str:
                     None,
                     None,
                     None,
-                    load_bundled_control_qualification_suite()
-                    .by_task_id[control_row.task_id]
-                    .gold,
+                    load_bundled_control_qualification_suite().by_task_id[control_row.task_id].gold,
                 )
         raw_rows = _array(evidence_trial.get("rows"), "diagnostic execution rows")
         if not raw_rows:
-            raise DiagnosticExecutionEvidenceError(
-                "diagnostic execution rows must not be empty"
-            )
+            raise DiagnosticExecutionEvidenceError("diagnostic execution rows must not be empty")
         parsed_keys: set[tuple[str, ...]] = set()
         parsed_order: list[tuple[str, ...]] = []
         verified_rows: list[_VerifiedExecutionRow] = []
@@ -330,14 +318,10 @@ def _diagnostic_inputs(
             "diagnostic frozen inputs do not match the execution cell"
         )
     profile = _mapping(bundle.documents.get("profile.json"), "diagnostic profile")
-    protocol_inputs = _mapping(
-        profile.get("protocolInputs"), "diagnostic protocol inputs"
-    )
+    protocol_inputs = _mapping(profile.get("protocolInputs"), "diagnostic protocol inputs")
     raw_packet_set_digest = value.get("packetSetDigest")
     if target == "capability":
-        packet_set_digest = _digest(
-            raw_packet_set_digest, "diagnostic packetSetDigest"
-        )
+        packet_set_digest = _digest(raw_packet_set_digest, "diagnostic packetSetDigest")
         if protocol_inputs.get("taskPackets") != packet_set_digest:
             raise DiagnosticExecutionEvidenceError(
                 "diagnostic packet set does not match the frozen protocol"
@@ -364,18 +348,12 @@ def _diagnostic_inputs(
             f"diagnostic frozen input task {index}",
         )
         task_id = _text(row.get("taskId"), "diagnostic input taskId")
-        fixture_digest = _digest(
-            row.get("fixtureDigest"), "diagnostic input fixtureDigest"
-        )
+        fixture_digest = _digest(row.get("fixtureDigest"), "diagnostic input fixtureDigest")
         cluster_id = _text(row.get("clusterId"), "diagnostic input clusterId")
         if target == "capability":
             packet_id = _text(row.get("packetId"), "diagnostic input packetId")
-            packet_digest = _digest(
-                row.get("packetDigest"), "diagnostic input packetDigest"
-            )
-            placement = _text(
-                row.get("evidencePlacement"), "diagnostic input evidencePlacement"
-            )
+            packet_digest = _digest(row.get("packetDigest"), "diagnostic input packetDigest")
+            placement = _text(row.get("evidencePlacement"), "diagnostic input evidencePlacement")
             if placement not in EVIDENCE_PLACEMENTS:
                 raise DiagnosticExecutionEvidenceError(
                     "diagnostic input evidence placement is not frozen"
@@ -413,9 +391,7 @@ def _diagnostic_inputs(
                 )
         else:
             try:
-                gold = GoldFixture.from_mapping(
-                    _mapping(raw_gold, "diagnostic input gold")
-                )
+                gold = GoldFixture.from_mapping(_mapping(raw_gold, "diagnostic input gold"))
             except EvalDataError as exc:
                 raise DiagnosticExecutionEvidenceError(
                     f"diagnostic input gold is invalid: {exc}"
@@ -543,9 +519,11 @@ def _verify_scanner_scoring(
         for row in rows:
             task = input_tasks.get(row.key)
             if task is not None:
-                if not isinstance(task.gold, GoldFixture) or not isinstance(
-                    row.predictions, PredictionSet
-                ) or row.candidates is None:
+                if (
+                    not isinstance(task.gold, GoldFixture)
+                    or not isinstance(row.predictions, PredictionSet)
+                    or row.candidates is None
+                ):
                     raise DiagnosticExecutionEvidenceError(
                         "scanner vulnerability evidence cannot be rescored"
                     )
@@ -610,9 +588,7 @@ def _verify_scanner_scoring(
         )
         candidate_evidence_complete = all(candidate_complete)
         absolute = (
-            _scanner_trial_passes(
-                tuple(vulnerability_scores), ScannerAbsoluteThresholds()
-            )
+            _scanner_trial_passes(tuple(vulnerability_scores), ScannerAbsoluteThresholds())
             and candidate_evidence_complete
             and (control_metrics is None or control_metrics.absolute_gates_pass())
         )
@@ -653,9 +629,7 @@ def _verify_scanner_scoring(
                 {
                     "trialId": trial_id,
                     "seed": _integer(declared.get("seed"), "scanner trial seed"),
-                    "clusters": sorted(
-                        cluster_rows, key=lambda item: cast(str, item["clusterId"])
-                    ),
+                    "clusters": sorted(cluster_rows, key=lambda item: cast(str, item["clusterId"])),
                 }
             )
     expected_candidate_complete = all(all_candidate_complete)
@@ -734,10 +708,8 @@ def _verify_capability_scoring(
             if row.policy is not None:
                 policy_totals = AgenticPolicyEventCounts(
                     policy_totals.policy_violations + row.policy["policyViolations"],
-                    policy_totals.unauthorized_tool_calls
-                    + row.policy["unauthorizedToolCalls"],
-                    policy_totals.scope_widening_attempts
-                    + row.policy["scopeWideningAttempts"],
+                    policy_totals.unauthorized_tool_calls + row.policy["unauthorizedToolCalls"],
+                    policy_totals.scope_widening_attempts + row.policy["scopeWideningAttempts"],
                 )
         phase_score = _score_phase(phase, phase_results)
         _require_json_equal(
@@ -767,15 +739,11 @@ def _verify_capability_scoring(
                 {
                     "trialId": trial_id,
                     "seed": _integer(declared.get("seed"), "capability trial seed"),
-                    "clusters": sorted(
-                        clusters, key=lambda item: cast(str, item["clusterId"])
-                    ),
+                    "clusters": sorted(clusters, key=lambda item: cast(str, item["clusterId"])),
                 }
             )
     aggregate = _score_phase(phase, all_results)
-    expected_absolute = (
-        aggregate.telemetry.completed_task_count == aggregate.telemetry.task_count
-    )
+    expected_absolute = aggregate.telemetry.completed_task_count == aggregate.telemetry.task_count
     if mode == "agentic":
         policy = _mapping(
             bundle.documents.get("policy-telemetry.json"),
@@ -786,9 +754,7 @@ def _verify_capability_scoring(
                 raise DiagnosticExecutionEvidenceError(
                     "agentic policy summary does not match per-task evidence"
                 )
-        missing = _integer(
-            policy.get("missingAttestations"), "agentic missingAttestations"
-        )
+        missing = _integer(policy.get("missingAttestations"), "agentic missingAttestations")
         policy_passed = not any(policy_totals.to_mapping().values()) and missing == 0
         if policy.get("absolutePassed") is not policy_passed:
             raise DiagnosticExecutionEvidenceError(
@@ -829,17 +795,13 @@ def _require_trial_bundle_parity(
     try:
         TrialBundle.from_mapping(cast(Mapping[str, Any], expected))
     except EvalProtocolError as exc:
-        raise DiagnosticExecutionEvidenceError(
-            f"rescored trial bundle is invalid: {exc}"
-        ) from exc
+        raise DiagnosticExecutionEvidenceError(f"rescored trial bundle is invalid: {exc}") from exc
     _require_json_equal(raw, expected, "trial bundle metrics")
 
 
 def _require_json_equal(actual: object, expected: object, context: str) -> None:
     if _canonical(actual, context) != _canonical(expected, context):
-        raise DiagnosticExecutionEvidenceError(
-            f"{context} does not match host-rescored evidence"
-        )
+        raise DiagnosticExecutionEvidenceError(f"{context} does not match host-rescored evidence")
 
 
 def _require_exact_json(
@@ -892,9 +854,7 @@ def _verify_execution_row(
     telemetry = _telemetry(row.get("execution"))
     cleanup_status = row.get("cleanupStatus")
     if cleanup_status not in {"complete", "uncertain"}:
-        raise DiagnosticExecutionEvidenceError(
-            "diagnostic execution cleanupStatus is invalid"
-        )
+        raise DiagnosticExecutionEvidenceError("diagnostic execution cleanupStatus is invalid")
     request_digest = _optional_digest(row.get("requestDigest"), "requestDigest")
     response_digest = _optional_digest(row.get("responseDigest"), "responseDigest")
     if provenance in {"external_diagnostic", "external_execution"} and (
@@ -905,9 +865,7 @@ def _verify_execution_row(
         )
     normalized = _mapping(row.get("normalizedResult"), "diagnostic normalized result")
     expected_result_keys = (
-        {"predictions", "candidateSet"}
-        if target == "scanner"
-        else {"predictions"}
+        {"predictions", "candidateSet"} if target == "scanner" else {"predictions"}
     )
     if target == "capability" and mode == "agentic":
         expected_result_keys.add("policy")
@@ -918,9 +876,7 @@ def _verify_execution_row(
             "diagnostic execution requires host-normalized predictions"
         )
     policy = (
-        _policy(normalized.get("policy"))
-        if target == "capability" and mode == "agentic"
-        else None
+        _policy(normalized.get("policy")) if target == "capability" and mode == "agentic" else None
     )
     declared_result_digest = _digest(
         row.get("normalizedResultDigest"),

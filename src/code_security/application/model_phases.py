@@ -505,8 +505,7 @@ def _candidate_groups(
 
     width = 10
     return tuple(
-        tuple(candidates[offset : offset + width])
-        for offset in range(0, len(candidates), width)
+        tuple(candidates[offset : offset + width]) for offset in range(0, len(candidates), width)
     )
 
 

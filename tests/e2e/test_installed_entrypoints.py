@@ -123,6 +123,40 @@ def test_installed_console_scripts_expose_help(
     assert usage in completed.stdout
 
 
+def test_wheel_only_install_can_read_all_control_resources(
+    installed_distribution: InstalledDistribution,
+    tmp_path: Path,
+) -> None:
+    completed = subprocess.run(
+        [
+            str(installed_distribution.script("code-security")),
+            "--help",
+        ],
+        cwd=tmp_path,
+        env=installed_distribution.environment,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    installed_resources = installed_distribution.root / "lib"
+    if os.name == "nt":
+        installed_resources = installed_distribution.root / "Lib"
+    resource_root = next(installed_resources.glob("python*/site-packages/code_security/resources"))
+    assert {
+        path.relative_to(resource_root).as_posix()
+        for path in resource_root.rglob("*")
+        if path.is_file()
+    } >= {
+        "controls/security-controls-v1.json",
+        "prompts/control_assessment.md",
+        "schemas/control-observation-set-v1.schema.json",
+        "schemas/control-coverage-v1.schema.json",
+    }
+
+
 def test_installed_mcp_entrypoint_fails_closed_without_repository_allowlist(
     installed_distribution: InstalledDistribution,
     tmp_path: Path,

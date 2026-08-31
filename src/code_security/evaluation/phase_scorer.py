@@ -32,9 +32,7 @@ class ExecutionTelemetry:
         if self.status == "completed" and self.schema_attempts < 1:
             raise PhaseScorerError("completed execution requires a schema attempt")
         if self.first_schema_success and self.schema_attempts != 1:
-            raise PhaseScorerError(
-                "first_schema_success requires exactly one schema attempt"
-            )
+            raise PhaseScorerError("first_schema_success requires exactly one schema attempt")
         if self.status == "truncated" and not self.truncated:
             raise PhaseScorerError("truncated status must set truncated=true")
 
@@ -128,9 +126,7 @@ class DiscoveryTaskResult:
             _non_negative(name, getattr(self, name))
         if self.matched_count > min(self.gold_count, self.prediction_count):
             raise PhaseScorerError("matched_count exceeds gold or prediction count")
-        if not self.execution.completed_ok and (
-            self.prediction_count or self.matched_count
-        ):
+        if not self.execution.completed_ok and (self.prediction_count or self.matched_count):
             raise PhaseScorerError(
                 "failed discovery execution cannot contribute accepted predictions"
             )
@@ -153,12 +149,8 @@ class ValidationTaskResult:
         matched = _label_counts("matched_counts", self.matched_counts)
         for label in VALIDATION_LABELS:
             if matched[label] > min(gold[label], predicted[label]):
-                raise PhaseScorerError(
-                    f"matched_counts.{label} exceeds gold or prediction count"
-                )
-        if not self.execution.completed_ok and any(
-            (*predicted.values(), *matched.values())
-        ):
+                raise PhaseScorerError(f"matched_counts.{label} exceeds gold or prediction count")
+        if not self.execution.completed_ok and any((*predicted.values(), *matched.values())):
             raise PhaseScorerError(
                 "failed validation execution cannot contribute accepted predictions"
             )
@@ -189,9 +181,7 @@ class AttackPathTaskResult:
             _non_negative(name, getattr(self, name))
         upper_bound = min(self.gold_count, self.eligible_prediction_count)
         if self.path_correct_count > upper_bound:
-            raise PhaseScorerError(
-                "path_correct_count exceeds gold or eligible prediction count"
-            )
+            raise PhaseScorerError("path_correct_count exceeds gold or eligible prediction count")
         if self.severity_correct_count > upper_bound:
             raise PhaseScorerError(
                 "severity_correct_count exceeds gold or eligible prediction count"

@@ -89,9 +89,7 @@ class SurfaceCoverage:
                 CoverageEvidenceKind.DETERMINISTIC_DETECTOR,
                 CoverageEvidenceKind.REPOSITORY_EVIDENCE,
             }
-            if not any(
-                item.kind in qualifying and item.host_verified for item in self.evidence
-            ):
+            if not any(item.kind in qualifying and item.host_verified for item in self.evidence):
                 raise CoverageInvariantError(
                     "not_applicable requires host-verified detector or repository evidence",
                     details={"surface": self.surface},

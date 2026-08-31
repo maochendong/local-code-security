@@ -264,17 +264,13 @@ _HELLO = {
         json.dumps(
             {"type": "agent.tool.call", "callId": "c", "name": "n", "arguments": []}
         ).encode(),
-        json.dumps(
-            {"type": "agent.tool.call", "callId": 1, "name": "n", "arguments": {}}
-        ).encode(),
+        json.dumps({"type": "agent.tool.call", "callId": 1, "name": "n", "arguments": {}}).encode(),
         # progress
         json.dumps({"type": "agent.progress"}).encode(),
         json.dumps({"type": "agent.progress", "message": 1}).encode(),
         json.dumps({"type": "agent.progress", "message": "m", "extra": 1}).encode(),
         # task.completed
-        json.dumps(
-            {"type": "agent.task.completed", "taskId": "t", "submissionId": "s"}
-        ).encode(),
+        json.dumps({"type": "agent.task.completed", "taskId": "t", "submissionId": "s"}).encode(),
         json.dumps(
             {
                 "type": "agent.task.completed",
@@ -429,9 +425,10 @@ def test_canonical_payload_digest_is_key_order_independent() -> None:
     payload_a = {"b": 1, "a": [1, 2, {"z": None, "y": True}], "中文": "值"}
     payload_b = {"中文": "值", "a": [1, 2, {"y": True, "z": None}], "b": 1}
     assert canonical_payload_digest(payload_a) == canonical_payload_digest(payload_b)
-    assert canonical_payload_digest(payload_a) == hashlib.sha256(
-        canonical_bytes(payload_a)
-    ).hexdigest()
+    assert (
+        canonical_payload_digest(payload_a)
+        == hashlib.sha256(canonical_bytes(payload_a)).hexdigest()
+    )
 
 
 def test_canonical_payload_digest_changes_with_payload() -> None:
@@ -560,15 +557,9 @@ _HOST_TASK_START = {
         json.dumps({"type": "host.tool.result", "callId": "c"}).encode(),
         json.dumps({"type": "host.tool.result", "callId": "c", "ok": "yes"}).encode(),
         json.dumps({"type": "host.tool.result", "callId": 1, "ok": True}).encode(),
-        json.dumps(
-            {"type": "host.tool.result", "callId": "c", "ok": True, "result": []}
-        ).encode(),
-        json.dumps(
-            {"type": "host.tool.result", "callId": "c", "ok": True, "error": 5}
-        ).encode(),
-        json.dumps(
-            {"type": "host.tool.result", "callId": "c", "ok": True, "extra": 1}
-        ).encode(),
+        json.dumps({"type": "host.tool.result", "callId": "c", "ok": True, "result": []}).encode(),
+        json.dumps({"type": "host.tool.result", "callId": "c", "ok": True, "error": 5}).encode(),
+        json.dumps({"type": "host.tool.result", "callId": "c", "ok": True, "extra": 1}).encode(),
         # task.cancel
         json.dumps({"type": "host.task.cancel"}).encode(),
         json.dumps({"type": "host.task.cancel", "reason": 1}).encode(),

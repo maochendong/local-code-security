@@ -43,9 +43,7 @@ def task() -> StructuredTask:
 
 
 def response(content: str, *, finish: str = "stop", usage: bool = True) -> httpx.Response:
-    body: dict[str, Any] = {
-        "choices": [{"message": {"content": content}, "finish_reason": finish}]
-    }
+    body: dict[str, Any] = {"choices": [{"message": {"content": content}, "finish_reason": finish}]}
     if usage:
         body["usage"] = {"prompt_tokens": 10, "completion_tokens": 5}
     return httpx.Response(200, json=body)

@@ -38,14 +38,9 @@ def test_bundled_control_qualification_suite_is_exact_and_opaque() -> None:
     assert tuple(item.task_id for item in suite.fixtures) == tuple(
         f"control-case-{index:03d}" for index in range(1, 25)
     )
-    assert all(
-        re.fullmatch(r"control-case-[0-9]{3}", item.task_id)
-        for item in suite.fixtures
-    )
+    assert all(re.fullmatch(r"control-case-[0-9]{3}", item.task_id) for item in suite.fixtures)
     assert all(item.gold.fixture_id == item.task_id for item in suite.fixtures)
-    assert all(
-        item.gold.fixture_digest == item.tree_digest for item in suite.fixtures
-    )
+    assert all(item.gold.fixture_digest == item.tree_digest for item in suite.fixtures)
     assert len({item.cluster_id for item in suite.fixtures}) == 12
     assert len(suite.suite_digest) == 64
     assert len(suite.corpus_digest) == 64
@@ -55,9 +50,7 @@ def test_bundled_control_qualification_suite_is_exact_and_opaque() -> None:
     assert len(suite.trusted_packet_set_digest) == 64
     assert len(suite.trusted_packets) == 24 * 4 * 3 * 3
     assert len(suite.trusted_packets_by_key) == 24 * 4 * 3 * 3
-    first = suite.trusted_packets_by_key[
-        ("control-case-001", "discovery", 32_768, "head")
-    ]
+    first = suite.trusted_packets_by_key[("control-case-001", "discovery", 32_768, "head")]
     assert first.packet_id == "control-case-001:discovery:32768:head"
     assert first.task_id == "control-case-001"
     assert first.fixture_digest == suite.fixtures[0].tree_digest
@@ -89,9 +82,7 @@ def test_bundled_control_suite_rejects_self_inconsistent_resource() -> None:
     fixtures[0] = first
     value["fixtures"] = fixtures
 
-    with pytest.raises(
-        ControlQualificationSuiteError, match=r"tree digest|suiteDigest"
-    ):
+    with pytest.raises(ControlQualificationSuiteError, match=r"tree digest|suiteDigest"):
         type(suite).from_mapping(value)
 
 
@@ -100,9 +91,7 @@ def test_production_generator_recreates_exact_trusted_packets_from_source() -> N
 
     packet_set = generate_trusted_control_packet_set(_trusted_repository_roots())
 
-    assert packet_set.digest == (
-        "92a690f912527e411b3bf1763e614df69460967fad27c64c1a575fdba977be51"
-    )
+    assert packet_set.digest == ("92a690f912527e411b3bf1763e614df69460967fad27c64c1a575fdba977be51")
     assert len(packet_set.packets) == 864
     first = packet_set.packet(
         fixture_id="control-case-001",

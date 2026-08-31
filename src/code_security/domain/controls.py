@@ -279,9 +279,7 @@ class ControlCoverageSummary:
             raise ControlInvariantError("control summary counts must equal total")
 
     @classmethod
-    def from_assessments(
-        cls, assessments: Sequence[ControlAssessment]
-    ) -> ControlCoverageSummary:
+    def from_assessments(cls, assessments: Sequence[ControlAssessment]) -> ControlCoverageSummary:
         counts = {disposition: 0 for disposition in ControlDisposition}
         for assessment in assessments:
             counts[assessment.disposition] += 1
@@ -383,23 +381,17 @@ def _definition_from_mapping(value: object) -> ControlDefinition:
         profile_ids=profiles,
         assessment_mode=mode,
         positive_evidence=_nonempty_texts(evidence.get("positive"), "positive evidence"),
-        violation_evidence=_nonempty_texts(
-            evidence.get("violation"), "violation evidence"
-        ),
+        violation_evidence=_nonempty_texts(evidence.get("violation"), "violation evidence"),
         family_ids=family_ids,
         cwe=cwe,
-        detector_rule_ids=_sorted_unique_texts(
-            value.get("detectorRuleIds"), "detectorRuleIds"
-        ),
+        detector_rule_ids=_sorted_unique_texts(value.get("detectorRuleIds"), "detectorRuleIds"),
         source_references=_sorted_unique_texts(
             value.get("sourceReferences"), "sourceReferences", required=True
         ),
     )
 
 
-def _catalog_mapping(
-    version: str, controls: Sequence[ControlDefinition]
-) -> dict[str, Any]:
+def _catalog_mapping(version: str, controls: Sequence[ControlDefinition]) -> dict[str, Any]:
     return {
         "version": version,
         "controls": [
@@ -424,9 +416,7 @@ def _catalog_mapping(
     }
 
 
-def _require_exact_keys(
-    value: Mapping[str, Any], expected: frozenset[str], label: str
-) -> None:
+def _require_exact_keys(value: Mapping[str, Any], expected: frozenset[str], label: str) -> None:
     if set(value) != expected:
         raise ControlCatalogError(f"{label} must contain exact keys")
 
@@ -437,9 +427,7 @@ def _required_text(value: object, label: str) -> str:
     return value
 
 
-def _sorted_unique_texts(
-    value: object, label: str, *, required: bool = False
-) -> tuple[str, ...]:
+def _sorted_unique_texts(value: object, label: str, *, required: bool = False) -> tuple[str, ...]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
         raise ControlCatalogError(f"{label} must be an array")
     items = tuple(_required_text(item, label) for item in value)

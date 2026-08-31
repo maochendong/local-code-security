@@ -142,9 +142,11 @@ def _probe_cancel(cancel_probe: Callable[[], None] | None) -> None:
 
 
 def chunk_content(snapshot_root: Path, chunk: SourceChunk) -> str:
-    lines = (snapshot_root / chunk.path).read_text(
-        encoding="utf-8", errors="replace"
-    ).splitlines(keepends=True)
+    lines = (
+        (snapshot_root / chunk.path)
+        .read_text(encoding="utf-8", errors="replace")
+        .splitlines(keepends=True)
+    )
     return "".join(lines[chunk.start_line - 1 : chunk.end_line])
 
 
@@ -198,8 +200,7 @@ def _source_chunk(
     digest = sha256_bytes(content.encode("utf-8"))
     risks = _risk_tags(content)
     summary = (
-        f"{kind} {symbol or item.path}; lines {start}-{end}; "
-        f"risks={','.join(risks) or 'none'}"
+        f"{kind} {symbol or item.path}; lines {start}-{end}; risks={','.join(risks) or 'none'}"
     )
     material = f"chunk-v1\0{item.path}\0{start}\0{end}\0{digest}".encode()
     return SourceChunk(

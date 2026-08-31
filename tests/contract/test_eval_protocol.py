@@ -93,9 +93,7 @@ def test_protocol_digest_is_canonical_and_excludes_only_model_profile() -> None:
     candidate_raw = _profile(model="candidate")
     reference_raw = _profile(model="reference")
     reordered = deepcopy(candidate_raw)
-    reordered["protocolInputs"] = dict(
-        reversed(list(reordered["protocolInputs"].items()))
-    )
+    reordered["protocolInputs"] = dict(reversed(list(reordered["protocolInputs"].items())))
 
     candidate = EvalProfile.from_mapping(candidate_raw)
     reference = EvalProfile.from_mapping(reference_raw)
@@ -109,9 +107,7 @@ def test_protocol_digest_is_canonical_and_excludes_only_model_profile() -> None:
 
 def test_any_non_model_protocol_change_breaks_comparability() -> None:
     candidate = EvalProfile.from_mapping(_profile(model="candidate"))
-    changed = EvalProfile.from_mapping(
-        _profile(model="reference", prompt="prompt-b")
-    )
+    changed = EvalProfile.from_mapping(_profile(model="reference", prompt="prompt-b"))
     assert candidate.benchmark_protocol_id != changed.benchmark_protocol_id
     with pytest.raises(EvalProtocolError, match="protocol"):
         assert_profiles_comparable(candidate, changed)
@@ -309,15 +305,9 @@ def test_failed_noninferiority_or_absolute_gate_is_not_qualified() -> None:
 
 def test_mismatched_protocol_or_less_than_three_trials_is_not_evaluable() -> None:
     candidate_profile = EvalProfile.from_mapping(_profile(model="candidate"))
-    reference_profile = EvalProfile.from_mapping(
-        _profile(model="reference", prompt="different")
-    )
-    candidate = _trials(
-        candidate_profile.benchmark_protocol_id, {"a": 0.9}, count=2
-    )
-    reference = _trials(
-        candidate_profile.benchmark_protocol_id, {"a": 0.9}, count=2
-    )
+    reference_profile = EvalProfile.from_mapping(_profile(model="reference", prompt="different"))
+    candidate = _trials(candidate_profile.benchmark_protocol_id, {"a": 0.9}, count=2)
+    reference = _trials(candidate_profile.benchmark_protocol_id, {"a": 0.9}, count=2)
     result = assess_qualification(
         candidate_profile,
         reference_profile,

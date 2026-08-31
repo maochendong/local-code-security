@@ -146,9 +146,9 @@ def test_control_packs_are_deterministic_bounded_and_exclude_manual_controls(
         for pack in first
         for control_id in pack.control_ids
     )
-    assert tuple(
-        control_id for pack in first for control_id in pack.control_ids
-    ) == tuple(sorted(control_id for pack in first for control_id in pack.control_ids))
+    assert tuple(control_id for pack in first for control_id in pack.control_ids) == tuple(
+        sorted(control_id for pack in first for control_id in pack.control_ids)
+    )
 
 
 def test_static_violation_path_is_ranked_into_its_control_pack(tmp_path: Path) -> None:

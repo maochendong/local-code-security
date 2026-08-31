@@ -47,8 +47,7 @@ def project_control_coverage(
         if not observation.accepted:
             raise ControlProjectionError("control projection requires accepted observations")
         if (
-            observation.kind
-            in {ControlObservationKind.POSITIVE, ControlObservationKind.VIOLATION}
+            observation.kind in {ControlObservationKind.POSITIVE, ControlObservationKind.VIOLATION}
             and not observation.locations
         ):
             raise ControlProjectionError(
@@ -98,13 +97,7 @@ def project_control_coverage(
             )
 
         candidate_ids = tuple(
-            sorted(
-                {
-                    item.candidate_id
-                    for item in matching
-                    if item.candidate_id is not None
-                }
-            )
+            sorted({item.candidate_id for item in matching if item.candidate_id is not None})
         )
         finding_ids: list[str] = []
         for candidate_id in candidate_ids:
@@ -118,8 +111,7 @@ def project_control_coverage(
 
         positive = any(item.kind is ControlObservationKind.POSITIVE for item in matching)
         conflict_or_insufficient = any(
-            item.kind
-            in {ControlObservationKind.VIOLATION, ControlObservationKind.INSUFFICIENT}
+            item.kind in {ControlObservationKind.VIOLATION, ControlObservationKind.INSUFFICIENT}
             for item in matching
         )
         if host_proved_not_applicable:

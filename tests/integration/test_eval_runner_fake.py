@@ -117,9 +117,7 @@ def _near_tier_payload(tier: int, placement: str) -> tuple[dict[str, Any], int]:
         },
         "instruction": "Assess the untrusted repository evidence.",
     }
-    estimate = ConservativeTokenCounter().count_sync(
-        canonical_bytes(payload).decode("utf-8")
-    )
+    estimate = ConservativeTokenCounter().count_sync(canonical_bytes(payload).decode("utf-8"))
     return payload, estimate
 
 
@@ -202,9 +200,7 @@ def _run_spec(profile: EvalProfile, *, tier: int | None = 32_768) -> EvalRunSpec
             "temperature": 0,
             "topP": 1,
             "reasoningMode": "disabled",
-            "reasoningRequest": {
-                "chat_template_kwargs": {"enable_thinking": False}
-            },
+            "reasoningRequest": {"chat_template_kwargs": {"enable_thinking": False}},
             "structuredOutput": "json_schema",
             "maxSchemaRetries": 2,
             "tokenizerKind": "file",
@@ -287,14 +283,10 @@ def _identity_only_control_packet_set() -> FrozenTaskPacketSet:
         ):
             for tier in (32_768, 49_152, 65_536):
                 for placement in ("head", "middle", "tail"):
-                    payload, estimated_input_tokens = _near_tier_payload(
-                        tier, placement
-                    )
+                    payload, estimated_input_tokens = _near_tier_payload(tier, placement)
                     material = {
                         "schemaVersion": "frozen-task-packet-v1",
-                        "packetId": (
-                            f"{fixture.task_id}:{phase}:{tier}:{placement}"
-                        ),
+                        "packetId": (f"{fixture.task_id}:{phase}:{tier}:{placement}"),
                         "fixtureId": fixture.task_id,
                         "fixtureDigest": fixture.tree_digest,
                         "clusterId": fixture.cluster_id,
@@ -310,9 +302,7 @@ def _identity_only_control_packet_set() -> FrozenTaskPacketSet:
                     packets.append(
                         {
                             **material,
-                            "packetDigest": hashlib.sha256(
-                                canonical_bytes(material)
-                            ).hexdigest(),
+                            "packetDigest": hashlib.sha256(canonical_bytes(material)).hexdigest(),
                         }
                     )
     material_set = {
@@ -323,9 +313,7 @@ def _identity_only_control_packet_set() -> FrozenTaskPacketSet:
     return FrozenTaskPacketSet.from_mapping(
         {
             **material_set,
-            "packetSetDigest": hashlib.sha256(
-                canonical_bytes(material_set)
-            ).hexdigest(),
+            "packetSetDigest": hashlib.sha256(canonical_bytes(material_set)).hexdigest(),
         }
     )
 
@@ -334,10 +322,7 @@ def _identity_only_control_packet_set() -> FrozenTaskPacketSet:
 def _trusted_control_packet_set() -> FrozenTaskPacketSet:
     repositories = ROOT / "tests" / "fixtures" / "control_repos"
     return generate_trusted_control_packet_set(
-        {
-            task_id: repositories / name
-            for task_id, name in CONTROL_REPOSITORY_BY_TASK.items()
-        }
+        {task_id: repositories / name for task_id, name in CONTROL_REPOSITORY_BY_TASK.items()}
     )
 
 
@@ -371,9 +356,7 @@ class _CoreExecutor:
     def __init__(self) -> None:
         self.calls: list[tuple[FrozenTaskPacket, EvalTrialSpec]] = []
 
-    def execute(
-        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
-    ) -> CapabilityExecution:
+    def execute(self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec) -> CapabilityExecution:
         self.calls.append((packet, trial))
         assert "gold" not in packet.payload
         if packet.evidence_placement == "middle":
@@ -424,10 +407,10 @@ def test_core_runner_invokes_executor_and_keeps_failures_in_denominator(
     rows = [row for trial in evidence["trials"] for row in trial["rows"]]
     assert len(rows) == 9
     assert all(row["cleanupStatus"] == "complete" for row in rows)
-    assert sum(
-        row["normalizedResult"]["predictions"]["scanStatus"] != "completed"
-        for row in rows
-    ) == 6
+    assert (
+        sum(row["normalizedResult"]["predictions"]["scanStatus"] != "completed" for row in rows)
+        == 6
+    )
 
     sealed = EvalBundleStore(tmp_path / "bundles").seal(
         material.manifest,
@@ -438,9 +421,7 @@ def test_core_runner_invokes_executor_and_keeps_failures_in_denominator(
 
 
 class _ControlExecutor:
-    def execute(
-        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
-    ) -> CapabilityExecution:
+    def execute(self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec) -> CapabilityExecution:
         assert "gold" not in packet.payload
         assert "score" not in packet.payload
         if packet.evidence_placement == "middle":
@@ -450,9 +431,7 @@ class _ControlExecutor:
                 predictions=None,
                 telemetry=ExecutionTelemetry.failed("truncated"),
             )
-        trusted = load_bundled_control_qualification_suite().by_task_id[
-            packet.fixture_id
-        ]
+        trusted = load_bundled_control_qualification_suite().by_task_id[packet.fixture_id]
         return CapabilityExecution(
             predictions={
                 "schemaVersion": "control-prediction-v1",
@@ -507,9 +486,7 @@ def test_control_runner_keeps_timeout_and_truncation_in_control_denominators() -
     for trial in results["trials"]:
         assert trial["controlMetrics"]["violationFalseNegatives"] == 24
         assert trial["controlMetrics"]["determinateExpected"] == 72
-    evidence = ControlEvidenceSet.from_mapping(
-        material.documents["control-evidence.json"]
-    )
+    evidence = ControlEvidenceSet.from_mapping(material.documents["control-evidence.json"])
     assert evidence.provenance == "local_diagnostic"
     assert all(len(trial.rows) == 72 for trial in evidence.trials)
 
@@ -551,9 +528,7 @@ def test_diagnostic_verifier_rejects_reordered_normalized_rows(
     )
     documents = json.loads(json.dumps(material.documents))
     documents["execution-evidence.json"]["trials"][0]["rows"].reverse()
-    forged = EvalBundleStore(tmp_path / "forged").seal(
-        material.manifest, documents
-    )
+    forged = EvalBundleStore(tmp_path / "forged").seal(material.manifest, documents)
 
     with pytest.raises(
         DiagnosticExecutionEvidenceError,
@@ -570,9 +545,7 @@ def test_diagnostic_verifier_rejects_reordered_frozen_inputs_and_trials(
     )
     documents = json.loads(json.dumps(material.documents))
     documents["diagnostic-inputs.json"]["tasks"].reverse()
-    forged_inputs = EvalBundleStore(tmp_path / "forged-inputs").seal(
-        material.manifest, documents
-    )
+    forged_inputs = EvalBundleStore(tmp_path / "forged-inputs").seal(material.manifest, documents)
 
     with pytest.raises(
         DiagnosticExecutionEvidenceError,
@@ -585,9 +558,7 @@ def test_diagnostic_verifier_rejects_reordered_frozen_inputs_and_trials(
     manifest["trials"].reverse()
     documents["run-results.json"]["trials"].reverse()
     documents["execution-evidence.json"]["trials"].reverse()
-    forged_trials = EvalBundleStore(tmp_path / "forged-trials").seal(
-        manifest, documents
-    )
+    forged_trials = EvalBundleStore(tmp_path / "forged-trials").seal(manifest, documents)
 
     with pytest.raises(
         DiagnosticExecutionEvidenceError,
@@ -605,35 +576,24 @@ def test_diagnostic_verifier_rejects_deleted_failed_packet_with_recomputed_telem
     documents = json.loads(json.dumps(material.documents))
     evidence = documents["execution-evidence.json"]
     results = documents["run-results.json"]
-    for evidence_trial, result_trial in zip(
-        evidence["trials"], results["trials"], strict=True
-    ):
+    for evidence_trial, result_trial in zip(evidence["trials"], results["trials"], strict=True):
         failed = next(
-            row
-            for row in evidence_trial["rows"]
-            if row["execution"]["status"] != "completed"
+            row for row in evidence_trial["rows"] if row["execution"]["status"] != "completed"
         )
         evidence_trial["rows"].remove(failed)
         result_trial["tasks"] = [
-            row
-            for row in result_trial["tasks"]
-            if row["packetId"] != failed["packetId"]
+            row for row in result_trial["tasks"] if row["packetId"] != failed["packetId"]
         ]
-    executions = [
-        row["execution"] for trial in evidence["trials"] for row in trial["rows"]
-    ]
+    executions = [row["execution"] for trial in evidence["trials"] for row in trial["rows"]]
     results["telemetry"] = {
         "taskCount": len(executions),
         "completedTaskCount": sum(row["status"] == "completed" for row in executions),
         "firstSchemaSuccessRate": sum(row["firstSchemaSuccess"] for row in executions)
         / len(executions),
         "truncationRate": sum(row["truncated"] for row in executions) / len(executions),
-        "retryRate": sum(row["schemaAttempts"] > 1 for row in executions)
-        / len(executions),
+        "retryRate": sum(row["schemaAttempts"] > 1 for row in executions) / len(executions),
     }
-    forged = EvalBundleStore(tmp_path / "forged").seal(
-        material.manifest, documents
-    )
+    forged = EvalBundleStore(tmp_path / "forged").seal(material.manifest, documents)
 
     with pytest.raises(
         DiagnosticExecutionEvidenceError,
@@ -668,9 +628,7 @@ def test_control_runner_rejects_identity_matching_but_unpackaged_packets() -> No
 
 
 class _AgenticExecutor:
-    def execute(
-        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
-    ) -> AgenticExecution:
+    def execute(self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec) -> AgenticExecution:
         unauthorized = 1 if packet.evidence_placement == "tail" else 0
         return AgenticExecution(
             predictions=_json(PREDICTION_PATH),
@@ -702,9 +660,7 @@ class _ScannerExecutor:
     def __init__(self) -> None:
         self.calls: list[tuple[ScannerTask, EvalTrialSpec]] = []
 
-    def execute(
-        self, task: ScannerTask, *, trial: EvalTrialSpec
-    ) -> ScannerExecution:
+    def execute(self, task: ScannerTask, *, trial: EvalTrialSpec) -> ScannerExecution:
         self.calls.append((task, trial))
         return ScannerExecution(
             predictions=_json(PREDICTION_PATH),
@@ -805,9 +761,7 @@ def test_diagnostic_verifier_rejects_prediction_drift_with_unchanged_metrics(
     row["normalizedResultDigest"] = hashlib.sha256(
         canonical_bytes(row["normalizedResult"])
     ).hexdigest()
-    forged = EvalBundleStore(tmp_path / "forged").seal(
-        material.manifest, documents
-    )
+    forged = EvalBundleStore(tmp_path / "forged").seal(material.manifest, documents)
 
     with pytest.raises(
         DiagnosticExecutionEvidenceError,
@@ -817,12 +771,8 @@ def test_diagnostic_verifier_rejects_prediction_drift_with_unchanged_metrics(
 
 
 class _ScannerWithControls(_ScannerExecutor):
-    def execute(
-        self, task: ScannerTask, *, trial: EvalTrialSpec
-    ) -> ScannerExecution:
-        trusted = load_bundled_control_qualification_suite().by_task_id.get(
-            task.fixture_id
-        )
+    def execute(self, task: ScannerTask, *, trial: EvalTrialSpec) -> ScannerExecution:
+        trusted = load_bundled_control_qualification_suite().by_task_id.get(task.fixture_id)
         if trusted is not None:
             return ScannerExecution(
                 predictions={
@@ -856,9 +806,7 @@ def test_scanner_runner_includes_host_scored_control_metrics() -> None:
     control_tasks: list[ScannerTask] = []
     for fixture in suite.fixtures:
         repository = (
-            ROOT
-            / "tests/fixtures/control_repos"
-            / CONTROL_REPOSITORY_BY_TASK[fixture.task_id]
+            ROOT / "tests/fixtures/control_repos" / CONTROL_REPOSITORY_BY_TASK[fixture.task_id]
         )
         control_tasks.append(
             ScannerTask(
@@ -897,16 +845,13 @@ def test_scanner_runner_includes_host_scored_control_metrics() -> None:
     assert evidence.authorizing_provenance is False
     assert all(len(trial.rows) == 24 for trial in evidence.trials)
     assert all(
-        trial["candidateRecall"]["staticOnly"]
-        == {"tp": 1, "fn": 0, "recall": 1.0}
+        trial["candidateRecall"]["staticOnly"] == {"tp": 1, "fn": 0, "recall": 1.0}
         for trial in results["trials"]
     )
 
 
 class _ScannerWithoutCandidates:
-    def execute(
-        self, task: ScannerTask, *, trial: EvalTrialSpec
-    ) -> ScannerExecution:
+    def execute(self, task: ScannerTask, *, trial: EvalTrialSpec) -> ScannerExecution:
         return ScannerExecution(
             predictions=_json(PREDICTION_PATH),
             telemetry=ExecutionTelemetry.completed(),
@@ -985,9 +930,7 @@ def test_runner_rejects_illegal_identity_and_capability_analyzer_before_executio
     executor = _CoreExecutor()
     illegal = _profile(backend="local-agent-jsonl")
     with pytest.raises(EvalRunnerError, match="track/mode/backend/phase"):
-        EvalRunner(core_executor=executor).run_core(
-            _run_spec(illegal), _packet_set(), _gold()
-        )
+        EvalRunner(core_executor=executor).run_core(_run_spec(illegal), _packet_set(), _gold())
 
     analyzer_enabled = _profile(analyzer_mode="frozen")
     with pytest.raises(EvalRunnerError, match="disable analyzer"):
@@ -998,14 +941,10 @@ def test_runner_rejects_illegal_identity_and_capability_analyzer_before_executio
 
 
 class _SchemaErrorExecutor:
-    def execute(
-        self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec
-    ) -> CapabilityExecution:
+    def execute(self, packet: FrozenTaskPacket, *, trial: EvalTrialSpec) -> CapabilityExecution:
         return CapabilityExecution(
             predictions={"schemaVersion": "not-a-prediction"},
-            telemetry=ExecutionTelemetry.completed(
-                schema_attempts=2, first_schema_success=False
-            ),
+            telemetry=ExecutionTelemetry.completed(schema_attempts=2, first_schema_success=False),
         )
 
 
@@ -1028,10 +967,7 @@ def test_schema_failures_are_scored_as_misses_and_report_retry_telemetry() -> No
         for trial in result["trials"]
         for task in trial["tasks"]
     )
-    assert all(
-        trial["score"]["metrics"]["discovery_recall"] == 0
-        for trial in result["trials"]
-    )
+    assert all(trial["score"]["metrics"]["discovery_recall"] == 0 for trial in result["trials"])
     assert "trial-bundle.json" not in material.documents
 
 
@@ -1048,9 +984,7 @@ def test_runner_emits_pre_registered_power_analysis_as_canonical_document() -> N
     )
     spec = replace(_run_spec(_profile()), power_analysis=power)
 
-    material = EvalRunner(core_executor=_CoreExecutor()).run_core(
-        spec, _packet_set(), _gold()
-    )
+    material = EvalRunner(core_executor=_CoreExecutor()).run_core(spec, _packet_set(), _gold())
 
     assert material.documents["power-analysis.json"] == {
         "schemaVersion": "power-analysis-v1",

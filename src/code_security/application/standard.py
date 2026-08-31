@@ -380,9 +380,11 @@ class ScanEngine:
                 policy = getattr(self.discovery_strategy, "policy", None)
                 if request.mode == "deep" and policy is not None:
                     planned_discovery_tasks *= policy.max_discovery_passes
-                candidate_upper_bound = len(ledger.candidates) + (
-                    planned_discovery_tasks * CANDIDATE_SET_MAX_ITEMS
-                ) + sum(pack.max_candidate_proposals for pack in packs)
+                candidate_upper_bound = (
+                    len(ledger.candidates)
+                    + (planned_discovery_tasks * CANDIDATE_SET_MAX_ITEMS)
+                    + sum(pack.max_candidate_proposals for pack in packs)
+                )
                 if ledger.max_candidates is not None:
                     candidate_upper_bound = min(
                         ledger.max_candidates,
@@ -745,12 +747,10 @@ def _control_capacity_request(
         for phase in logical_calls
     }
     model_calls = sum(
-        logical_calls[phase] * capacities[phase].model_calls_per_task
-        for phase in logical_calls
+        logical_calls[phase] * capacities[phase].model_calls_per_task for phase in logical_calls
     )
     agent_tasks = sum(
-        logical_calls[phase] * capacities[phase].agent_tasks_per_task
-        for phase in logical_calls
+        logical_calls[phase] * capacities[phase].agent_tasks_per_task for phase in logical_calls
     )
     estimated_input_tokens = sum(
         logical_calls[phase] * capacities[phase].estimated_input_tokens_per_task

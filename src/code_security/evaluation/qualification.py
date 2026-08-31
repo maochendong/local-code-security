@@ -24,16 +24,12 @@ _IDENTITIES: Final = {
         "model-capability-core",
         "core",
         "structured-model",
-    ): frozenset(
-        {"discovery", "control_assessment", "validation", "attack_path"}
-    ),
+    ): frozenset({"discovery", "control_assessment", "validation", "attack_path"}),
     (
         "model-capability-agentic",
         "agentic",
         "local-agent-jsonl",
-    ): frozenset(
-        {"discovery", "control_assessment", "validation", "attack_path"}
-    ),
+    ): frozenset({"discovery", "control_assessment", "validation", "attack_path"}),
 }
 _REQUIRED_METRICS: Final = {
     "discovery": (
@@ -69,13 +65,10 @@ class BaselineState:
             raise ValueError("baseline approval and alias flags must be boolean")
         if self.captured_at.tzinfo is None:
             raise ValueError("baseline captured_at must be timezone-aware")
-        if (
-            self.max_baseline_age_days is not None
-            and (
-                isinstance(self.max_baseline_age_days, bool)
-                or not isinstance(self.max_baseline_age_days, int)
-                or self.max_baseline_age_days < 1
-            )
+        if self.max_baseline_age_days is not None and (
+            isinstance(self.max_baseline_age_days, bool)
+            or not isinstance(self.max_baseline_age_days, int)
+            or self.max_baseline_age_days < 1
         ):
             raise ValueError("max_baseline_age_days must be a positive integer")
         _digest(self.sealed_canary_digest, "sealed_canary_digest")
@@ -179,9 +172,7 @@ def qualify_profile(
     if identity_reasons:
         return _not_evaluable(identity_reasons)
     if candidate_profile.track == "scanner-e2e":
-        return _not_evaluable(
-            ("scanner-e2e uses absolute gates rather than a reference baseline",)
-        )
+        return _not_evaluable(("scanner-e2e uses absolute gates rather than a reference baseline",))
     if candidate_profile.phase != reference_profile.phase:
         return _not_evaluable(("candidate and reference phases differ",))
     required_metrics = _REQUIRED_METRICS[candidate_profile.phase]
@@ -229,9 +220,7 @@ def qualify_profile(
 def _identity_reasons(profile: EvalProfile, label: str) -> tuple[str, ...]:
     phases = _IDENTITIES.get((profile.track, profile.mode, profile.backend))
     if phases is None or profile.phase not in phases:
-        return (
-            f"{label} track/mode/backend/phase combination is not supported",
-        )
+        return (f"{label} track/mode/backend/phase combination is not supported",)
     analyzer = profile.protocol_inputs.get("analyzer")
     if profile.track.startswith("model-capability") and (
         not isinstance(analyzer, dict) or analyzer.get("mode") != "disabled"

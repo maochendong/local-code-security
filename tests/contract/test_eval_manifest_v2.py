@@ -9,8 +9,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 SCHEMA_PATH = (
-    Path(__file__).parents[2]
-    / "src/code_security/resources/schemas/eval-manifest-v2.schema.json"
+    Path(__file__).parents[2] / "src/code_security/resources/schemas/eval-manifest-v2.schema.json"
 )
 
 
@@ -78,9 +77,7 @@ def manifest(*, track: str = "model-capability-core") -> dict[str, Any]:
             "temperature": 0.0,
             "topP": 1.0,
             "reasoningMode": "disabled",
-            "reasoningRequest": {
-                "chat_template_kwargs": {"enable_thinking": False}
-            },
+            "reasoningRequest": {"chat_template_kwargs": {"enable_thinking": False}},
             "structuredOutput": "json_schema",
             "maxSchemaRetries": 2,
             "tokenizerKind": "file",
@@ -131,9 +128,7 @@ def test_manifest_v2_accepts_only_complete_legal_track_documents(track: str) -> 
     assert list(_validator().iter_errors(manifest(track=track))) == []
 
 
-@pytest.mark.parametrize(
-    "track", ("model-capability-core", "model-capability-agentic")
-)
+@pytest.mark.parametrize("track", ("model-capability-core", "model-capability-agentic"))
 def test_manifest_v2_accepts_control_assessment_capability_phase(track: str) -> None:
     value = manifest(track=track)
     value["phase"] = "control_assessment"

@@ -84,9 +84,7 @@ def _claim_at_phase(
     assert lease is not None
     start = STANDARD_PHASE_ORDER.index(ScanPhase.PREFLIGHT)
     end = STANDARD_PHASE_ORDER.index(phase)
-    for offset, (current, requested) in enumerate(
-        pairwise(STANDARD_PHASE_ORDER[start : end + 1])
-    ):
+    for offset, (current, requested) in enumerate(pairwise(STANDARD_PHASE_ORDER[start : end + 1])):
         assert repository.promote_phase(
             scan_id=scan_id,
             lease_id=lease.lease_id,
@@ -141,9 +139,7 @@ def _claim_at_phase(
                         token_count=5,
                         summary="test handler",
                         risk_tags=(),
-                        cache_key_digest=sha256_text(
-                            "\0".join((content_digest, *versions))
-                        ),
+                        cache_key_digest=sha256_text("\0".join((content_digest, *versions))),
                     ),
                 ),
                 now=12.01 + offset,
@@ -161,9 +157,7 @@ def _advance_existing_lease(
     current = repository.get_scan(lease.scan_id).phase
     start = STANDARD_PHASE_ORDER.index(current)
     end = STANDARD_PHASE_ORDER.index(requested_phase)
-    for offset, (expected, requested) in enumerate(
-        pairwise(STANDARD_PHASE_ORDER[start : end + 1])
-    ):
+    for offset, (expected, requested) in enumerate(pairwise(STANDARD_PHASE_ORDER[start : end + 1])):
         assert repository.promote_phase(
             scan_id=lease.scan_id,
             lease_id=lease.lease_id,
@@ -179,9 +173,7 @@ def _profile_entries() -> tuple[ControlProfileEntry, ...]:
         ControlProfileEntry(
             profile_id=profile_id,
             applicable=profile_id == "web-api",
-            source_kind=(
-                "deterministic_signal" if profile_id == "web-api" else "not_detected"
-            ),
+            source_kind=("deterministic_signal" if profile_id == "web-api" else "not_detected"),
             evidence_reference=f"inventory:{profile_id}",
             evidence_digest=sha256_text(profile_id),
         )
@@ -290,8 +282,7 @@ def test_migration_v7_adds_authoritative_control_tables_and_progress(
             "scan_control_assessments",
         } <= tables
         progress_columns = {
-            str(row[1])
-            for row in connection.execute("PRAGMA table_info(scan_progress)").fetchall()
+            str(row[1]) for row in connection.execute("PRAGMA table_info(scan_progress)").fetchall()
         }
         assert {
             "controls_total",
@@ -361,9 +352,7 @@ def test_control_profiles_are_fenced_exact_and_queryable(tmp_path: Path) -> None
         ControlProfileEntry(
             profile_id=profile_id,
             applicable=profile_id == "web-api",
-            source_kind=(
-                "deterministic_signal" if profile_id == "web-api" else "not_detected"
-            ),
+            source_kind=("deterministic_signal" if profile_id == "web-api" else "not_detected"),
             evidence_reference=f"inventory:{profile_id}",
             evidence_digest=sha256_text(profile_id),
         )
@@ -513,9 +502,7 @@ def test_control_observation_and_audit_ids_require_exact_sha256_suffix(
         kind="insufficient",
         accepted=not rejected,
         rejection_reason="unknown_control_id" if rejected else None,
-        rationale=(
-            "rejected_model_observation" if rejected else "Evidence is insufficient."
-        ),
+        rationale=("rejected_model_observation" if rejected else "Evidence is insufficient."),
         locations=(),
         evidence_digest=canonical_sha256([]) if not rejected else "d" * 64,
         task_id="control-pack-1",
@@ -1037,9 +1024,7 @@ def test_scan_ledger_sink_persists_control_snapshots_and_redacted_rejections(
         ControlProfileDecision(
             profile_id=profile_id,
             applicable=profile_id == "web-api",
-            source=(
-                "deterministic_signal" if profile_id == "web-api" else "not_detected"
-            ),
+            source=("deterministic_signal" if profile_id == "web-api" else "not_detected"),
             evidence_reference=f"inventory:{profile_id}",
             evidence_digest=sha256_text(profile_id),
             may_prove_not_applicable=profile_id != "web-api",
@@ -1050,9 +1035,7 @@ def test_scan_ledger_sink_persists_control_snapshots_and_redacted_rejections(
     sink.record_control_profiles(applicability)
     assert len(repository.control_profiles(lease.scan_id)) == len(CONTROL_PROFILES)
 
-    _advance_existing_lease(
-        repository, lease, ScanPhase.DISCOVERY, now=110.0
-    )
+    _advance_existing_lease(repository, lease, ScanPhase.DISCOVERY, now=110.0)
     accepted = ControlObservation(
         observation_id="control-observation:" + sha256_text("insufficient"),
         control_id="AC-003",
@@ -1164,9 +1147,7 @@ def test_completed_rejects_follow_up_and_partial_seal_is_terminal_immutable(
     assessments = tuple(
         ControlAssessmentEntry(
             control_id=control_id,
-            disposition=(
-                "needs_follow_up" if control_id == "AC-003" else "not_applicable"
-            ),
+            disposition=("needs_follow_up" if control_id == "AC-003" else "not_applicable"),
             observation_ids=(),
             candidate_ids=(),
             finding_ids=(),
@@ -1241,9 +1222,7 @@ def test_manual_follow_up_does_not_make_automatic_coverage_partial(
     assessments = tuple(
         ControlAssessmentEntry(
             control_id=control_id,
-            disposition=(
-                "needs_follow_up" if control_id == "AC-007" else "not_applicable"
-            ),
+            disposition=("needs_follow_up" if control_id == "AC-007" else "not_applicable"),
             observation_ids=(),
             candidate_ids=(),
             finding_ids=(),

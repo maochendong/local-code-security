@@ -79,9 +79,7 @@ async def test_file_and_endpoint_tokenizers_cover_all_explicit_result_shapes(
     async def endpoint(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=next(replies))
 
-    config = TokenizerConfig(
-        kind="endpoint", url="http://tokenizer.test/tokenize", model="edge"
-    )
+    config = TokenizerConfig(kind="endpoint", url="http://tokenizer.test/tokenize", model="edge")
     counter = EndpointTokenCounter(
         config,
         max_response_bytes=1024,
@@ -186,9 +184,7 @@ async def test_tokenizer_builder_uses_only_explicit_conservative_fallback(tmp_pa
             max_response_bytes=1024,
         )
     counter = build_token_counter(
-        TokenizerConfig(
-            kind="file", path=missing, sha256="0" * 64, fallback="conservative"
-        ),
+        TokenizerConfig(kind="file", path=missing, sha256="0" * 64, fallback="conservative"),
         max_response_bytes=1024,
     )
     assert isinstance(counter, ConservativeTokenCounter)
@@ -317,9 +313,7 @@ def test_sse_decoder_collects_content_finish_reason_and_usage() -> None:
         "choices": [{"delta": {"content": '"ok"}'}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 4, "completion_tokens": 2},
     }
-    events = (
-        f"data: {json.dumps(first)}\ndata: {json.dumps(second)}\ndata: [DONE]\n"
-    ).encode()
+    events = (f"data: {json.dumps(first)}\ndata: {json.dumps(second)}\ndata: [DONE]\n").encode()
     content, finish, usage = _decode_openai_response(
         200, {"content-type": "text/event-stream"}, events
     )
@@ -328,6 +322,4 @@ def test_sse_decoder_collects_content_finish_reason_and_usage() -> None:
     assert usage.input_tokens == 4
 
     with pytest.raises(ModelHTTPError, match="empty SSE"):
-        _decode_openai_response(
-            200, {"content-type": "text/event-stream"}, b"data: not-json\n"
-        )
+        _decode_openai_response(200, {"content-type": "text/event-stream"}, b"data: not-json\n")

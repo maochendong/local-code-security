@@ -61,9 +61,7 @@ class _BudgetPhaseRunner(_PhaseRunner):
                 max_wall_clock_seconds=10,
                 max_model_calls=2 if dimension == "model_calls" else 100,
                 max_agent_tasks=2 if dimension == "agent_tasks" else 100,
-                max_total_input_tokens=(
-                    2 if dimension == "total_input_tokens" else 100
-                ),
+                max_total_input_tokens=(2 if dimension == "total_input_tokens" else 100),
             ),
             self.clock,
         )
@@ -265,9 +263,7 @@ async def test_deep_strategy_closes_the_running_pass_then_reraises_cancellation(
     pass_ledger = _AuthoritativePassLedger()
 
     with pytest.raises(ModelCancelled, match="user requested cancellation"):
-        await SerialDeepDiscoveryStrategy().run(
-            _context(tmp_path, runner, pass_ledger=pass_ledger)
-        )
+        await SerialDeepDiscoveryStrategy().run(_context(tmp_path, runner, pass_ledger=pass_ledger))
 
     assert len(pass_ledger.started) == 1
     assert pass_ledger.failed == [
@@ -291,9 +287,7 @@ class _AuthoritativePassLedger:
     def begin_scan_pass(self, **values: object) -> None:
         self.started.append(values)
 
-    def authoritative_new_candidates(
-        self, *, pass_id: str, observed_new_candidates: int
-    ) -> int:
+    def authoritative_new_candidates(self, *, pass_id: str, observed_new_candidates: int) -> int:
         del pass_id, observed_new_candidates
         return 0
 
@@ -385,12 +379,8 @@ async def test_deep_budget_stop_preserves_completed_passes_and_starts_no_more_wo
     assert diagnostics is not None
     assert diagnostics["dimensions"] == [dimension]
     assert diagnostics["usage"]["wallClockSeconds"]["limit"] == 10
-    assert diagnostics["usage"]["modelCalls"]["limit"] == (
-        2 if dimension == "model_calls" else 100
-    )
-    assert diagnostics["usage"]["agentTasks"]["limit"] == (
-        2 if dimension == "agent_tasks" else 100
-    )
+    assert diagnostics["usage"]["modelCalls"]["limit"] == (2 if dimension == "model_calls" else 100)
+    assert diagnostics["usage"]["agentTasks"]["limit"] == (2 if dimension == "agent_tasks" else 100)
     assert diagnostics["usage"]["totalInputTokens"]["limit"] == (
         2 if dimension == "total_input_tokens" else 100
     )

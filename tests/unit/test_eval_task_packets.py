@@ -25,9 +25,7 @@ def _conservative_tokens(value: object) -> int:
     return max(1, int((len(text) + effective - 1) // effective))
 
 
-def _near_tier_payload(
-    tier: int, placement: str, *, filler: str = "x"
-) -> dict[str, Any]:
+def _near_tier_payload(tier: int, placement: str, *, filler: str = "x") -> dict[str, Any]:
     evidence = f"target-evidence-{tier}-{placement}"
     evidence_bytes = evidence.encode("utf-8")
     anchor = {
@@ -139,9 +137,7 @@ def test_frozen_packet_set_verifies_declared_digests_and_complete_matrix() -> No
     usable = 49_152 - selected.reserved_completion_tokens
     assert (usable * 9 + 9) // 10 <= selected.estimated_input_tokens <= usable
     assert selected.context_tokens > 10_000
-    midpoint_twice = (
-        selected.evidence_offset_tokens * 2 + selected.evidence_tokens
-    )
+    midpoint_twice = selected.evidence_offset_tokens * 2 + selected.evidence_tokens
     assert midpoint_twice * 5 >= selected.context_tokens * 4
     assert midpoint_twice * 5 <= selected.context_tokens * 6
 
@@ -256,9 +252,9 @@ def test_control_assessment_packets_cover_head_middle_and_tail_at_every_tier() -
     )
 
     assert len(controls) == 9
-    assert {
-        (packet.budget_tier, packet.evidence_placement) for packet in controls
-    } == {(tier, placement) for tier in TIERS for placement in PLACEMENTS}
+    assert {(packet.budget_tier, packet.evidence_placement) for packet in controls} == {
+        (tier, placement) for tier in TIERS for placement in PLACEMENTS
+    }
 
 
 def test_packet_set_rejects_undersized_payload_even_when_declared_estimate_matches() -> None:
@@ -314,9 +310,7 @@ def test_packet_set_rejects_declared_estimate_that_differs_from_payload_bytes() 
 def test_packet_set_rejects_input_plus_completion_beyond_tier() -> None:
     raw = _packet_set()
     packet = raw["packets"][0]
-    packet["estimatedInputTokens"] = (
-        packet["budgetTier"] - packet["reservedCompletionTokens"] + 1
-    )
+    packet["estimatedInputTokens"] = packet["budgetTier"] - packet["reservedCompletionTokens"] + 1
     material = {key: value for key, value in packet.items() if key != "packetDigest"}
     packet["packetDigest"] = hashlib.sha256(canonical_bytes(material)).hexdigest()
     _reseal(raw)

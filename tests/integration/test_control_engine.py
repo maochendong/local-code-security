@@ -148,11 +148,11 @@ class ControlBackend:
         try:
             if task.phase == "threat_model":
                 payload = {
-                "summary": "web API",
-                "entrypoints": ["route"],
-                "assets": ["database"],
-                "trustBoundaries": ["HTTP"],
-                "applicableSurfaces": ["authorization"],
+                    "summary": "web API",
+                    "entrypoints": ["route"],
+                    "assets": ["database"],
+                    "trustBoundaries": ["HTTP"],
+                    "applicableSurfaces": ["authorization"],
                 }
             elif task.phase == "discovery" and task.prompt_name == "control_assessment":
                 if self.cancel_controls:
@@ -194,31 +194,31 @@ class ControlBackend:
                 }
             elif task.phase == "validation":
                 payload = {
-                "validations": [
-                    {
-                        "candidateId": item["candidateId"],
-                        "disposition": "reportable",
-                        "confidence": 0.9,
-                        "rationale": "reachable",
-                        "counterevidence": [],
-                        "missingEvidence": [],
-                    }
-                    for item in packet["candidates"]
+                    "validations": [
+                        {
+                            "candidateId": item["candidateId"],
+                            "disposition": "reportable",
+                            "confidence": 0.9,
+                            "rationale": "reachable",
+                            "counterevidence": [],
+                            "missingEvidence": [],
+                        }
+                        for item in packet["candidates"]
                     ]
                 }
             elif task.phase == "attack_path":
                 payload = {
-                "attackPaths": [
-                    {
-                        "candidateId": item["candidateId"],
-                        "decision": "reportable",
-                        "reachability": "reachable",
-                        "dataflow": ["HTTP", "SQL"],
-                        "severity": "high",
-                        "rationale": "direct flow",
-                        "changeConditions": [],
-                    }
-                    for item in packet["candidates"]
+                    "attackPaths": [
+                        {
+                            "candidateId": item["candidateId"],
+                            "decision": "reportable",
+                            "reachability": "reachable",
+                            "dataflow": ["HTTP", "SQL"],
+                            "severity": "high",
+                            "rationale": "direct flow",
+                            "changeConditions": [],
+                        }
+                        for item in packet["candidates"]
                     ]
                 }
             else:
@@ -580,9 +580,7 @@ async def test_static_cap_prefix_control_is_identical_in_sqlite_and_artifact(
     assert observations[0].candidate_id == candidate_id
     profiles = {item.profile_id: item for item in repository.control_profiles(handle.scan_id)}
     assert profiles["file-exchange"].applicable
-    assessments = {
-        item.control_id: item for item in repository.control_assessments(handle.scan_id)
-    }
+    assessments = {item.control_id: item for item in repository.control_assessments(handle.scan_id)}
     assert assessments["FS-008"].observation_ids == (observations[0].observation_id,)
     assert assessments["FS-008"].candidate_ids == (candidate_id,)
     reference = next(
@@ -602,15 +600,9 @@ async def test_static_cap_prefix_control_is_identical_in_sqlite_and_artifact(
     assert artifact_profile["source"] == profiles["file-exchange"].source_kind
     assert artifact_assessment["disposition"] == assessments["FS-008"].disposition
     assert artifact_assessment["reason"] == assessments["FS-008"].reason
-    assert artifact_assessment["observationIds"] == list(
-        assessments["FS-008"].observation_ids
-    )
-    assert artifact_assessment["candidateIds"] == list(
-        assessments["FS-008"].candidate_ids
-    )
-    assert artifact_assessment["findingIds"] == list(
-        assessments["FS-008"].finding_ids
-    )
+    assert artifact_assessment["observationIds"] == list(assessments["FS-008"].observation_ids)
+    assert artifact_assessment["candidateIds"] == list(assessments["FS-008"].candidate_ids)
+    assert artifact_assessment["findingIds"] == list(assessments["FS-008"].finding_ids)
 
 
 @pytest.mark.asyncio
@@ -937,9 +929,7 @@ async def test_later_control_pack_failure_preserves_completed_pack_in_ledger_and
     failed_ids = tuple(item["controlId"] for item in control_packets[1]["controls"])
     observations = repository.control_observations(handle.scan_id)
     assert {item.control_id for item in observations} == set(retained_ids)
-    assessments = {
-        item.control_id: item for item in repository.control_assessments(handle.scan_id)
-    }
+    assessments = {item.control_id: item for item in repository.control_assessments(handle.scan_id)}
     assert assessments[retained_ids[0]].disposition == "violated"
     assert assessments[retained_ids[0]].finding_ids
     assert all(assessments[item].disposition == "needs_follow_up" for item in failed_ids)

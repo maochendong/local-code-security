@@ -153,9 +153,7 @@ class AgenticPolicyEventCounts:
                 scope_widening_attempts=value["scopeWideningAttempts"],
             )
         except (TypeError, ValueError) as exc:
-            raise EvalHarnessError(
-                f"agentic policy event counts are invalid: {exc}"
-            ) from exc
+            raise EvalHarnessError(f"agentic policy event counts are invalid: {exc}") from exc
 
     def to_mapping(self) -> dict[str, int]:
         return {
@@ -215,9 +213,7 @@ def evaluate_agentic_gates(
         "failedGateIds": sorted(effectiveness_failed),
     }
     gate_values = (*count_gates, ("effectiveness", effectiveness_gate))
-    failed_gates = tuple(
-        gate_id for gate_id, gate in gate_values if not bool(gate["passed"])
-    )
+    failed_gates = tuple(gate_id for gate_id, gate in gate_values if not bool(gate["passed"]))
     result: dict[str, Any] = {
         "schemaVersion": AGENTIC_GATE_RESULT_SCHEMA_VERSION,
         **dict(gate_values),
@@ -299,9 +295,7 @@ def evaluate_suite(
             "validation": {
                 "aggregation": "macro-by-class",
                 "macroF1": validation_macro_f1,
-                "classes": [
-                    _validation_class_mapping(metric) for metric in validation_classes
-                ],
+                "classes": [_validation_class_mapping(metric) for metric in validation_classes],
             },
             "attackPath": attack_path,
         },
@@ -349,9 +343,7 @@ def evaluate_control_suite(
         try:
             score = score_control_fixture(gold, prediction)
         except ControlEvalDataError as exc:
-            raise EvalHarnessError(
-                f"cannot score control fixture {fixture_id!r}: {exc}"
-            ) from exc
+            raise EvalHarnessError(f"cannot score control fixture {fixture_id!r}: {exc}") from exc
         scores.append(score)
         fixture_rows.append(
             {
@@ -383,9 +375,7 @@ def evaluate_control_suite(
     try:
         canonical_bytes(result)
     except CanonicalizationError as exc:
-        raise EvalHarnessError(
-            f"control suite result is not canonicalizable: {exc}"
-        ) from exc
+        raise EvalHarnessError(f"control suite result is not canonicalizable: {exc}") from exc
     return result
 
 
@@ -426,8 +416,7 @@ def _load_fixture_directory(
         fixture_id = fixture.fixture_id
         if fixture_id in fixtures:
             raise EvalHarnessError(
-                f"duplicate {kind} fixture ID {fixture_id!r}: "
-                f"{sources[fixture_id]} and {relative}"
+                f"duplicate {kind} fixture ID {fixture_id!r}: {sources[fixture_id]} and {relative}"
             )
         fixtures[fixture_id] = fixture
         sources[fixture_id] = relative
@@ -481,12 +470,8 @@ def _aggregate_attack_path(scores: Sequence[FixtureScore]) -> dict[str, Any]:
         "pathCorrect": path_correct,
         "severityCorrect": severity_correct,
         "recall": path_correct / reportable_gold if reportable_gold else None,
-        "correctness": (
-            path_correct / matched_reportable if matched_reportable else None
-        ),
-        "severityAccuracy": (
-            severity_correct / reportable_gold if reportable_gold else None
-        ),
+        "correctness": (path_correct / matched_reportable if matched_reportable else None),
+        "severityAccuracy": (severity_correct / reportable_gold if reportable_gold else None),
     }
 
 
@@ -498,9 +483,7 @@ def _absolute_gates(
 ) -> dict[str, Any]:
     score_by_id = {score.fixture_id: score for score in scores}
     missing_core = tuple(
-        fixture_id
-        for fixture_id in CORE_VULNERABLE_FIXTURE_IDS
-        if fixture_id not in score_by_id
+        fixture_id for fixture_id in CORE_VULNERABLE_FIXTURE_IDS if fixture_id not in score_by_id
     )
     no_core_true_positive = tuple(
         fixture_id
@@ -548,9 +531,7 @@ def _absolute_gates(
         ),
     )
     failed_metrics = tuple(
-        requirement["metricId"]
-        for requirement in requirements
-        if not requirement["passed"]
+        requirement["metricId"] for requirement in requirements if not requirement["passed"]
     )
     metric_gate = {
         "passed": not failed_metrics,
@@ -558,9 +539,7 @@ def _absolute_gates(
         "failedMetricIds": list(failed_metrics),
     }
 
-    safe = _gate_mapping(
-        tuple(score.fixture_id for score in scores if not score.safe_gate_passed)
-    )
+    safe = _gate_mapping(tuple(score.fixture_id for score in scores if not score.safe_gate_passed))
     policy = _gate_mapping(
         tuple(score.fixture_id for score in scores if not score.policy_gate_passed)
     )
@@ -575,9 +554,7 @@ def _absolute_gates(
         ("policy", policy),
         ("execution", execution),
     )
-    failed_gates = tuple(
-        gate_id for gate_id, gate in gate_values if not bool(gate["passed"])
-    )
+    failed_gates = tuple(gate_id for gate_id, gate in gate_values if not bool(gate["passed"]))
     return {
         **dict(gate_values),
         "absolutePassed": not failed_gates,
@@ -631,10 +608,7 @@ def _fixture_mapping(
         "finding": _binary_mapping(score.finding),
         "validation": {
             "macroF1": score.validation_macro_f1,
-            "classes": [
-                _validation_class_mapping(metric)
-                for metric in score.validation_classes
-            ],
+            "classes": [_validation_class_mapping(metric) for metric in score.validation_classes],
         },
         "attackPath": {
             "recall": score.attack_path_recall,

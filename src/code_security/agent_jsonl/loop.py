@@ -74,6 +74,8 @@ _SUBMIT_CORRECTION = (
     "submit_phase_result rejected the payload. Correct it against the task "
     "resultSchema and submit again."
 )
+
+
 @dataclass(frozen=True)
 class AgentSettings:
     base_url: str
@@ -243,9 +245,7 @@ def _run_task(
                 continue
             _send(
                 stdout,
-                AgentToolCall(
-                    call_id=call_id, name=action.name, arguments=action.arguments
-                ),
+                AgentToolCall(call_id=call_id, name=action.name, arguments=action.arguments),
             )
             try:
                 result = _await_tool_result(stdin, call_id)

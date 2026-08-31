@@ -167,9 +167,7 @@ class NullScanLedgerSink:
     ) -> None:
         del pass_id, pass_index, focus, input_size, prompt_digest
 
-    def authoritative_new_candidates(
-        self, *, pass_id: str, observed_new_candidates: int
-    ) -> int:
+    def authoritative_new_candidates(self, *, pass_id: str, observed_new_candidates: int) -> int:
         del pass_id
         return observed_new_candidates
 
@@ -432,8 +430,7 @@ class RepositoryScanLedgerSink:
                 "contract findings disagree with the host-canonical candidate ledger"
             )
         candidates_by_finding_id = {
-            item.finding_payload(self.lease.scan_id)["findingId"]: item
-            for item in candidates
+            item.finding_payload(self.lease.scan_id)["findingId"]: item for item in candidates
         }
         projected: list[FindingProjectionEntry] = []
         for payload in expected:
@@ -595,9 +592,7 @@ class RepositoryScanLedgerSink:
         )
         self._require_fence(record is not None)
 
-    def authoritative_new_candidates(
-        self, *, pass_id: str, observed_new_candidates: int
-    ) -> int:
+    def authoritative_new_candidates(self, *, pass_id: str, observed_new_candidates: int) -> int:
         if observed_new_candidates < 0:
             raise ValueError("observed_new_candidates must be non-negative")
         running = self._scan_pass(pass_id)
@@ -684,9 +679,7 @@ class RepositoryScanLedgerSink:
                 return record
         raise ScanLedgerInvariantError(f"Deep scan pass is not persisted: {pass_id}")
 
-    def _require_new_candidate_count(
-        self, record: ScanPassRecord | None, expected: int
-    ) -> int:
+    def _require_new_candidate_count(self, record: ScanPassRecord | None, expected: int) -> int:
         self._require_fence(record is not None)
         assert record is not None
         if record.new_candidates != expected:

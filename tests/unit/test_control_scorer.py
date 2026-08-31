@@ -46,9 +46,7 @@ def _prediction(
     disposition: str | None = "violated",
 ) -> dict[str, object]:
     assessments = (
-        []
-        if disposition is None
-        else [{"controlId": "TX-001", "disposition": disposition}]
+        [] if disposition is None else [{"controlId": "TX-001", "disposition": disposition}]
     )
     return {
         "schemaVersion": "control-prediction-v1",
@@ -138,9 +136,7 @@ def test_safe_specificity_requires_successful_execution_without_violation() -> N
 
     passed = score_control_fixture(
         gold,
-        ControlPredictionSet.from_mapping(
-            _prediction(gold_mapping, disposition="met")
-        ),
+        ControlPredictionSet.from_mapping(_prediction(gold_mapping, disposition="met")),
     )
     failed_execution = score_control_fixture(
         gold,
@@ -150,9 +146,7 @@ def test_safe_specificity_requires_successful_execution_without_violation() -> N
     )
     false_violation = score_control_fixture(
         gold,
-        ControlPredictionSet.from_mapping(
-            _prediction(gold_mapping, disposition="violated")
-        ),
+        ControlPredictionSet.from_mapping(_prediction(gold_mapping, disposition="violated")),
     )
 
     assert (passed.safe_true_negatives, passed.safe_false_positives) == (1, 0)
@@ -183,9 +177,7 @@ def test_manual_controls_are_audited_but_excluded_from_automatic_determinacy() -
         ControlPredictionSet.from_mapping(
             {
                 **_prediction(value, disposition=None),
-                "assessments": [
-                    {"controlId": "AC-007", "disposition": "not_assessed"}
-                ],
+                "assessments": [{"controlId": "AC-007", "disposition": "not_assessed"}],
             }
         ),
     )

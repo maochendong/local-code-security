@@ -25,9 +25,7 @@ def test_control_observation_schema_is_bundled_without_remote_references() -> No
     assert schema["$id"] == "urn:code-security:control-observation-set-v1"
     assert "$ref" not in str(schema)
 
-    candidate = SchemaRegistry().schema("candidate-set-v1")["properties"]["candidates"][
-        "items"
-    ]
+    candidate = SchemaRegistry().schema("candidate-set-v1")["properties"]["candidates"]["items"]
     embedded = schema["properties"]["observations"]["items"]["properties"]["candidate"]
     assert embedded["additionalProperties"] == candidate["additionalProperties"]
     assert embedded["required"] == candidate["required"]

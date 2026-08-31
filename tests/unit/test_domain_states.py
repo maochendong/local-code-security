@@ -101,11 +101,7 @@ def test_terminal_status_has_priority_over_finding_policy(
 def test_completed_scan_finding_threshold_is_ordered(
     finding: Severity, threshold: Severity
 ) -> None:
-    expected = (
-        ExitCode.POLICY_FINDING
-        if finding.rank >= threshold.rank
-        else ExitCode.SUCCESS
-    )
+    expected = ExitCode.POLICY_FINDING if finding.rank >= threshold.rank else ExitCode.SUCCESS
     assert exit_code_for(ScanStatus.COMPLETED, [finding], threshold) is expected
 
 

@@ -56,9 +56,7 @@ def test_validation_schema_failure_counts_gold_label_as_false_negative() -> None
             ValidationTaskResult(
                 cluster_id="repo-b",
                 gold_counts={"reportable": 0, "suppressed": 1, "deferred": 0},
-                execution=ExecutionTelemetry.failed(
-                    "schema_error", schema_attempts=2
-                ),
+                execution=ExecutionTelemetry.failed("schema_error", schema_attempts=2),
             ),
         )
     )

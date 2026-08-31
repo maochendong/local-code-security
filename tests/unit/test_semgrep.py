@@ -101,9 +101,7 @@ def _write_fake_semgrep(tmp_path: Path, scan_body: str) -> tuple[Path, Path]:
         "    print('1.99.0')\n"
         "    raise SystemExit(0)\n"
         "pathlib.Path(os.environ['FAKE_SEMGREP_ARGS']).write_text("
-        "json.dumps(sys.argv[1:]), encoding='utf-8')\n"
-        + scan_body
-        + "\n",
+        "json.dumps(sys.argv[1:]), encoding='utf-8')\n" + scan_body + "\n",
         encoding="utf-8",
     )
     executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
@@ -197,9 +195,9 @@ def test_bundled_rules_cover_frozen_high_confidence_control_mappings() -> None:
         assert control_id in rules
     assert '$form.get("admin")' in rules
     assert "current_tenant_id" in rules
-    cookie_rule = rules.split(
-        "- id: code-security.python.cookie-missing-security-settings", 1
-    )[1].split("- id: code-security.python.tls-verification-disabled", 1)[0]
+    cookie_rule = rules.split("- id: code-security.python.cookie-missing-security-settings", 1)[
+        1
+    ].split("- id: code-security.python.tls-verification-disabled", 1)[0]
     assert "pattern-either:" in cookie_rule
     assert cookie_rule.count("- patterns:") == 3
     assert cookie_rule.count("pattern-not:") == 3
@@ -222,8 +220,7 @@ def test_bundled_rule_control_ids_are_known_automatic_catalog_controls() -> None
     assert mapped
     assert mapped <= set(catalog.by_id)
     assert all(
-        catalog.by_id[control_id].assessment_mode
-        is not ControlAssessmentMode.MANUAL_EVIDENCE
+        catalog.by_id[control_id].assessment_mode is not ControlAssessmentMode.MANUAL_EVIDENCE
         for control_id in mapped
     )
 

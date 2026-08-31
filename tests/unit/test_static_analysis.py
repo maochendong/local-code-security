@@ -22,9 +22,7 @@ from code_security.application.static_analysis import (
 from code_security.domain import IdentityStrength
 
 
-def _match(
-    *, complete_metadata: bool = True, control_ids: tuple[str, ...] = ()
-) -> SemgrepMatch:
+def _match(*, complete_metadata: bool = True, control_ids: tuple[str, ...] = ()) -> SemgrepMatch:
     digest = "a" * 64
     metadata = SemgrepSecurityMetadata(
         family_id="sql-injection",
@@ -111,8 +109,7 @@ def test_semgrep_control_ids_create_violation_observations_not_final_disposition
         "AC-004",
     )
     assert all(
-        item.kind is ControlObservationKind.VIOLATION
-        for item in result.control_observations
+        item.kind is ControlObservationKind.VIOLATION for item in result.control_observations
     )
     assert all(
         item.candidate_id == ledger.candidates[0].candidate_id

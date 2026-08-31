@@ -264,9 +264,7 @@ async def test_partial_before_validation_persists_host_deferred_candidate(
         semgrep=_Semgrep(),
         now=lambda: datetime(2026, 8, 29, tzinfo=UTC),
         phase_observer=promoter,
-        ledger_sink=RepositoryScanLedgerSink(
-            repository, lease, wall_clock=lambda: promoter.now
-        ),
+        ledger_sink=RepositoryScanLedgerSink(repository, lease, wall_clock=lambda: promoter.now),
     )
 
     outcome = await engine.run(

@@ -66,9 +66,25 @@ CLI 首先输出 `scanId`，随后阻塞至封存或显式终止。制品位于�
 scan-manifest.json
 findings.json
 coverage.json
+control-coverage.json
 report.md
 exports/results.sarif
 ```
+
+## 安全控制覆盖
+
+漏洞覆盖与安全控制覆盖是两条独立的审计链：`coverage.json` 仍只描述既有十三个漏洞
+风险面；新扫描另以 `control-coverage.json` 记录控制目录、适用性、证据和最终 disposition。
+自动评估的 profiles 为 `web-api`、`browser-session`、`file-exchange`、`data-privacy`、
+`transport-security` 与 `access-control`。`mobile-client`、高风险交易、职责分离/离职和
+服务间不可抵赖要求在 v0.1 使用 `manual_evidence`，没有外部证据时会显示为
+`not_assessed`，但不会使自动覆盖不完整。
+
+可在 `[controls]` 中显式启用或禁用 profile；禁用操作会记录在 recipe 与制品中。自动控制
+出现 `needs_follow_up` 时，扫描封存为 `completed_partial` 并以退出码 `2` 返回；它绝不等同
+于通过或“未发现漏洞”。控制进度字段为 `controlsTotal`、`controlsAssessed`、
+`controlsViolated` 和 `controlsFollowUp`。控制目录、提示词和 Schema 都是随 wheel 分发、
+参与执行配方 digest 的受信任资源；截图来源不随软件包分发。
 
 跨进程查看或取消：
 
@@ -106,6 +122,12 @@ Finding occurrence 投影；只有二者精确一致时才返回明确标记为�
 
 模型内容和仓库内容都按不可信数据处理。扫描器不自动下载 tokenizer，不把源码、原始 Prompt、
 原始模型响应或密钥写入 SQLite；未配置 fallback 时也不会自动切换模型后端。
+
+控制效果的 25-cell 资格矩阵与 49 个 sealed evidence bundles 只能产生诊断结果：本地、
+external-JSONL、Fake 和 conformance runner 的 aggregate receipt 固定为
+`status=not_evaluable`、`authorizes=false`，并用 `provisionalOutcome` 表示本地门槛结果。
+`benchmark_qualified` 在 v0.1 始终因 `qualification_issuer_unavailable` 被拒绝；旧的本地
+receipt 也不会被追认。
 
 评测命令、sealed bundle 生命周期和当前外部门禁见
 [`docs/qualification/README.md`](docs/qualification/README.md)。安装后的三个入口为

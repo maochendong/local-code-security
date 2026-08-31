@@ -14,9 +14,7 @@ SHA256_HEX_LENGTH = 64
 REDACTED = "[REDACTED]"
 
 _SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
-_AUTHORIZATION_PATTERN = re.compile(
-    r"(?i)(\bauthorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+"
-)
+_AUTHORIZATION_PATTERN = re.compile(r"(?i)(\bauthorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+")
 _BEARER_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
 _NAMED_SECRET_PATTERN = re.compile(
     r"(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)"

@@ -171,9 +171,7 @@ class AgentToolset:
 
     def _get_symbol_context(self, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
         tool = "get_symbol_context"
-        _check_keys(
-            arguments, tool=tool, required={"path"}, allowed={"path", "symbol", "line"}
-        )
+        _check_keys(arguments, tool=tool, required={"path"}, allowed={"path", "symbol", "line"})
         relative = self._agent_path(arguments, tool)
         symbol = arguments.get("symbol")
         if symbol is not None and (not isinstance(symbol, str) or not symbol):

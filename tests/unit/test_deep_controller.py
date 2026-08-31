@@ -69,9 +69,7 @@ def test_new_candidate_resets_no_new_and_success_resets_errors() -> None:
 
 
 def test_consecutive_errors_stop_without_counting_as_no_new() -> None:
-    controller = DeepPassController(
-        DeepScanPolicy(stop_after_consecutive_errors=2)
-    )
+    controller = DeepPassController(DeepScanPolicy(stop_after_consecutive_errors=2))
 
     first = _start(controller)
     controller.complete(first, new_candidates=0)
@@ -196,9 +194,7 @@ def test_fixed_focuses_are_declared_in_the_bundled_taxonomy() -> None:
     resource = files("code_security").joinpath("resources", "taxonomy", "v1.json")
     taxonomy = json.loads(resource.read_text(encoding="utf-8"))
 
-    declared = {
-        item["id"]: tuple(item["surfaceIds"]) for item in taxonomy["deepFocuses"]
-    }
+    declared = {item["id"]: tuple(item["surfaceIds"]) for item in taxonomy["deepFocuses"]}
     assert declared == {
         focus.focus_id: tuple(surface.value for surface in focus.surface_ids)
         for focus in FIXED_DEEP_FOCUSES

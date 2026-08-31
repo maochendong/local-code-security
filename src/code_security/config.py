@@ -842,8 +842,7 @@ def _validate_app_config(config: AppConfig) -> None:
     ]
     if qualified_models:
         raise ConfigError(
-            "qualification_issuer_unavailable: v0.1 cannot authorize "
-            "benchmark_qualified models"
+            "qualification_issuer_unavailable: v0.1 cannot authorize benchmark_qualified models"
         )
     _ = config.model
     config.controls.validate()

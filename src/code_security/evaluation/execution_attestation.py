@@ -180,7 +180,7 @@ class AuthorityPaths:
 
 
 @dataclass(frozen=True, slots=True)
-class PrivateExecutionAuthority:
+class PrivateExecutionAuthority:  # pragma: no cover - v0.1 authoring disabled
     """A signing authority whose raw private key is intentionally not exposed."""
 
     _private_key: Ed25519PrivateKey = field(repr=False, compare=False)
@@ -219,7 +219,7 @@ class VerifiedExecutionLifecycle:
 
 
 @dataclass(frozen=True, slots=True)
-class ExecutionPermitLedger:
+class ExecutionPermitLedger:  # pragma: no cover - v0.1 authoring disabled
     root: Path
 
     @classmethod
@@ -229,9 +229,7 @@ class ExecutionPermitLedger:
         try:
             os.mkdir(absolute, 0o700)
         except OSError as exc:
-            raise ExecutionAttestationError(
-                "execution permit ledger could not be created"
-            ) from exc
+            raise ExecutionAttestationError("execution permit ledger could not be created") from exc
         return cls(absolute)
 
     @classmethod
@@ -273,7 +271,7 @@ class ExecutionPermitLedger:
 
 
 @dataclass(slots=True)
-class IssuedExecutionPermit:
+class IssuedExecutionPermit:  # pragma: no cover - v0.1 authoring disabled
     """One in-memory lifecycle signer delegated by an installation permit."""
 
     permit: Mapping[str, Any]
@@ -335,9 +333,7 @@ class IssuedExecutionPermit:
             "sequence": sequence,
             "taskId": _digest(task_id, "execution lifecycle task ID"),
             "anchorId": _digest(anchor_id, "execution lifecycle anchor ID"),
-            "taskBindingDigest": _digest(
-                task_binding_digest, "execution lifecycle task binding"
-            ),
+            "taskBindingDigest": _digest(task_binding_digest, "execution lifecycle task binding"),
             "trialDigest": _digest(trial_digest, "execution lifecycle trial"),
             "invocationBindingDigest": invocation_binding,
             "requestDigest": _digest(request_digest, "execution lifecycle request"),
@@ -345,24 +341,16 @@ class IssuedExecutionPermit:
             "normalizedResultDigest": _digest(
                 normalized_result_digest, "execution lifecycle normalized result"
             ),
-            "telemetryDigest": _digest(
-                telemetry_digest, "execution lifecycle telemetry"
-            ),
-            "stageBeforeDigest": _digest(
-                stage_before_digest, "execution lifecycle stage before"
-            ),
-            "stageAfterDigest": _digest(
-                stage_after_digest, "execution lifecycle stage after"
-            ),
+            "telemetryDigest": _digest(telemetry_digest, "execution lifecycle telemetry"),
+            "stageBeforeDigest": _digest(stage_before_digest, "execution lifecycle stage before"),
+            "stageAfterDigest": _digest(stage_after_digest, "execution lifecycle stage after"),
             "sandboxProofDigest": _digest(
                 sandbox_proof_digest, "execution lifecycle sandbox proof"
             ),
             "processStartDigest": _digest(
                 process_start_digest, "execution lifecycle process start"
             ),
-            "processExitDigest": _digest(
-                process_exit_digest, "execution lifecycle process exit"
-            ),
+            "processExitDigest": _digest(process_exit_digest, "execution lifecycle process exit"),
             "status": status,
         }
         signed = _sign_lifecycle(material, self._private_key)
@@ -389,9 +377,7 @@ class IssuedExecutionPermit:
                 "recordCount": len(self._records),
                 "recordsDigest": _json_digest(self._records, "execution lifecycle records"),
                 "expectedTaskBindings": list(expected),
-                "finalStageDigest": _digest(
-                    final_stage_digest, "execution lifecycle final stage"
-                ),
+                "finalStageDigest": _digest(final_stage_digest, "execution lifecycle final stage"),
                 "unfinishedCalls": 0,
                 "cleanup": "single-process-reaped-v1",
             },
@@ -406,7 +392,10 @@ class IssuedExecutionPermit:
         }
 
 
-def launch_authorizing_host(
+# The following launch/delegation functions are retained only to inspect old
+# artifacts.  Every v0.1 CLI entrypoint that could call them is rejected before
+# passphrase or file I/O; lifecycle verification remains covered below.
+def launch_authorizing_host(  # pragma: no cover - v0.1 authoring disabled
     issued: IssuedExecutionPermit,
     *,
     official_host: Path,
@@ -418,9 +407,7 @@ def launch_authorizing_host(
     if issued._private_key is None or issued._finished:
         raise ExecutionAttestationError("execution lifecycle key was already transferred")
     if any(
-        not isinstance(argument, str)
-        or "\x00" in argument
-        or argument == "--lifecycle-fd"
+        not isinstance(argument, str) or "\x00" in argument or argument == "--lifecycle-fd"
         for argument in host_arguments
     ):
         raise ExecutionAttestationError("official host arguments are invalid")
@@ -428,9 +415,10 @@ def launch_authorizing_host(
     if not isinstance(statement, Mapping):
         raise ExecutionAttestationError("execution permit statement is malformed")
     host_digest, host_size = _official_host_identity(official_host)
-    if statement.get("officialHostDigest") != host_digest or statement.get(
-        "officialHostSize"
-    ) != host_size:
+    if (
+        statement.get("officialHostDigest") != host_digest
+        or statement.get("officialHostSize") != host_size
+    ):
         raise ExecutionAttestationError("official evaluation host does not match permit")
     private_bytes = bytearray(
         issued._private_key.private_bytes(
@@ -475,7 +463,7 @@ def launch_authorizing_host(
                 os.close(write_fd)
 
 
-def exec_authorizing_host(
+def exec_authorizing_host(  # pragma: no cover - v0.1 authoring disabled
     issued: IssuedExecutionPermit,
     *,
     official_host: Path,
@@ -491,9 +479,7 @@ def exec_authorizing_host(
     if issued._private_key is None or issued._finished:
         raise ExecutionAttestationError("execution lifecycle key was already transferred")
     if any(
-        not isinstance(argument, str)
-        or "\x00" in argument
-        or argument == "--lifecycle-fd"
+        not isinstance(argument, str) or "\x00" in argument or argument == "--lifecycle-fd"
         for argument in host_arguments
     ):
         raise ExecutionAttestationError("official host arguments are invalid")
@@ -502,9 +488,10 @@ def exec_authorizing_host(
         raise ExecutionAttestationError("execution permit statement is malformed")
     absolute_host = Path(official_host).expanduser().absolute()
     host_digest, host_size = _official_host_identity(absolute_host)
-    if statement.get("officialHostDigest") != host_digest or statement.get(
-        "officialHostSize"
-    ) != host_size:
+    if (
+        statement.get("officialHostDigest") != host_digest
+        or statement.get("officialHostSize") != host_size
+    ):
         raise ExecutionAttestationError("official evaluation host does not match permit")
     private_bytes = bytearray(
         issued._private_key.private_bytes(
@@ -551,7 +538,7 @@ def exec_authorizing_host(
                 os.close(write_fd)
 
 
-def consume_lifecycle_key_fd(
+def consume_lifecycle_key_fd(  # pragma: no cover - v0.1 authoring disabled
     descriptor: int,
     permit: Mapping[str, Any],
     authority: TrustedExecutionAuthority,
@@ -613,7 +600,7 @@ def load_execution_permit(path: Path) -> Mapping[str, Any]:
     return value
 
 
-def issue_execution_permit(
+def issue_execution_permit(  # pragma: no cover - v0.1 authoring disabled
     authority: PrivateExecutionAuthority,
     *,
     official_host: Path,
@@ -663,9 +650,7 @@ def execution_invocation_binding(task_binding_digest: str, trial_digest: str) ->
 
     return _json_digest(
         {
-            "taskBindingDigest": _digest(
-                task_binding_digest, "execution invocation task binding"
-            ),
+            "taskBindingDigest": _digest(task_binding_digest, "execution invocation task binding"),
             "trialDigest": _digest(trial_digest, "execution invocation trial"),
         },
         "execution invocation binding",
@@ -681,16 +666,22 @@ def verify_execution_lifecycle(
 ) -> VerifiedExecutionLifecycle:
     """Verify an authority permit and every ephemeral ordered lifecycle signature."""
 
-    if set(value) != {"schemaVersion", "permit", "records", "receipt"} or value.get(
-        "schemaVersion"
-    ) != "execution-lifecycle-v1":
+    if (
+        set(value) != {"schemaVersion", "permit", "records", "receipt"}
+        or value.get("schemaVersion") != "execution-lifecycle-v1"
+    ):
         raise ExecutionAttestationError("execution lifecycle is malformed")
     raw_permit = value.get("permit")
-    if not isinstance(raw_permit, Mapping) or set(raw_permit) != {
-        "schemaVersion",
-        "permitId",
-        "statement",
-    } or raw_permit.get("schemaVersion") != "execution-permit-envelope-v1":
+    if (
+        not isinstance(raw_permit, Mapping)
+        or set(raw_permit)
+        != {
+            "schemaVersion",
+            "permitId",
+            "statement",
+        }
+        or raw_permit.get("schemaVersion") != "execution-permit-envelope-v1"
+    ):
         raise ExecutionAttestationError("execution lifecycle permit is malformed")
     permit_id = _digest(raw_permit.get("permitId"), "execution lifecycle permit ID")
     statement = raw_permit.get("statement")
@@ -745,8 +736,7 @@ def verify_execution_lifecycle(
         receipt.get("schemaVersion") != "execution-lifecycle-receipt-v1"
         or receipt.get("permitId") != permit_id
         or receipt.get("recordCount") != len(records)
-        or receipt.get("recordsDigest")
-        != _json_digest(records, "execution lifecycle records")
+        or receipt.get("recordsDigest") != _json_digest(records, "execution lifecycle records")
         or receipt.get("expectedTaskBindings") != expected_tasks
         or receipt.get("unfinishedCalls") != 0
         or receipt.get("cleanup") != "single-process-reaped-v1"
@@ -833,7 +823,7 @@ def initialize_authority(
     )
 
 
-def load_private_authority(
+def load_private_authority(  # pragma: no cover - v0.1 authoring disabled
     path: Path,
     passphrase_source: PassphraseSource,
 ) -> PrivateExecutionAuthority:
@@ -891,7 +881,7 @@ def load_trusted_authority(
     )
 
 
-def sign_execution_statement(
+def sign_execution_statement(  # pragma: no cover - v0.1 authoring disabled
     statement: Mapping[str, Any],
     authority: PrivateExecutionAuthority,
 ) -> dict[str, object]:
@@ -956,9 +946,7 @@ def _permit_binding(value: object) -> dict[str, object]:
     tasks = value.get("expectedTaskBindings")
     if not isinstance(tasks, Sequence) or isinstance(tasks, (str, bytes)) or not tasks:
         raise ExecutionAttestationError("execution permit expected tasks are malformed")
-    normalized_tasks = [
-        _digest(item, "execution permit expected task binding") for item in tasks
-    ]
+    normalized_tasks = [_digest(item, "execution permit expected task binding") for item in tasks]
     if len(normalized_tasks) != len(set(normalized_tasks)):
         raise ExecutionAttestationError("execution permit expected tasks contain duplicates")
     normalized["expectedTaskBindings"] = normalized_tasks
@@ -1048,10 +1036,15 @@ def _verify_lifecycle_signature(
     public_key: Ed25519PublicKey,
 ) -> dict[str, object]:
     raw_signature = value.get("signature")
-    if not isinstance(raw_signature, Mapping) or set(raw_signature) != {
-        "algorithm",
-        "value",
-    } or raw_signature.get("algorithm") != "Ed25519":
+    if (
+        not isinstance(raw_signature, Mapping)
+        or set(raw_signature)
+        != {
+            "algorithm",
+            "value",
+        }
+        or raw_signature.get("algorithm") != "Ed25519"
+    ):
         raise ExecutionAttestationError("execution lifecycle signature is malformed")
     encoded = raw_signature.get("value")
     if not isinstance(encoded, str):
@@ -1083,9 +1076,10 @@ def _lifecycle_public_key(permit: Mapping[str, object]) -> Ed25519PublicKey:
         content = b64decode(encoded, validate=True)
     except (TypeError, ValueError) as exc:
         raise ExecutionAttestationError("execution lifecycle public key is malformed") from exc
-    if len(content) != _RAW_KEY_BYTES or permit.get(
-        "lifecyclePublicKeyDigest"
-    ) != hashlib.sha256(content).hexdigest():
+    if (
+        len(content) != _RAW_KEY_BYTES
+        or permit.get("lifecyclePublicKeyDigest") != hashlib.sha256(content).hexdigest()
+    ):
         raise ExecutionAttestationError("execution lifecycle public key digest mismatch")
     try:
         return Ed25519PublicKey.from_public_bytes(content)
@@ -1142,9 +1136,8 @@ def _write_key(
     *,
     exact_size: int | None = _RAW_KEY_BYTES,
 ) -> None:
-    if (
-        (exact_size is not None and len(content) != exact_size)
-        or (exact_size is None and not 0 < len(content) <= _MAX_ENCRYPTED_PRIVATE_KEY_BYTES)
+    if (exact_size is not None and len(content) != exact_size) or (
+        exact_size is None and not 0 < len(content) <= _MAX_ENCRYPTED_PRIVATE_KEY_BYTES
     ):
         raise ExecutionAttestationError("generated authority key has an invalid size")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
@@ -1161,10 +1154,7 @@ def _write_key(
             not stat.S_ISREG(metadata.st_mode)
             or metadata.st_nlink != 1
             or (exact_size is not None and metadata.st_size != exact_size)
-            or (
-                exact_size is None
-                and not 0 < metadata.st_size <= _MAX_ENCRYPTED_PRIVATE_KEY_BYTES
-            )
+            or (exact_size is None and not 0 < metadata.st_size <= _MAX_ENCRYPTED_PRIVATE_KEY_BYTES)
             or stat.S_IMODE(metadata.st_mode) != mode
         ):
             raise ExecutionAttestationError("generated authority key is unsafe")

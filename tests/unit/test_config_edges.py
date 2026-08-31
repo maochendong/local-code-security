@@ -196,9 +196,7 @@ def test_candidate_and_agent_model_call_caps_are_public_and_bounded() -> None:
     assert config.public_recipe()["agents"]["reference"]["max_model_calls_per_task"] == 8
 
     with pytest.raises(ConfigError, match="max_candidates_per_scan"):
-        _validate_app_config(
-            _app(security=SecurityConfig(max_candidates_per_scan=101))
-        )
+        _validate_app_config(_app(security=SecurityConfig(max_candidates_per_scan=101)))
     with pytest.raises(ConfigError, match="max_model_calls_per_task"):
         replace(agent, max_model_calls_per_task=0).validate()
 
@@ -212,15 +210,13 @@ def test_default_state_dir_obeys_xdg_then_home(
 
     monkeypatch.delenv("XDG_STATE_HOME")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    assert default_state_dir() == (
-        tmp_path / "home" / ".local" / "state" / "code-security"
-    ).resolve()
+    assert (
+        default_state_dir() == (tmp_path / "home" / ".local" / "state" / "code-security").resolve()
+    )
 
 
 @pytest.mark.parametrize("contents", ("broken = [", "selected_model = 'local'"))
-def test_load_config_reports_unreadable_or_incomplete_toml(
-    tmp_path: Path, contents: str
-) -> None:
+def test_load_config_reports_unreadable_or_incomplete_toml(tmp_path: Path, contents: str) -> None:
     path = tmp_path / "config.toml"
     path.write_text(contents, encoding="utf-8")
     with pytest.raises(ConfigError):
@@ -235,7 +231,7 @@ def test_load_config_accepts_nested_limits_and_allowlisted_endpoint(tmp_path: Pa
     rules_path = tmp_path / "rules"
     path.write_text(
         f"""
-state_dir = "{tmp_path / 'state'}"
+state_dir = "{tmp_path / "state"}"
 selected_model = "local"
 
 [scheduler]
