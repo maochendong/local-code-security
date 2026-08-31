@@ -224,6 +224,13 @@ class ModelProfile:
         return profile
 
     def validate(self) -> None:
+        if self.qualification not in {"experimental", "compatible", "benchmark_qualified"}:
+            raise ConfigError(f"models.{self.name}.qualification is invalid")
+        if self.qualification == "benchmark_qualified":
+            raise ConfigError(
+                "qualification_issuer_unavailable: v0.1 cannot authorize "
+                f"models.{self.name} as benchmark_qualified"
+            )
         _validate_http_url(self.base_url, f"models.{self.name}.base_url")
         if not self.model:
             raise ConfigError(f"models.{self.name}.model is required")
@@ -252,14 +259,7 @@ class ModelProfile:
             )
         if not 0 <= self.max_schema_retries <= 2:
             raise ConfigError(f"models.{self.name}.max_schema_retries must be between 0 and 2")
-        if self.qualification not in {"experimental", "compatible", "benchmark_qualified"}:
-            raise ConfigError(f"models.{self.name}.qualification is invalid")
-        if self.qualification == "benchmark_qualified":
-            raise ConfigError(
-                "qualification_issuer_unavailable: v0.1 cannot authorize "
-                f"models.{self.name} as benchmark_qualified"
-            )
-        elif self.qualification_bundle is not None:
+        if self.qualification_bundle is not None:
             raise ConfigError(
                 f"models.{self.name}.qualification_bundle is only valid with benchmark_qualified"
             )
@@ -830,18 +830,17 @@ def _parse_execution_backend(value: str, label: str) -> tuple[str, str]:
 
 
 def _validate_app_config(config: AppConfig) -> None:
-    _ = config.model
     qualified_models = [
         profile
         for profile in config.models.values()
         if profile.qualification == "benchmark_qualified"
     ]
-    if qualified_models and config.qualification_authority is None:
-        raise ConfigError("[qualification_authority] is required for benchmark_qualified models")
-    if config.qualification_authority is not None:
-        trusted_authority = config.qualification_authority.trusted_authority()
-        for profile in qualified_models:
-            _validate_model_qualification(profile, trusted_authority)
+    if qualified_models:
+        raise ConfigError(
+            "qualification_issuer_unavailable: v0.1 cannot authorize "
+            "benchmark_qualified models"
+        )
+    _ = config.model
     config.controls.validate()
     config.mcp.validate()
     if config.scheduler.max_active_scans < 1 or config.scheduler.per_target_limit < 1:

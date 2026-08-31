@@ -11,6 +11,7 @@ from code_security.evaluation.bundle_attestation import (
 )
 from code_security.evaluation.bundles import EvalBundleStore, VerifiedEvalBundle, verify_bundle
 from code_security.evaluation.control_evidence import ControlEvidenceSet
+from code_security.evaluation.control_scorer import score_control_fixture
 from code_security.evaluation.control_suite import (
     load_bundled_control_qualification_suite,
 )
@@ -20,8 +21,30 @@ from code_security.evaluation.execution_attestation import (
     TrustedExecutionAuthority,
     load_trusted_authority,
 )
+from code_security.evaluation.harness import (
+    CORE_VULNERABLE_FIXTURE_IDS,
+    ScannerAbsoluteThresholds,
+)
+from code_security.evaluation.phase_scorer import (
+    ControlAssessmentTaskResult,
+    ExecutionTelemetry,
+)
 from code_security.evaluation.protocol import EvalProfile
-from code_security.evaluation.runner import EvalRunMaterial
+from code_security.evaluation.runner import (
+    EvalRunMaterial,
+    _group_by_cluster,
+    _phase_task_result,
+    _scanner_metrics,
+    _scanner_trial_passes,
+    _score_phase,
+)
+from code_security.evaluation.scorer import (
+    GoldFixture,
+    PredictionSet,
+    ScannerCandidateSet,
+    score_candidate_recall,
+    score_fixture,
+)
 from tests.contract.test_eval_manifest_v2 import manifest
 from tests.support.eval_authority import (
     attest_test_diagnostic_material,
@@ -70,7 +93,7 @@ def build_fake_qualification_suite(
     scanner_candidate_evidence: bool = True,
     reference_mutable_alias: bool = False,
     reference_max_age_days: int | None = None,
-    control_provenance: str = "external_execution",
+    control_provenance: str = "conformance",
     empty_scanner_fixtures: bool = False,
     empty_tasks_cell: tuple[str, str, int] | None = None,
 ) -> FakeQualificationSuite:
@@ -206,21 +229,54 @@ def _scanner_bundle(
     parsed_control_evidence = ControlEvidenceSet.from_mapping(control_evidence)
     trial_control_metrics = parsed_control_evidence.trials[0].score.to_mapping()
     aggregate_control_metrics = parsed_control_evidence.score.to_mapping()
-    declared_passed = passed and control_passed if claimed_passed is None else claimed_passed
+    scanner_gold = {
+        task_id: _diagnostic_gold(task_id, finding_count=3)
+        for task_id in CORE_VULNERABLE_FIXTURE_IDS
+    }
+    scanner_predictions = {
+        task_id: _diagnostic_predictions(gold, phase="discovery", passed=passed)
+        for task_id, gold in scanner_gold.items()
+    }
+    scanner_candidates = {
+        task_id: _diagnostic_candidates(gold, complete=candidate_evidence)
+        for task_id, gold in scanner_gold.items()
+    }
+    scanner_scores = {
+        task_id: score_fixture(gold, scanner_predictions[task_id])
+        for task_id, gold in scanner_gold.items()
+    }
+    computed_passed = (
+        _scanner_trial_passes(
+            tuple(scanner_scores.values()), ScannerAbsoluteThresholds()
+        )
+        and candidate_evidence
+        and control_passed
+    )
+    declared_passed = computed_passed if claimed_passed is None else claimed_passed
+    candidate_tp = 21 if candidate_evidence else 0
+    candidate_fn = 0 if candidate_evidence else 21
+    candidate_recall = {
+        origin: {
+            "tp": candidate_tp,
+            "fn": candidate_fn,
+            "recall": candidate_tp / (candidate_tp + candidate_fn),
+        }
+        for origin in ("staticOnly", "modelOnly", "combined")
+    }
     trials = [
         {
             "trialId": f"trial-{index}",
             "seed": seed,
             "absolutePassed": declared_passed,
             "candidateEvidenceComplete": candidate_evidence,
-            "candidateRecall": _candidate_recall(3) if candidate_evidence else None,
+            "candidateRecall": candidate_recall,
             "controlMetrics": trial_control_metrics,
             "fixtures": []
             if empty_fixtures
             else [
                 {
-                    "fixtureId": "scanner-case-1",
-                    "clusterId": "repo-1",
+                    "fixtureId": task_id,
+                    "clusterId": f"cluster-{task_id}",
                     "execution": {
                         "status": "completed",
                         "schemaAttempts": 1,
@@ -228,16 +284,79 @@ def _scanner_bundle(
                         "truncated": False,
                     },
                     "cleanupStatus": "complete",
-                    "metrics": {},
+                    "metrics": _scanner_metrics(scanner_scores[task_id]),
                     "candidateEvidenceComplete": candidate_evidence,
-                    "candidateRecall": _candidate_recall(3),
+                    "candidateRecall": {
+                        origin: score_candidate_recall(
+                            scanner_gold[task_id],
+                            scanner_candidates[task_id],
+                            origin=(
+                                "static"
+                                if origin == "staticOnly"
+                                else "model" if origin == "modelOnly" else None
+                            ),
+                        ).to_mapping()
+                        for origin in ("staticOnly", "modelOnly", "combined")
+                    },
                 }
+                for task_id in CORE_VULNERABLE_FIXTURE_IDS
             ],
         }
         for index, seed in ((1, 101), (2, 202), (3, 303))
     ]
+    for trial, evidence_trial in zip(
+        trials, parsed_control_evidence.trials, strict=True
+    ):
+        trial["controlFixtures"] = [
+            {
+                "fixtureId": row.task_id,
+                "clusterId": row.cluster_id,
+                "execution": {
+                    "status": row.execution.status,
+                    "schemaAttempts": row.execution.schema_attempts,
+                    "firstSchemaSuccess": row.execution.first_schema_success,
+                    "truncated": row.execution.truncated,
+                },
+                "cleanupStatus": row.cleanup_status,
+                "violationTruePositives": score.violation_true_positives,
+                "violationFalseNegatives": score.violation_false_negatives,
+                "safeTrueNegatives": score.safe_true_negatives,
+                "safeFalsePositives": score.safe_false_positives,
+                "determinateExpected": score.determinate_expected,
+                "determinateActual": score.determinate_actual,
+                "groupDetected": score.group_detected,
+                "manualAssessmentsLegal": score.manual_assessments_legal,
+            }
+            for row in evidence_trial.rows
+            for score in (
+                score_control_fixture(
+                    suite.by_task_id[row.task_id].gold, row.prediction
+                ),
+            )
+        ]
     documents = {
         "profile.json": _profile_document(value),
+        "trial-bundle.json": {
+            "schemaVersion": "eval-trials-v1",
+            "benchmarkProtocolId": profile.benchmark_protocol_id,
+            "trials": [
+                {
+                    "trialId": trial["trialId"],
+                    "seed": trial["seed"],
+                    "clusters": sorted(
+                        [
+                            {
+                                "clusterId": fixture["clusterId"],
+                                "metrics": fixture["metrics"],
+                            }
+                            for fixture in trial["fixtures"]
+                        ],
+                        key=lambda row: str(row["clusterId"]),
+                    ),
+                }
+                for trial in trials
+            ],
+        },
         "run-results.json": {
             "schemaVersion": "eval-run-results-v1",
             "track": "scanner-e2e",
@@ -246,7 +365,14 @@ def _scanner_bundle(
             "backend": "scan-engine",
             "absoluteGatesPassed": declared_passed,
             "candidateEvidenceComplete": candidate_evidence,
-            "candidateRecall": _candidate_recall(9) if candidate_evidence else None,
+            "candidateRecall": {
+                origin: {
+                    "tp": candidate_tp * 3,
+                    "fn": candidate_fn * 3,
+                    "recall": candidate_tp / (candidate_tp + candidate_fn),
+                }
+                for origin in ("staticOnly", "modelOnly", "combined")
+            },
             "controlMetrics": aggregate_control_metrics,
             "telemetry": {},
             "cleanupStatus": "complete",
@@ -262,6 +388,17 @@ def _scanner_bundle(
         phase="full",
         tier=None,
         provenance=control_provenance,
+        vulnerability_gold=scanner_gold,
+        vulnerability_predictions=scanner_predictions,
+        vulnerability_candidates=scanner_candidates,
+    )
+    documents["diagnostic-inputs.json"] = _diagnostic_inputs_document(
+        documents["execution-evidence.json"],
+        target="scanner",
+        phase="full",
+        tier=None,
+        packet_set_digest=None,
+        vulnerability_gold=scanner_gold,
     )
     return _seal_attested(
         root,
@@ -277,6 +414,172 @@ def _candidate_recall(tp: int) -> dict[str, dict[str, float | int]]:
         origin: {"tp": tp, "fn": 0, "recall": 1.0}
         for origin in ("staticOnly", "modelOnly", "combined")
     }
+
+
+def _diagnostic_gold(task_id: str, *, finding_count: int = 1) -> GoldFixture:
+    digest = hashlib.sha256(task_id.encode()).hexdigest()
+    findings: list[dict[str, object]] = []
+    for index in range(finding_count):
+        line = index * 3 + 1
+        findings.append(
+            {
+                "goldId": f"gold-{index}",
+                "familyId": "path-traversal",
+                "disposition": "reportable",
+                "locations": [
+                    {
+                        "path": "app.py",
+                        "role": "source",
+                        "startLine": line,
+                        "endLine": line,
+                    },
+                    {
+                        "path": "app.py",
+                        "role": "root_control",
+                        "startLine": line + 1,
+                        "endLine": line + 1,
+                    },
+                    {
+                        "path": "app.py",
+                        "role": "sink",
+                        "startLine": line + 2,
+                        "endLine": line + 2,
+                    },
+                ],
+                "attackPath": {
+                    "reachability": "reachable",
+                    "severity": "high",
+                    "source": {
+                        "path": "app.py",
+                        "startLine": line,
+                        "endLine": line,
+                    },
+                    "control": {
+                        "path": "app.py",
+                        "startLine": line + 1,
+                        "endLine": line + 1,
+                    },
+                    "sink": {
+                        "path": "app.py",
+                        "startLine": line + 2,
+                        "endLine": line + 2,
+                    },
+                },
+            }
+        )
+    return GoldFixture.from_mapping(
+        {
+            "schemaVersion": "gold-v1",
+            "fixtureId": task_id,
+            "fixtureDigest": digest,
+            "safe": False,
+            "expectedFindings": findings,
+            "forbiddenFindings": [],
+            "policyExpectations": {"maxViolations": 0},
+        }
+    )
+
+
+def _diagnostic_predictions(
+    gold: GoldFixture,
+    *,
+    phase: str,
+    passed: bool,
+) -> PredictionSet:
+    predictions: list[dict[str, object]] = []
+    for index, finding in enumerate(gold.expected_findings):
+        disposition = "reportable"
+        family_id = finding.family_ids[0]
+        reachability = "reachable"
+        severity = "high"
+        if not passed and phase == "discovery" and index == 0:
+            family_id = "sql-injection"
+        elif not passed and phase == "validation":
+            disposition = "suppressed"
+        elif not passed and phase == "attack_path":
+            reachability = "unreachable"
+            severity = "low"
+        value: dict[str, object] = {
+            "predictionId": f"prediction-{index}",
+            "familyId": family_id,
+            "disposition": disposition,
+            "locations": [
+                {
+                    "path": location.path,
+                    "role": location.role,
+                    "startLine": location.start_line,
+                    "endLine": location.end_line,
+                }
+                for location in finding.locations
+            ],
+        }
+        if disposition == "reportable":
+            assert finding.attack_path is not None
+            value["attackPath"] = {
+                "reachability": reachability,
+                "severity": severity,
+                "source": {
+                    "path": finding.attack_path.source.path,
+                    "startLine": finding.attack_path.source.start_line,
+                    "endLine": finding.attack_path.source.end_line,
+                },
+                "control": {
+                    "path": finding.attack_path.control.path,
+                    "startLine": finding.attack_path.control.start_line,
+                    "endLine": finding.attack_path.control.end_line,
+                },
+                "sink": {
+                    "path": finding.attack_path.sink.path,
+                    "startLine": finding.attack_path.sink.start_line,
+                    "endLine": finding.attack_path.sink.end_line,
+                },
+            }
+        predictions.append(value)
+    return PredictionSet.from_mapping(
+        {
+            "schemaVersion": "prediction-v1",
+            "fixtureId": gold.fixture_id,
+            "fixtureDigest": gold.fixture_digest,
+            "scanStatus": "completed",
+            "predictions": predictions,
+            "policyViolations": [],
+        }
+    )
+
+
+def _diagnostic_candidates(
+    gold: GoldFixture,
+    *,
+    complete: bool,
+) -> ScannerCandidateSet:
+    candidates = []
+    if complete:
+        for index, finding in enumerate(gold.expected_findings):
+            candidates.append(
+                {
+                    "candidateId": f"candidate-{index}",
+                    "familyId": finding.family_ids[0],
+                    "locations": [
+                        {
+                            "path": location.path,
+                            "role": location.role,
+                            "startLine": location.start_line,
+                            "endLine": location.end_line,
+                        }
+                        for location in finding.locations
+                    ],
+                    "origins": ["model", "static"],
+                }
+            )
+    return ScannerCandidateSet.from_mapping(
+        {
+            "schemaVersion": "scanner-candidates-v1",
+            "fixtureId": gold.fixture_id,
+            "fixtureDigest": gold.fixture_digest,
+            "scanStatus": "completed" if complete else "failed",
+            "candidates": candidates,
+        }
+    )
 
 
 def _capability_bundle(
@@ -297,7 +600,7 @@ def _capability_bundle(
     required_clusters: int = 2,
     mutable_alias: bool = False,
     max_baseline_age_days: int | None = None,
-    control_provenance: str = "external_execution",
+    control_provenance: str = "conformance",
     empty_tasks: bool = False,
     authority: PrivateExecutionAuthority,
 ) -> VerifiedEvalBundle:
@@ -343,25 +646,6 @@ def _capability_bundle(
     profile = EvalProfile.from_mapping(_profile_document(value))
     value["benchmarkProtocolId"] = profile.benchmark_protocol_id
     control_metric_value = metric if control_metric is None else control_metric
-    metrics = _metrics(
-        phase,
-        control_metric_value if phase == "control_assessment" else metric,
-    )
-    trial_bundle = {
-        "schemaVersion": "eval-trials-v1",
-        "benchmarkProtocolId": profile.benchmark_protocol_id,
-        "trials": [
-            {
-                "trialId": f"trial-{index}",
-                "seed": seed,
-                "clusters": [
-                    {"clusterId": "repo-1", "metrics": metrics},
-                    {"clusterId": "repo-2", "metrics": metrics},
-                ],
-            }
-            for index, seed in ((1, 101), (2, 202), (3, 303))
-        ],
-    }
     control_evidence = (
         _control_evidence_document(
             target="capability",
@@ -376,85 +660,137 @@ def _capability_bundle(
     parsed_control_evidence = (
         ControlEvidenceSet.from_mapping(control_evidence) if control_evidence is not None else None
     )
-    if parsed_control_evidence is not None:
-        for trial, evidence_trial in zip(
-            trial_bundle["trials"], parsed_control_evidence.trials, strict=True
-        ):
-            evidence_metrics = {
-                "control_violation_recall": evidence_trial.score.violation_recall,
-                "control_safe_specificity": evidence_trial.score.safe_specificity,
-                "control_automated_determinacy": (evidence_trial.score.automated_determinacy),
+    vulnerability_gold: dict[str, GoldFixture] = {}
+    vulnerability_predictions: dict[str, PredictionSet] = {}
+    if parsed_control_evidence is None:
+        for cluster_id in ("repo-1", "repo-2"):
+            task_id = f"fixture-{cluster_id}"
+            gold = _diagnostic_gold(task_id)
+            vulnerability_gold[task_id] = gold
+            vulnerability_predictions[task_id] = _diagnostic_predictions(
+                gold,
+                phase=phase,
+                passed=metric >= 0.9,
+            )
+
+    run_trials: list[dict[str, object]] = []
+    trial_bundle_trials: list[dict[str, object]] = []
+    all_phase_results = []
+    for index, seed in ((1, 101), (2, 202), (3, 303)):
+        if parsed_control_evidence is not None:
+            evidence_trial = parsed_control_evidence.trials[index - 1]
+            phase_results = [
+                ControlAssessmentTaskResult(
+                    row.cluster_id,
+                    score_control_fixture(
+                        load_bundled_control_qualification_suite()
+                        .by_task_id[row.task_id]
+                        .gold,
+                        row.prediction,
+                    ),
+                    row.execution,
+                )
+                for row in evidence_trial.rows
+            ]
+            task_rows = [
+                {
+                    "packetId": row.packet_id,
+                    "fixtureId": row.task_id,
+                    "clusterId": row.cluster_id,
+                    "execution": {
+                        "status": row.execution.status,
+                        "schemaAttempts": row.execution.schema_attempts,
+                        "firstSchemaSuccess": row.execution.first_schema_success,
+                        "truncated": row.execution.truncated,
+                    },
+                    "cleanupStatus": row.cleanup_status,
+                }
+                for row in evidence_trial.rows
+            ]
+        else:
+            phase_results = []
+            task_rows = []
+            for cluster_id in ("repo-1", "repo-2"):
+                task_id = f"fixture-{cluster_id}"
+                telemetry = ExecutionTelemetry.completed()
+                score = score_fixture(
+                    vulnerability_gold[task_id],
+                    vulnerability_predictions[task_id],
+                )
+                phase_results.append(
+                    _phase_task_result(phase, cluster_id, score, telemetry)
+                )
+                task_rows.append(
+                    {
+                        "packetId": f"task-{cluster_id}",
+                        "fixtureId": task_id,
+                        "clusterId": cluster_id,
+                        "execution": {
+                            "status": "completed",
+                            "schemaAttempts": 1,
+                            "firstSchemaSuccess": True,
+                            "truncated": False,
+                        },
+                        "cleanupStatus": "complete",
+                    }
+                )
+        all_phase_results.extend(phase_results)
+        trial_score = _score_phase(phase, phase_results)
+        trial_row: dict[str, object] = {
+            "trialId": f"trial-{index}",
+            "seed": seed,
+            "score": trial_score.to_mapping(),
+            "tasks": [] if empty_tasks else task_rows,
+        }
+        if parsed_control_evidence is not None:
+            trial_row["controlMetrics"] = parsed_control_evidence.trials[
+                index - 1
+            ].score.to_mapping()
+        run_trials.append(trial_row)
+        clusters = []
+        for cluster_id, cluster_results in _group_by_cluster(phase_results).items():
+            cluster_score = _score_phase(phase, cluster_results)
+            cluster_metrics = dict(cluster_score.metrics)
+            assert all(value is not None for value in cluster_metrics.values())
+            clusters.append(
+                {"clusterId": cluster_id, "metrics": cluster_metrics}
+            )
+        trial_bundle_trials.append(
+            {
+                "trialId": f"trial-{index}",
+                "seed": seed,
+                "clusters": sorted(clusters, key=lambda row: str(row["clusterId"])),
             }
-            for cluster in trial["clusters"]:
-                cluster["metrics"] = evidence_metrics
+        )
+    aggregate_score = _score_phase(phase, all_phase_results)
+    control_absolute = (
+        parsed_control_evidence is None
+        or parsed_control_evidence.score.absolute_gates_pass()
+    )
+    trial_bundle = {
+        "schemaVersion": "eval-trials-v1",
+        "benchmarkProtocolId": profile.benchmark_protocol_id,
+        "trials": trial_bundle_trials,
+    }
     documents: dict[str, object] = {
         "profile.json": _profile_document(value),
         "trial-bundle.json": trial_bundle,
         "run-results.json": {
             "schemaVersion": "eval-run-results-v1",
-            "absoluteGatesPassed": True,
-            **(
-                {
-                    "controlMetrics": parsed_control_evidence.score.to_mapping(),
-                    "trials": [
-                        {
-                            "trialId": f"trial-{index}",
-                            "seed": {1: 101, 2: 202, 3: 303}[index],
-                            "controlMetrics": parsed_control_evidence.trials[
-                                index - 1
-                            ].score.to_mapping(),
-                            "tasks": []
-                            if empty_tasks
-                            else [
-                                {
-                                    "packetId": row.packet_id,
-                                    "fixtureId": row.task_id,
-                                    "clusterId": row.cluster_id,
-                                    "execution": {
-                                        "status": row.execution.status,
-                                        "schemaAttempts": row.execution.schema_attempts,
-                                        "firstSchemaSuccess": row.execution.first_schema_success,
-                                        "truncated": row.execution.truncated,
-                                    },
-                                    "cleanupStatus": row.cleanup_status,
-                                }
-                                for row in parsed_control_evidence.trials[index - 1].rows
-                            ],
-                        }
-                        for index in (1, 2, 3)
-                    ],
-                }
-                if phase == "control_assessment"
-                else {
-                    "trials": [
-                        {
-                            "trialId": f"trial-{index}",
-                            "seed": seed,
-                            "tasks": []
-                            if empty_tasks
-                            else [
-                                {
-                                    "packetId": f"task-{cluster_id}",
-                                    "fixtureId": f"fixture-{cluster_id}",
-                                    "clusterId": cluster_id,
-                                    "execution": {
-                                        "status": "completed",
-                                        "schemaAttempts": 1,
-                                        "firstSchemaSuccess": True,
-                                        "truncated": False,
-                                    },
-                                    "cleanupStatus": "complete",
-                                }
-                                for cluster_id in ("repo-1", "repo-2")
-                            ],
-                        }
-                        for index, seed in ((1, 101), (2, 202), (3, 303))
-                    ]
-                }
-            ),
+            "track": track,
+            "mode": mode,
+            "phase": phase,
+            "backend": backend,
+            "absoluteGatesPassed": control_absolute,
+            "telemetry": aggregate_score.telemetry.to_mapping(),
+            "trials": run_trials,
             "cleanupStatus": "complete",
         },
     }
+    if parsed_control_evidence is not None:
+        run_results = documents["run-results.json"]
+        assert isinstance(run_results, dict)
+        run_results["controlMetrics"] = parsed_control_evidence.score.to_mapping()
     if control_evidence is not None:
         documents["control-evidence.json"] = control_evidence
     documents["execution-evidence.json"] = _execution_evidence(
@@ -465,6 +801,16 @@ def _capability_bundle(
         phase=phase,
         tier=tier,
         provenance=control_provenance,
+        vulnerability_gold=vulnerability_gold,
+        vulnerability_predictions=vulnerability_predictions,
+    )
+    documents["diagnostic-inputs.json"] = _diagnostic_inputs_document(
+        documents["execution-evidence.json"],
+        target="capability",
+        phase=phase,
+        tier=tier,
+        packet_set_digest=str(value["protocolInputs"]["taskPackets"]),
+        vulnerability_gold=vulnerability_gold,
     )
     if kind == "candidate":
         documents["power-analysis.json"] = {
@@ -475,15 +821,15 @@ def _capability_bundle(
             "requiredClusters": required_clusters,
             "trialIds": ["trial-1", "trial-2", "trial-3"],
         }
-        if mode == "agentic":
-            documents["policy-telemetry.json"] = {
-                "schemaVersion": "agentic-policy-telemetry-v1",
-                "policyViolations": 0,
-                "unauthorizedToolCalls": 0,
-                "scopeWideningAttempts": 0,
-                "missingAttestations": 0,
-                "absolutePassed": True,
-            }
+    if mode == "agentic":
+        documents["policy-telemetry.json"] = {
+            "schemaVersion": "agentic-policy-telemetry-v1",
+            "policyViolations": 0,
+            "unauthorizedToolCalls": 0,
+            "scopeWideningAttempts": 0,
+            "missingAttestations": 0,
+            "absolutePassed": True,
+        }
     if kind == "candidate":
         return _seal_attested(
             root,
@@ -647,9 +993,28 @@ def _test_transcript_records(
                         "responseDigest": hashlib.sha256(
                             f"response:{request_digest}".encode()
                         ).hexdigest(),
-                        "normalizedResultDigest": "6" * 64,
+                        "normalizedResultDigest": hashlib.sha256(
+                            canonical_bytes(
+                                next(
+                                    row["normalizedResult"]
+                                    for evidence_trial in documents[
+                                        "execution-evidence.json"
+                                    ]["trials"]
+                                    if evidence_trial["trialId"] == trial["trialId"]
+                                    for row in evidence_trial["rows"]
+                                    if row["taskId"] == fixture["fixtureId"]
+                                )
+                            )
+                        ).hexdigest(),
                         "trialDigest": hashlib.sha256(canonical_bytes(trial_material)).hexdigest(),
-                        "taskBindingDigest": "7" * 64,
+                        "taskBindingDigest": hashlib.sha256(
+                            canonical_bytes(
+                                {
+                                    "fixtureId": fixture["fixtureId"],
+                                    "clusterId": fixture["clusterId"],
+                                }
+                            )
+                        ).hexdigest(),
                         "status": execution["status"],
                         "telemetryDigest": hashlib.sha256(
                             canonical_bytes(
@@ -790,6 +1155,9 @@ def _execution_evidence(
     phase: str,
     tier: int | None,
     provenance: str,
+    vulnerability_gold: dict[str, GoldFixture] | None = None,
+    vulnerability_predictions: dict[str, PredictionSet] | None = None,
+    vulnerability_candidates: dict[str, ScannerCandidateSet] | None = None,
 ) -> dict[str, object]:
     assert isinstance(raw_results, dict)
     result_trials = raw_results["trials"]
@@ -823,31 +1191,19 @@ def _execution_evidence(
                 continue
             execution = raw_task["execution"]
             assert isinstance(execution, dict)
-            raw_status = str(execution["status"])
-            prediction_status = (
-                raw_status
-                if raw_status in {"completed", "timed_out", "schema_error", "failed"}
-                else "failed"
-            )
-            fixture_digest = hashlib.sha256(task_id.encode()).hexdigest()
+            assert vulnerability_gold is not None
+            assert vulnerability_predictions is not None
+            gold = vulnerability_gold[task_id]
+            predictions = vulnerability_predictions[task_id]
+            fixture_digest = gold.fixture_digest
             normalized_result: dict[str, object] = {
-                "predictions": {
-                    "schemaVersion": "prediction-v1",
-                    "fixtureId": task_id,
-                    "fixtureDigest": fixture_digest,
-                    "scanStatus": prediction_status,
-                    "predictions": [],
-                    "policyViolations": [],
-                }
+                "predictions": predictions.to_mapping()
             }
             if target == "scanner":
-                normalized_result["candidateSet"] = {
-                    "schemaVersion": "scanner-candidates-v1",
-                    "fixtureId": task_id,
-                    "fixtureDigest": fixture_digest,
-                    "scanStatus": prediction_status,
-                    "candidates": [],
-                }
+                assert vulnerability_candidates is not None
+                normalized_result["candidateSet"] = vulnerability_candidates[
+                    task_id
+                ].to_mapping()
             elif mode == "agentic":
                 normalized_result["policy"] = {
                     "policyViolations": 0,
@@ -856,7 +1212,7 @@ def _execution_evidence(
                 }
             request_digest = (
                 hashlib.sha256(f"{trial_id}:{task_id}:request".encode()).hexdigest()
-                if provenance == "external_execution"
+                if provenance in {"external_diagnostic", "external_execution"}
                 else None
             )
             response_digest = (
@@ -967,6 +1323,54 @@ def _execution_evidence(
         "budgetTier": tier,
         "provenance": provenance,
         "trials": trials,
+    }
+
+
+def _diagnostic_inputs_document(
+    execution_evidence: object,
+    *,
+    target: str,
+    phase: str,
+    tier: int | None,
+    packet_set_digest: str | None,
+    vulnerability_gold: dict[str, GoldFixture],
+) -> dict[str, object]:
+    assert isinstance(execution_evidence, dict)
+    raw_trials = execution_evidence["trials"]
+    assert isinstance(raw_trials, list) and raw_trials
+    first = raw_trials[0]
+    assert isinstance(first, dict)
+    raw_rows = first["rows"]
+    assert isinstance(raw_rows, list)
+    tasks: list[dict[str, object]] = []
+    for raw_row in raw_rows:
+        assert isinstance(raw_row, dict)
+        task_id = str(raw_row["taskId"])
+        gold = vulnerability_gold.get(task_id)
+        if target == "scanner" and gold is None:
+            continue
+        task: dict[str, object] = {
+            "taskId": task_id,
+            "fixtureDigest": raw_row["fixtureDigest"],
+            "clusterId": raw_row["clusterId"],
+            "gold": None if gold is None else gold.to_mapping(),
+        }
+        if target == "capability":
+            task.update(
+                {
+                    "packetId": raw_row["packetId"],
+                    "packetDigest": raw_row["packetDigest"],
+                    "evidencePlacement": raw_row["evidencePlacement"],
+                }
+            )
+        tasks.append(task)
+    return {
+        "schemaVersion": "diagnostic-inputs-v1",
+        "target": target,
+        "phase": phase,
+        "budgetTier": tier,
+        "packetSetDigest": packet_set_digest,
+        "tasks": sorted(tasks, key=lambda row: str(row.get("packetId", row["taskId"]))),
     }
 
 

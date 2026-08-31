@@ -170,6 +170,18 @@ def test_app_validation_rejects_unknown_selected_profile() -> None:
         _validate_app_config(_app(selected_model="missing"))
 
 
+def test_app_validation_rejects_benchmark_before_selected_model_or_url_checks() -> None:
+    benchmark = _profile(
+        base_url="not-a-url",
+        qualification="benchmark_qualified",
+        qualification_bundle=Path("missing-receipt"),
+    )
+    config = _app(selected_model="missing", models={"benchmark": benchmark})
+
+    with pytest.raises(ConfigError, match="qualification_issuer_unavailable"):
+        config.validate()
+
+
 def test_candidate_and_agent_model_call_caps_are_public_and_bounded() -> None:
     agent = AgentConfig(
         command=("code-security-agent-jsonl",),

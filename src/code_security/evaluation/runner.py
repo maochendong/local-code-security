@@ -69,6 +69,7 @@ from .task_packets import (
 RUN_RESULTS_SCHEMA_VERSION: Final = "eval-run-results-v1"
 POLICY_TELEMETRY_SCHEMA_VERSION: Final = "agentic-policy-telemetry-v1"
 EXECUTION_EVIDENCE_SCHEMA_VERSION: Final = "diagnostic-execution-evidence-v1"
+DIAGNOSTIC_INPUTS_SCHEMA_VERSION: Final = "diagnostic-inputs-v1"
 _IDENTITIES: Final = {
     ("scanner-e2e", "scanner", "full", "scan-engine"),
     *{
@@ -598,6 +599,7 @@ class EvalRunner:
         documents: dict[str, object] = {
             "profile.json": _profile_mapping(spec.profile),
             "run-results.json": scanner_results,
+            "diagnostic-inputs.json": _scanner_diagnostic_inputs(values, gold),
             "execution-evidence.json": _execution_evidence_document(
                 target="scanner",
                 phase="full",
@@ -906,6 +908,12 @@ class EvalRunner:
         documents = {
             "profile.json": _profile_mapping(spec.profile),
             "run-results.json": run_results,
+            "diagnostic-inputs.json": _capability_diagnostic_inputs(
+                selected,
+                gold,
+                packet_set_digest=packet_set.digest,
+                control_assessment=control_suite is not None,
+            ),
             "execution-evidence.json": _execution_evidence_document(
                 target="capability",
                 phase=spec.profile.phase,
@@ -963,6 +971,60 @@ def _execution_evidence_document(
         "budgetTier": budget_tier,
         "provenance": provenance,
         "trials": [_json_copy(trial) for trial in trials],
+    }
+
+
+def _scanner_diagnostic_inputs(
+    tasks: Sequence[ScannerTask],
+    gold: Mapping[str, GoldFixture],
+) -> dict[str, object]:
+    return {
+        "schemaVersion": DIAGNOSTIC_INPUTS_SCHEMA_VERSION,
+        "target": "scanner",
+        "phase": "full",
+        "budgetTier": None,
+        "packetSetDigest": None,
+        "tasks": [
+            {
+                "taskId": task.fixture_id,
+                "fixtureDigest": task.fixture_digest,
+                "clusterId": task.cluster_id,
+                "gold": gold[task.fixture_id].to_mapping(),
+            }
+            for task in sorted(tasks, key=lambda item: item.fixture_id)
+        ],
+    }
+
+
+def _capability_diagnostic_inputs(
+    packets: Sequence[FrozenTaskPacket],
+    gold: Mapping[str, CapabilityGoldFixture],
+    *,
+    packet_set_digest: str,
+    control_assessment: bool,
+) -> dict[str, object]:
+    return {
+        "schemaVersion": DIAGNOSTIC_INPUTS_SCHEMA_VERSION,
+        "target": "capability",
+        "phase": packets[0].phase,
+        "budgetTier": packets[0].budget_tier,
+        "packetSetDigest": packet_set_digest,
+        "tasks": [
+            {
+                "taskId": packet.fixture_id,
+                "fixtureDigest": packet.fixture_digest,
+                "clusterId": packet.cluster_id,
+                "packetId": packet.packet_id,
+                "packetDigest": packet.digest,
+                "evidencePlacement": packet.evidence_placement,
+                "gold": (
+                    None
+                    if control_assessment
+                    else cast(GoldFixture, gold[packet.fixture_id]).to_mapping()
+                ),
+            }
+            for packet in sorted(packets, key=lambda item: item.packet_id)
+        ],
     }
 
 
@@ -1253,8 +1315,14 @@ def _require_exact_control_packet_suite(
 
 
 def _executor_provenance(executor: object) -> str:
-    provenance = getattr(executor, "evaluation_provenance", "conformance")
-    if provenance not in {"external_execution", "conformance", "fake"}:
+    provenance = getattr(executor, "evaluation_provenance", "local_diagnostic")
+    if provenance not in {
+        "local_diagnostic",
+        "external_diagnostic",
+        "conformance",
+        "fake",
+        "external_execution",
+    }:
         raise EvalRunnerError("evaluation executor provenance is unsupported")
     return cast(str, provenance)
 

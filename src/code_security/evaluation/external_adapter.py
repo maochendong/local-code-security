@@ -523,7 +523,7 @@ class ExternalJsonAdapter:
 
     @property
     def evaluation_provenance(self) -> str:
-        return "external_execution" if self._sandbox_boundary is not None else "conformance"
+        return "external_diagnostic"
 
     @property
     def boundary_evidence(self) -> Mapping[str, object] | None:
@@ -802,24 +802,32 @@ class ExternalJsonAdapter:
         deadline = time.monotonic() + self._config.timeout_seconds
         timed_out = False
         output_overflowed = False
-        while True:
-            if overflow_event.is_set():
-                output_overflowed = True
-                _terminate_process_group(process)
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                _terminate_process_group(process)
-                break
-            try:
-                process.wait(timeout=min(0.05, remaining))
-                break
-            except subprocess.TimeoutExpired:
-                continue
+        threads = (writer_thread, stdout_thread, stderr_thread)
+        try:
+            while True:
+                if overflow_event.is_set():
+                    output_overflowed = True
+                    _terminate_process_group(process)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    _terminate_process_group(process)
+                    break
+                try:
+                    process.wait(timeout=min(0.05, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            # Cancellation must never strand an adapter process.  Cleanup is
+            # deliberately completed before propagating KeyboardInterrupt,
+            # SystemExit, or another asynchronous BaseException.
+            _cleanup_process(process, threads)
+            raise
         cleanup_status = _cleanup_process(
             process,
-            (writer_thread, stdout_thread, stderr_thread),
+            threads,
         )
         # The event may have been raised immediately before a clean process
         # exit, so inspect the bounded counters even if the monitor saw exit.

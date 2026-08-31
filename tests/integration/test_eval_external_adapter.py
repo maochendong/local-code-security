@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from code_security.contracts.canonical import canonical_bytes
+from code_security.evaluation import external_adapter as external_adapter_module
 from code_security.evaluation.control_suite import (
     load_bundled_control_qualification_suite,
 )
@@ -146,6 +148,51 @@ def _invoke(adapter: ExternalJsonAdapter) -> object:
     )
 
 
+@pytest.mark.parametrize("interrupt", (KeyboardInterrupt, SystemExit))
+def test_base_exception_after_popen_reaps_child_before_propagating(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: type[BaseException],
+) -> None:
+    script = tmp_path / "adapter.py"
+    _adapter_script(script, sleep_seconds=10)
+    real_popen = subprocess.Popen
+    processes: list[subprocess.Popen[bytes]] = []
+
+    def interrupting_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        process = real_popen(*args, **kwargs)  # type: ignore[arg-type]
+        processes.append(process)
+        real_wait = process.wait
+        interrupted = False
+
+        def interrupt_once(*wait_args: object, **wait_kwargs: object) -> int:
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                raise interrupt
+            return real_wait(*wait_args, **wait_kwargs)  # type: ignore[arg-type]
+
+        process.wait = interrupt_once  # type: ignore[method-assign]
+        return process
+
+    monkeypatch.setattr(external_adapter_module.subprocess, "Popen", interrupting_popen)
+    adapter = ExternalJsonAdapter(_config(tmp_path, script))
+
+    with pytest.raises(interrupt):
+        _invoke(adapter)
+
+    assert len(processes) == 1
+    process = processes[0]
+    try:
+        assert process.poll() is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(process.pid, 0)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=3)
+
+
 def _scanner_spec() -> EvalRunSpec:
     digest = "a" * 64
     profile = EvalProfile.from_mapping(
@@ -205,11 +252,13 @@ def test_external_adapter_uses_command_array_safe_cwd_and_allowlisted_environmen
     monkeypatch.setenv("EVAL_ALLOWED_MARKER", "visible")
     monkeypatch.setenv("EVAL_SECRET_MARKER", "must-not-leak")
 
-    response = _invoke(ExternalJsonAdapter(_config(tmp_path, script)))
+    adapter = ExternalJsonAdapter(_config(tmp_path, script))
+    response = _invoke(adapter)
 
     assert response.status == "completed"
     assert response.predictions == {"schemaVersion": "prediction-v1"}
     assert response.telemetry.status == "completed"
+    assert adapter.evaluation_provenance == "external_diagnostic"
 
 
 def test_external_request_binds_host_target_schema_and_opaque_task_identity(

@@ -179,7 +179,10 @@ def test_control_evidence_rejects_empty_duplicate_unknown_and_digest_mismatch(
         ControlEvidenceSet.from_mapping(value)
 
 
-@pytest.mark.parametrize("provenance", ("conformance", "fake"))
+@pytest.mark.parametrize(
+    "provenance",
+    ("local_diagnostic", "external_diagnostic", "conformance", "fake"),
+)
 def test_conformance_or_fake_control_evidence_never_authorizes(
     provenance: str,
 ) -> None:

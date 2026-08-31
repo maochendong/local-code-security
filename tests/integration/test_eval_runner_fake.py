@@ -510,7 +510,7 @@ def test_control_runner_keeps_timeout_and_truncation_in_control_denominators() -
     evidence = ControlEvidenceSet.from_mapping(
         material.documents["control-evidence.json"]
     )
-    assert evidence.provenance == "conformance"
+    assert evidence.provenance == "local_diagnostic"
     assert all(len(trial.rows) == 72 for trial in evidence.trials)
 
 
@@ -539,6 +539,52 @@ def test_control_result_evidence_rejects_host_normalization_drift(
     with pytest.raises(
         DiagnosticExecutionEvidenceError,
         match="control result evidence does not match host-normalized evidence",
+    ):
+        verify_diagnostic_execution_evidence(verify_bundle(forged.path))
+
+
+def test_diagnostic_verifier_rejects_deleted_failed_packet_with_recomputed_telemetry(
+    tmp_path: Path,
+) -> None:
+    material = EvalRunner(core_executor=_CoreExecutor()).run_core(
+        _run_spec(_profile()), _packet_set(), _gold()
+    )
+    documents = json.loads(json.dumps(material.documents))
+    evidence = documents["execution-evidence.json"]
+    results = documents["run-results.json"]
+    for evidence_trial, result_trial in zip(
+        evidence["trials"], results["trials"], strict=True
+    ):
+        failed = next(
+            row
+            for row in evidence_trial["rows"]
+            if row["execution"]["status"] != "completed"
+        )
+        evidence_trial["rows"].remove(failed)
+        result_trial["tasks"] = [
+            row
+            for row in result_trial["tasks"]
+            if row["packetId"] != failed["packetId"]
+        ]
+    executions = [
+        row["execution"] for trial in evidence["trials"] for row in trial["rows"]
+    ]
+    results["telemetry"] = {
+        "taskCount": len(executions),
+        "completedTaskCount": sum(row["status"] == "completed" for row in executions),
+        "firstSchemaSuccessRate": sum(row["firstSchemaSuccess"] for row in executions)
+        / len(executions),
+        "truncationRate": sum(row["truncated"] for row in executions) / len(executions),
+        "retryRate": sum(row["schemaAttempts"] > 1 for row in executions)
+        / len(executions),
+    }
+    forged = EvalBundleStore(tmp_path / "forged").seal(
+        material.manifest, documents
+    )
+
+    with pytest.raises(
+        DiagnosticExecutionEvidenceError,
+        match=r"denominator|missing.*packet|task set",
     ):
         verify_diagnostic_execution_evidence(verify_bundle(forged.path))
 
@@ -679,6 +725,44 @@ def test_scanner_runner_invokes_scan_executor_for_each_trial() -> None:
     }
 
 
+def test_diagnostic_verifier_rejects_prediction_drift_with_unchanged_metrics(
+    tmp_path: Path,
+) -> None:
+    profile = _profile(
+        track="scanner-e2e",
+        mode="scanner",
+        phase="full",
+        backend="scan-engine",
+        analyzer_mode="frozen",
+    )
+    task = ScannerTask(
+        fixture_id=FIXTURE_ID,
+        fixture_digest=_json(GOLD_PATH)["fixtureDigest"],
+        repository=REPOSITORY_PATH,
+        cluster_id="repo-path",
+    )
+    material = EvalRunner(scanner_executor=_ScannerExecutor()).run_scanner(
+        _run_spec(profile, tier=None), (task,), _gold()
+    )
+    documents = json.loads(json.dumps(material.documents))
+    evidence = documents["execution-evidence.json"]
+    row = evidence["trials"][0]["rows"][0]
+    predictions = row["normalizedResult"]["predictions"]
+    predictions["predictions"] = []
+    row["normalizedResultDigest"] = hashlib.sha256(
+        canonical_bytes(row["normalizedResult"])
+    ).hexdigest()
+    forged = EvalBundleStore(tmp_path / "forged").seal(
+        material.manifest, documents
+    )
+
+    with pytest.raises(
+        DiagnosticExecutionEvidenceError,
+        match=r"metric|score|prediction",
+    ):
+        verify_diagnostic_execution_evidence(verify_bundle(forged.path))
+
+
 class _ScannerWithControls(_ScannerExecutor):
     def execute(
         self, task: ScannerTask, *, trial: EvalTrialSpec
@@ -756,7 +840,7 @@ def test_scanner_runner_includes_host_scored_control_metrics() -> None:
     control_evidence = material.documents["control-evidence.json"]
     assert isinstance(control_evidence, dict)
     evidence = ControlEvidenceSet.from_mapping(control_evidence)
-    assert evidence.provenance == "conformance"
+    assert evidence.provenance == "local_diagnostic"
     assert evidence.authorizing_provenance is False
     assert all(len(trial.rows) == 24 for trial in evidence.trials)
     assert all(

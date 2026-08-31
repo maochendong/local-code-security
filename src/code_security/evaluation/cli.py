@@ -695,11 +695,8 @@ def _qualify(arguments: argparse.Namespace) -> int:
         raise EvalCliError("NOT_EVALUABLE", "candidate bundle kind is not candidate")
     if baseline.manifest.get("bundleKind") != "reference":
         raise EvalCliError("NOT_EVALUABLE", "baseline bundle kind is not reference")
-    trusted_authority = _required_trusted_authority(arguments)
-    verify_execution_attestation(
-        candidate, trusted_authority, expected_purpose="candidate_execution"
-    )
-    verify_execution_attestation(baseline, trusted_authority, expected_purpose="reference_approval")
+    verify_diagnostic_execution_evidence(candidate)
+    verify_diagnostic_execution_evidence(baseline)
     raw_approval = baseline.documents.get("approval.json")
     if raw_approval is None:
         approval: Mapping[str, Any] | None = None
@@ -847,7 +844,6 @@ def _qualify_suite(arguments: argparse.Namespace) -> int:
         EvalBundleStore(store),
         evidence=AggregateQualificationEvidence(scanner, tuple(pairs)),
         evaluated_at=evaluated_at,
-        trusted_authority=_required_trusted_authority(arguments),
         bootstrap_iterations=arguments.bootstrap_iterations,
     )
     _write_json(

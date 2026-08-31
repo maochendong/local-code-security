@@ -316,6 +316,12 @@ def test_public_perfect_aggregate_is_provisional_and_never_authorizes(
     assert len(verified.matrix_digest) == 64
 
     sealed_receipt = verify_bundle(receipt.path)
+    assert (
+        sealed_receipt.documents["aggregate-qualification.json"][
+            "authorizesModelProfile"
+        ]
+        is False
+    )
     forged_document = deepcopy(
         sealed_receipt.documents["aggregate-qualification.json"]
     )
@@ -334,6 +340,17 @@ def test_public_perfect_aggregate_is_provisional_and_never_authorizes(
             forged.path,
             trusted_authority=suite.trusted_authority,
         )
+
+    authorizing_document = deepcopy(
+        sealed_receipt.documents["aggregate-qualification.json"]
+    )
+    authorizing_document["authorizesModelProfile"] = True
+    authorizing = EvalBundleStore(tmp_path / "authorizing-qualification").seal(
+        forged_manifest,
+        {"aggregate-qualification.json": authorizing_document},
+    )
+    with pytest.raises(QualificationReceiptError, match="authorizesModelProfile"):
+        verify_aggregate_qualification_receipt(authorizing.path)
 
 
 def test_perfect_fake_matrix_cannot_choose_its_own_authority_or_survive_rotation(
@@ -417,7 +434,10 @@ def test_aggregate_rejects_one_bundle_from_a_different_local_authority(
 @pytest.mark.parametrize(
     ("change", "message"),
     (
-        ({"empty_scanner_fixtures": True}, "fixture evidence must not be empty"),
+        (
+            {"empty_scanner_fixtures": True},
+            "diagnostic frozen input task denominator must not be empty",
+        ),
         (
             {
                 "empty_tasks_cell": (
@@ -599,21 +619,19 @@ def test_aggregate_recomputes_scanner_control_gate_instead_of_trusting_pass_bool
         scanner_claimed_passed=True,
     )
 
-    receipt = seal_aggregate_qualification_receipt(
-        EvalBundleStore(tmp_path / "qualification-bundles"),
-        evidence=AggregateQualificationEvidence(suite.scanner_candidate, suite.capability_pairs),
-        evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
-        trusted_authority=suite.trusted_authority,
-        bootstrap_iterations=100,
-    )
-
-    verified = verify_aggregate_qualification_receipt(
-        receipt.path, trusted_authority=suite.trusted_authority
-    )
-    assert verified.status is QualificationStatus.NOT_EVALUABLE
-    assert verified.provisional_outcome == "fail"
-    assert not verified.grants_benchmark_qualification
-    assert any("control" in reason.lower() for reason in verified.reasons)
+    with pytest.raises(
+        QualificationReceiptError,
+        match="absolute gate does not match rescored evidence",
+    ):
+        seal_aggregate_qualification_receipt(
+            EvalBundleStore(tmp_path / "qualification-bundles"),
+            evidence=AggregateQualificationEvidence(
+                suite.scanner_candidate, suite.capability_pairs
+            ),
+            evaluated_at=datetime(2026, 8, 29, 2, tzinfo=UTC),
+            trusted_authority=suite.trusted_authority,
+            bootstrap_iterations=100,
+        )
 
 
 def test_aggregate_recomputes_control_capability_absolute_gate(

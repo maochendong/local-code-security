@@ -1204,7 +1204,7 @@ def test_control_capability_adapter_receives_packets_but_never_gold_or_scores(
     control_evidence = json.loads(
         (Path(payload["path"]) / "control-evidence.json").read_text(encoding="utf-8")
     )
-    assert control_evidence["provenance"] == "conformance"
+    assert control_evidence["provenance"] == "external_diagnostic"
     assert not (Path(payload["path"]) / "execution-attestation.json").exists()
     transcript = json.loads(
         (Path(payload["path"]) / "execution-transcript.json").read_text(encoding="utf-8")
@@ -1334,7 +1334,7 @@ def test_installed_scanner_eval_executes_external_control_corpus_without_identit
     control_evidence = json.loads(
         (Path(payload["path"]) / "control-evidence.json").read_text(encoding="utf-8")
     )
-    assert control_evidence["provenance"] == "conformance"
+    assert control_evidence["provenance"] == "external_diagnostic"
     assert not (Path(payload["path"]) / "execution-attestation.json").exists()
     transcript = json.loads(
         (Path(payload["path"]) / "execution-transcript.json").read_text(encoding="utf-8")
@@ -1361,7 +1361,30 @@ def test_installed_baseline_refresh_executes_only_after_explicit_network_gate(
             "maxBaselineAgeDays": 30,
         },
     )
-    inputs = _write_external_adapter_inputs(tmp_path, reference_spec)
+    candidate_input_root = tmp_path / "candidate-inputs"
+    candidate_input_root.mkdir()
+    candidate_inputs = _write_external_adapter_inputs(candidate_input_root, candidate_spec)
+    candidate_result = _run(
+        "run",
+        "core",
+        "--diagnostic",
+        "--spec",
+        str(candidate_inputs["spec"]),
+        "--adapter-config",
+        str(candidate_inputs["adapter"]),
+        "--gold-dir",
+        str(GOLD_PATH.parent),
+        "--packets",
+        str(candidate_inputs["packets"]),
+        "--store",
+        str(tmp_path / "candidates"),
+    )
+    assert candidate_result.returncode == 0, candidate_result.stderr
+    candidate_path = Path(json.loads(candidate_result.stdout)["path"])
+
+    reference_input_root = tmp_path / "reference-inputs"
+    reference_input_root.mkdir()
+    inputs = _write_external_adapter_inputs(reference_input_root, reference_spec)
 
     result = _run(
         "baseline",
@@ -1391,6 +1414,24 @@ def test_installed_baseline_refresh_executes_only_after_explicit_network_gate(
     assert manifest_value["bundleKind"] == "reference"
     assert not (Path(payload["path"]) / "execution-attestation.json").exists()
     assert (Path(payload["path"]) / "execution-transcript.json").is_file()
+
+    diagnostic_qualification = _run(
+        "qualify",
+        "--candidate",
+        str(candidate_path),
+        "--baseline",
+        str(payload["path"]),
+        "--store",
+        str(tmp_path / "qualification-bundles"),
+        "--evaluated-at",
+        "2026-08-29T02:00:00Z",
+        "--bootstrap-iterations",
+        "20",
+    )
+    assert diagnostic_qualification.returncode == 2, diagnostic_qualification.stderr
+    qualification_payload = json.loads(diagnostic_qualification.stdout)
+    assert qualification_payload["status"] == "not_evaluable"
+    assert qualification_payload["authorizesModelProfile"] is False
 
 
 def test_baseline_refresh_requires_explicit_network_authorization() -> None:
@@ -1669,10 +1710,6 @@ def test_qualify_suite_seals_complete_provisional_matrix_receipt(
         "2026-08-29T02:00:00Z",
         "--bootstrap-iterations",
         "20",
-        "--trusted-authority-public-key",
-        str(suite.authority_paths.public_key),
-        "--trusted-authority-sha256",
-        suite.authority_paths.public_key_digest,
     )
 
     assert result.returncode == 2, result.stderr
@@ -1682,13 +1719,52 @@ def test_qualify_suite_seals_complete_provisional_matrix_receipt(
     assert payload["authorizesModelProfile"] is False
     assert payload["matrixDigest"]
     receipt = verify_aggregate_qualification_receipt(
-        Path(payload["qualificationBundlePath"]),
-        trusted_authority=suite.trusted_authority,
+        Path(payload["qualificationBundlePath"])
     )
     assert not receipt.grants_benchmark_for(identity, receipt.execution_profile)
     assert len(receipt.capability_cells) == 24
     assert len(receipt.evidence_bundle_ids) == 49
-    assert len(receipt.runner_approvals) == 49
+    assert receipt.runner_approvals == ()
+
+    diagnostic_pair = suite.capability_pairs[0]
+    unsigned_reference_source = verify_bundle(diagnostic_pair[1].path)
+    unsigned_reference_manifest = {
+        key: value
+        for key, value in unsigned_reference_source.manifest.items()
+        if key not in {"bundleId", "artifacts"}
+    }
+    unsigned_reference = EvalBundleStore(tmp_path / "unsigned-reference").seal(
+        unsigned_reference_manifest,
+        {
+            name: value
+            for name, value in unsigned_reference_source.documents.items()
+            if name
+            not in {
+                "approval.json",
+                "approval-attestation.json",
+                "execution-attestation.json",
+                "execution-boundary.json",
+                "execution-lifecycle.json",
+            }
+        },
+    )
+    component = _run(
+        "qualify",
+        "--candidate",
+        str(diagnostic_pair[0].path),
+        "--baseline",
+        str(unsigned_reference.path),
+        "--store",
+        str(tmp_path / "component-qualification-bundles"),
+        "--evaluated-at",
+        "2026-08-29T02:00:00Z",
+        "--bootstrap-iterations",
+        "20",
+    )
+    assert component.returncode == 2, component.stderr
+    component_payload = json.loads(component.stdout)
+    assert component_payload["status"] == "not_evaluable"
+    assert component_payload["authorizesModelProfile"] is False
 
     source_result = suite.capability_pairs[0][0].path / "run-results.json"
     os.chmod(source_result, 0o644)
@@ -1785,8 +1861,7 @@ def test_qualify_suite_seals_quality_outcomes_with_status_exit_code(
     assert payload["provisionalOutcome"] == expected_provisional_outcome
     assert payload["authorizesModelProfile"] is False
     receipt = verify_aggregate_qualification_receipt(
-        Path(payload["qualificationBundlePath"]),
-        trusted_authority=suite.trusted_authority,
+        Path(payload["qualificationBundlePath"])
     )
     assert receipt.status.value == "not_evaluable"
     assert receipt.provisional_outcome == expected_provisional_outcome

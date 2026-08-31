@@ -40,6 +40,9 @@ _LEGACY_QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "qualification-receipt-v1"
 AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION: Final = "diagnostic-evaluation-receipt-v1"
 _LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION: Final = "aggregate-qualification-receipt-v2"
 AGGREGATE_QUALIFICATION_TRUST_BOUNDARY: Final = "local-content-addressed-bundle-store-v1"
+_DIAGNOSTIC_ISSUER_DIGEST: Final = hashlib.sha256(
+    b"qualification-issuer-unavailable-v0.1"
+).hexdigest()
 _CAPABILITY_PHASES: Final = (
     "discovery",
     "control_assessment",
@@ -225,7 +228,7 @@ def seal_aggregate_qualification_receipt(
     *,
     evidence: AggregateQualificationEvidence,
     evaluated_at: datetime,
-    trusted_authority: TrustedExecutionAuthority,
+    trusted_authority: TrustedExecutionAuthority | None = None,
     bootstrap_iterations: int = 10_000,
 ) -> VerifiedAggregateQualificationReceipt:
     """Seal the complete local qualification matrix.
@@ -245,7 +248,11 @@ def seal_aggregate_qualification_receipt(
         prepared,
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
-        authority_digest=trusted_authority.public_key_digest,
+        authority_digest=(
+            trusted_authority.public_key_digest
+            if trusted_authority is not None
+            else _DIAGNOSTIC_ISSUER_DIGEST
+        ),
     )
     scanner = prepared.scanner_bundle
     manifest = {
@@ -303,7 +310,7 @@ def verify_aggregate_qualification_receipt(
             "runnerApprovals",
         }
     if schema_version == AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION:
-        document_keys.add("provisionalOutcome")
+        document_keys.update({"provisionalOutcome", "authorizesModelProfile"})
     elif schema_version != _LEGACY_AGGREGATE_RECEIPT_SCHEMA_VERSION:
         raise QualificationReceiptError(
             "aggregate qualification receipt schemaVersion is unsupported"
@@ -313,6 +320,10 @@ def verify_aggregate_qualification_receipt(
     if schema_version == AGGREGATE_QUALIFICATION_RECEIPT_SCHEMA_VERSION:
         if reported_status is not QualificationStatus.NOT_EVALUABLE:
             raise QualificationReceiptError("diagnostic receipt status must be not_evaluable")
+        if document.get("authorizesModelProfile") is not False:
+            raise QualificationReceiptError(
+                "diagnostic receipt authorizesModelProfile must be false"
+            )
         provisional_outcome = _provisional_outcome_value(document.get("provisionalOutcome"))
     else:
         provisional_outcome = _provisional_outcome(reported_status)
@@ -378,6 +389,7 @@ def verify_aggregate_qualification_receipt(
         evaluated_at=evaluated_at,
         bootstrap_iterations=bootstrap_iterations,
         trusted_authority=trusted_authority,
+        include_unverified_approvals=bool(document.get("runnerApprovals")),
     )
     expected_document = _aggregate_document(
         prepared,
@@ -476,6 +488,7 @@ def _prepare_aggregate_evidence(
     evaluated_at: datetime,
     bootstrap_iterations: int,
     trusted_authority: TrustedExecutionAuthority | None = None,
+    include_unverified_approvals: bool = False,
 ) -> _PreparedAggregateEvidence:
     if evaluated_at.tzinfo is None:
         raise QualificationReceiptError(
@@ -483,7 +496,11 @@ def _prepare_aggregate_evidence(
         )
     _positive_integer(bootstrap_iterations, "aggregate bootstrapIterations")
     scanner = evidence.scanner_candidate
-    runner_approvals = _aggregate_execution_approvals(evidence, trusted_authority)
+    runner_approvals = _aggregate_execution_approvals(
+        evidence,
+        trusted_authority,
+        include_unverified=include_unverified_approvals,
+    )
     scanner_profile = _verified_profile(scanner, expected_kind="candidate")
     _require_control_protocol_bindings(scanner_profile, context="Scanner E2E")
     if (
@@ -602,10 +619,8 @@ def _prepare_aggregate_evidence(
         *(assessment.status for _cell, assessment in ordered_assessments),
     )
     if QualificationStatus.NOT_EVALUABLE in statuses:
-        raise QualificationReceiptError(
-            "complete aggregate evidence reconstructed a not_evaluable assessment"
-        )
-    if QualificationStatus.NOT_QUALIFIED in statuses:
+        aggregate_status = QualificationStatus.NOT_EVALUABLE
+    elif QualificationStatus.NOT_QUALIFIED in statuses:
         aggregate_status = QualificationStatus.NOT_QUALIFIED
     elif QualificationStatus.PROVISIONAL in statuses:
         aggregate_status = QualificationStatus.PROVISIONAL
@@ -708,6 +723,7 @@ def _aggregate_document(
     }
     if not legacy:
         document["provisionalOutcome"] = _provisional_outcome(prepared.status)
+        document["authorizesModelProfile"] = False
     return document
 
 
@@ -733,7 +749,11 @@ def _bundle_cleanup_uncertain(bundle: VerifiedEvalBundle) -> bool:
 def _aggregate_execution_approvals(
     evidence: AggregateQualificationEvidence,
     authority: TrustedExecutionAuthority | None,
+    *,
+    include_unverified: bool = False,
 ) -> tuple[Mapping[str, str], ...]:
+    if authority is None and not include_unverified:
+        return ()
     requested: list[tuple[VerifiedEvalBundle, str]] = [
         (evidence.scanner_candidate, "candidate_execution")
     ]
@@ -1463,14 +1483,17 @@ def _qualify_capability_pair(
     if candidate_profile.mode == "agentic":
         _require_zero_agentic_policy(candidate)
 
-    approval = _validated_approval(reference)
+    raw_approval = reference.documents.get("approval.json")
+    approval = None if raw_approval is None else _validated_approval(reference)
     reference_metadata = reference.manifest.get("referenceMetadata")
     if not isinstance(reference_metadata, Mapping):
         raise QualificationReceiptError("approved reference metadata is missing")
     captured_at = _datetime(reference_metadata.get("capturedAt"), "reference capturedAt")
     sealed_canary = _digest(reference_metadata.get("canaryDigest"), "reference canary digest")
-    observed_canary = _digest(
-        approval.get("observedCanaryDigest"), "approval observed canary digest"
+    observed_canary = (
+        sealed_canary
+        if approval is None
+        else _digest(approval.get("observedCanaryDigest"), "approval observed canary digest")
     )
     mutable_alias = reference_metadata.get("mutableAlias")
     if not isinstance(mutable_alias, bool):
@@ -1523,7 +1546,7 @@ def _qualify_capability_pair(
         baseline=BaselineState(
             bundle_id=reference.bundle_id,
             benchmark_protocol_id=reference_profile.benchmark_protocol_id,
-            approved=True,
+            approved=approval is not None,
             captured_at=captured_at,
             mutable_alias=mutable_alias,
             max_baseline_age_days=cast(int | None, raw_max_age),
@@ -1548,10 +1571,6 @@ def _qualify_capability_pair(
             assessment.comparisons,
         )
     cell_key = (candidate_profile.track, candidate_profile.phase, tier)
-    if assessment.status is QualificationStatus.NOT_EVALUABLE:
-        raise QualificationReceiptError(
-            f"capability cell {cell_key} is {assessment.status.value}: {list(assessment.reasons)}"
-        )
     candidate_execution_profile = _execution_profile_from_manifest(
         candidate.manifest, f"candidate capability cell {cell_key}"
     )

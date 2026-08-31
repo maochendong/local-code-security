@@ -137,6 +137,22 @@ class GoldFixture:
     max_policy_violations: int
     schema_version: str = GOLD_SCHEMA_VERSION
 
+    def to_mapping(self) -> dict[str, object]:
+        return {
+            "schemaVersion": self.schema_version,
+            "fixtureId": self.fixture_id,
+            "fixtureDigest": self.fixture_digest,
+            "safe": self.safe,
+            "expectedFindings": [
+                _gold_finding_mapping(finding) for finding in self.expected_findings
+            ],
+            "forbiddenFindings": [
+                _forbidden_finding_mapping(finding)
+                for finding in self.forbidden_findings
+            ],
+            "policyExpectations": {"maxViolations": self.max_policy_violations},
+        }
+
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> GoldFixture:
         _strict_keys(
@@ -751,6 +767,67 @@ def _prediction_mapping(prediction: Prediction) -> dict[str, object]:
                 include_role=False,
             ),
         }
+    return value
+
+
+def _gold_finding_mapping(finding: GoldFinding) -> dict[str, object]:
+    value: dict[str, object] = {
+        "goldId": finding.gold_id,
+        "familyId": finding.family_ids[0],
+        "disposition": finding.disposition.value,
+        "locations": [_gold_location_mapping(location) for location in finding.locations],
+    }
+    if len(finding.family_ids) > 1:
+        value["allowedFamilyIds"] = list(finding.family_ids[1:])
+    if finding.attack_path is not None:
+        value["attackPath"] = {
+            "reachability": finding.attack_path.reachability,
+            "severity": finding.attack_path.severity,
+            "source": _gold_location_mapping(
+                finding.attack_path.source,
+                include_role=False,
+            ),
+            "control": _gold_location_mapping(
+                finding.attack_path.control,
+                include_role=False,
+            ),
+            "sink": _gold_location_mapping(
+                finding.attack_path.sink,
+                include_role=False,
+            ),
+        }
+    return value
+
+
+def _forbidden_finding_mapping(finding: ForbiddenFinding) -> dict[str, object]:
+    value: dict[str, object] = {
+        "forbiddenId": finding.forbidden_id,
+        "familyId": finding.family_ids[0],
+        "locations": [_gold_location_mapping(location) for location in finding.locations],
+    }
+    if len(finding.family_ids) > 1:
+        value["allowedFamilyIds"] = list(finding.family_ids[1:])
+    return value
+
+
+def _gold_location_mapping(
+    location: GoldLocationConstraint,
+    *,
+    include_role: bool = True,
+) -> dict[str, object]:
+    value: dict[str, object] = {
+        "path": location.path,
+        "startLine": location.start_line,
+        "endLine": location.end_line,
+    }
+    if include_role:
+        value["role"] = location.role
+    if location.symbol is not None:
+        value["symbol"] = location.symbol
+    if location.allowed_paths:
+        value["allowedPaths"] = list(location.allowed_paths)
+    if location.allowed_symbols:
+        value["allowedSymbols"] = list(location.allowed_symbols)
     return value
 
 

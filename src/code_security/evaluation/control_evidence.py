@@ -27,9 +27,17 @@ from .task_packets import (
 
 CONTROL_EVIDENCE_SCHEMA_VERSION: Final = "control-evidence-v1"
 CONTROL_EVIDENCE_PROVENANCES: Final = frozenset(
-    {"external_execution", "conformance", "fake"}
+    {
+        "local_diagnostic",
+        "external_diagnostic",
+        "conformance",
+        "fake",
+        "external_execution",  # legacy diagnostic evidence; never authorizing
+    }
 )
-_AUTHORIZING_PROVENANCE: Final = "external_execution"
+_REQUEST_DIGEST_PROVENANCES: Final = frozenset(
+    {"external_diagnostic", "external_execution"}
+)
 
 
 class ControlEvidenceError(ValueError):
@@ -350,7 +358,7 @@ def _parse_row(
         if raw_request_digest is None
         else _digest(raw_request_digest, f"{context}.requestDigest")
     )
-    if provenance == _AUTHORIZING_PROVENANCE and request_digest is None:
+    if provenance in _REQUEST_DIGEST_PROVENANCES and request_digest is None:
         raise ControlEvidenceError(
             f"{context} external execution requires a request digest binding"
         )
